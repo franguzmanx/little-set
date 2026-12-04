@@ -21,7 +21,7 @@ final class CrashDiagnostics: NSObject, MXMetricManagerSubscriber {
 
     /// Call once on app launch (skipped in headless/test/shot modes).
     func start() {
-        guard !started, !UIShot.active, isPackagedApp else { return }
+        guard !started, !UIShot.active, isOfficialBuild else { return }
         started = true
         MXMetricManager.shared.add(self)
         let hadUncleanExit: Bool
@@ -238,6 +238,10 @@ struct FeedbackView: View {
         let room = model.rooms.first(where: { $0.id == model.roomID })?.name ?? model.roomID
         let camState = "\(model.callCamera)"
         Task {
+            guard isOfficialBuild else {
+                await MainActor.run { sending = false; failed = true }
+                return
+            }
             let ok = await usage.sendFeedback(
                 message: text,
                 contact: reply,

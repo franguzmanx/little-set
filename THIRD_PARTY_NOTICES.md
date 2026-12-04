@@ -41,6 +41,11 @@ SOFTWARE.
 Source: https://github.com/scier/spz-swift  
 Transitive dependency of MetalSplatter, licensed under the MIT License.
 
+## Khronos PBR Neutral Tone Mapper (Apache License 2.0)
+
+Source: https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/pbrNeutral.glsl  
+Adapted in `live3d/Sources/LiveSplat/RoomView.swift` and `live3d/Sources/LiveSplat/MetalEdgeShader.swift` (with shadow preservation and premultiplied-alpha handling). Licensed under the Apache License, Version 2.0 (Copyright © The Khronos Group Inc.).
+
 ## swift-argument-parser (Apache License 2.0)
 
 Source: https://github.com/apple/swift-argument-parser  

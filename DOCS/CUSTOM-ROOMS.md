@@ -1,112 +1,103 @@
-# Creating & Installing Custom Rooms
+# Custom Rooms Guide
 
-Little Set loads rooms at runtime as plain folders - no code changes or recompiling required.
+Little Set loads rooms from folders containing a `set.json` file and pre-rendered lighting passes. You can build your own room (in Blender or any renderer) and drop it directly into Little Set without compiling the app.
 
-## Where to put your room
-
-Drop your room folder into:
-
-```text
-~/Library/Application Support/Little Set/Rooms/<your-room-id>/
-```
-
-Or click **Little Set → Settings → Custom rooms → Open Folder…**, paste your folder in, and click **Reload**.
-
-- The folder name becomes the room ID (e.g. `my_office`).
-- A folder ending in `_tall` (e.g. `my_office_tall`) is treated as a taller-overscan version of `my_office` and automatically takes priority when valid.
+A complete, working CC0 reference room is included in `examples/sample-room/`.
 
 ---
 
-## Required files in a room folder
+## Where to put custom rooms
 
-Every room folder uses the same multi-pass HDR format that Little Set's built-in rooms use. Each plate may be **`.exr`** (linear OpenEXR) or **`.heic`** (10-bit ITU-R BT.2100 PQ HEIF compressed with `tools/compress-room-plates.swift`):
+Drop any valid room folder into:
 
 ```text
-my_office/
-├── set.json                    # Room name, camera angle, overscan, light fixtures & states
-├── beauty.png                  # Optional, recommended: beauty.png, beauty.heic, or beauty.jpg (thumbnail)
-├── bg_window.exr (or .heic)    # Background plate lit by window
-├── fg_window.exr (or .heic)    # Foreground layer (can be transparent/black if nothing is in front of you)
-├── person_window.exr (or .heic)# Light cast on a neutral stand-in at the seat
-├── bg_key.exr (or .heic)
-├── fg_key.exr (or .heic)
-├── person_key.exr (or .heic)
-├── bg_lamp.exr (or .heic)
-├── fg_lamp.exr (or .heic)
-├── person_lamp.exr (or .heic)
-├── bg_ambient.exr (or .heic)
-├── fg_ambient.exr (or .heic)
-├── person_ambient.exr (or .heic)
-└── (optional extra files)      # e.g. bg_front.exr/.heic, person_front.exr, plant.exr, plate-scales.json
+~/Library/Application Support/Little Set/Rooms/
 ```
 
-> **Note:** Even if your room uses custom `fixtures` in `set.json` (like `front`, `front_left`, `front_right`) and doesn't need foreground objects or `key`/`ambient` lights, keep silent/black plates for the 12 base passes (`bg_`, `fg_`, `person_` × `window`, `key`, `lamp`, `ambient`) so `RoomCatalog` accepts the folder. See `blender/proof17_tall_package.py` for how the built-in packager writes those silent passes automatically.
+Or inside the Little Set app:
+1. Open **Settings**
+2. Scroll to **Custom rooms**
+3. Click **Open Folder...**, drop your room folder inside, then click **Reload**
 
 ---
 
-## Minimal `set.json`
+## Required folder layout
+
+A room folder (for example `my-office/`) must contain:
+
+```text
+my-office/
+├── set.json
+├── beauty.jpg                  # or beauty.png / beauty.heic (thumbnail shown in picker)
+├── plate-scales.json           # optional: HDR scale factors for bright 10-bit PQ .heic plates
+├── bg_window.exr               # or bg_window.heic
+├── bg_key.exr                  # or bg_key.heic
+├── bg_lamp.exr                 # or bg_lamp.heic
+├── bg_ambient.exr              # or bg_ambient.heic
+├── fg_window.exr               # transparent foreground overlay (lossless .exr)
+├── fg_key.exr
+├── fg_lamp.exr
+├── fg_ambient.exr
+├── person_window.exr           # person lighting probe (lossless .exr)
+├── person_key.exr
+├── person_lamp.exr
+└── person_ambient.exr
+```
+
+- **Background passes (`bg_*`)** can be linear OpenEXR (`.exr`) or 10-bit HDR ITU-R BT.2100 PQ HEIF (`.heic`).
+- **Foreground (`fg_*`)** and **person probe (`person_*`)** passes should stay lossless `.exr` (alpha and probe precision).
+- **Additional lights / fixtures / states** declared in `set.json` (under `extra`, `fixtures`, or `states`) must also have matching `.exr` or `.heic` files in the same folder.
+
+### Minimal `set.json`
+
+See [`examples/sample-room/set.json`](../examples/sample-room/set.json) for a working minimal manifest. Key fields:
 
 ```json
 {
   "name": "My Studio",
-  "subtitle": "Warm wood and window light",
-  "over": [1.55, 2.6],
-  "tilt": 6.0,
+  "subtitle": "Warm desk and window light",
+  "over": [1.25, 1.25],
+  "tilt": 8.0,
+  "wall": 3.5,
   "plate": {
-    "view_horizontal_degrees": 58.0,
-    "reference_view_size": [1280, 720],
-    "display_offset_y_px": 112.0
+    "view_horizontal_degrees": 58,
+    "display_offset_y_px": 0,
+    "reference_view_size": [1280, 720]
   }
 }
 ```
 
-- `name` and `subtitle`: Shown in the room picker. If omitted, the folder name is used.
-- `over`: Overscan multiplier `[width, height]` relative to 1280×720 (`[1, 1]` = static plate; `height > 1.01` enables live screen-tilt movement).
-- `tilt` / `tilt_max`: Camera pitch (degrees) the plate was rendered at, and optional upper tilt cap.
-- `plate.view_horizontal_degrees`: Horizontal field of view of the rendered plate (default `58`).
-- `fixtures` & `states` (optional): Per-light recipes (`day`, `overcast`, `golden hour`, `blue hour`, `night`, etc.). While Little Set is running, saving `set.json` reloads the lighting recipes live.
+---
+
+## Validate your room before loading
+
+Run the included validator from the repo root:
+
+```sh
+python3 tools/check-room.py examples/sample-room
+python3 tools/check-room.py /path/to/my-office
+```
+
+It checks `set.json` geometry, all 12 mandatory base passes (`.exr` or `.heic`), any extra/state/fixture plates, `plate-scales.json`, and preview thumbnails.
 
 ---
 
-## Optional: Shrink room size ~12× with 10-bit PQ HEIC
+## Optional: Compress `.exr` background plates to 10-bit HDR `.heic`
 
-After rendering `.exr` passes, you can compress background plates and `beauty.png` in place (preserving full HDR range via `plate-scales.json` while keeping `fg_*.exr` and `person_*.exr` lossless):
+Raw OpenEXR background passes can be 80-200 MB per room. Little Set supports 10-bit PQ HEIF (`.heic`) with automatic HDR peak scaling via `plate-scales.json`, shrinking a room to ~5-8 MB with virtually no quality loss.
+
+Because `compress-room-plates.swift` replaces `bg_*.exr` files in place, **always run it on a copy** of your room folder:
 
 ```sh
-swift tools/compress-room-plates.swift ~/Library/Application\ Support/Little\ Set/Rooms
+mkdir -p /tmp/rooms-compressed
+cp -R /path/to/my-office /tmp/rooms-compressed/my-office
+swift tools/compress-room-plates.swift /tmp/rooms-compressed
 ```
 
 ---
 
-## Validate your room before opening Little Set
+## Reference Blender scripts (`blender/`)
 
-Run the included checker from the repo root:
+The `blender/` folder contains the MIT-licensed production reference scripts (`room4.py` and the `proof10..proof17` iteration chain) used while building Oak Study, along with `blender/fetch_assets.py` for fetching CC0 Poly Haven textures and models.
 
-```sh
-python3 tools/check-room.py ~/Library/Application\ Support/Little\ Set/Rooms/my_office
-```
-
-It checks `set.json`, camera geometry bounds, all 12 base passes (`.exr` or `.heic`), any extra fixture/light/sun passes named in `set.json`, and whether a beauty thumbnail (`beauty.png`, `beauty.heic`, or `beauty.jpg`) is present.
-
----
-
-## How Little Set builds rooms in Blender
-
-The `blender/` folder contains the CC0 Blender workflow used to create Oak Study:
-
-1. Fetch CC0 Poly Haven assets:
-   ```sh
-   python3 blender/fetch_assets.py
-   ```
-2. Render a room set in headless Blender:
-   ```sh
-   blender -b -P blender/proof17.py -- out/my_render 128 --set
-   ```
-3. Package the rendered passes into a room folder (see `blender/proof17_package.py` and `blender/proof17_tall_package.py`).
-4. Validate with `python3 tools/check-room.py <folder>` and copy into `~/Library/Application Support/Little Set/Rooms/`.
-
-### Tips for rooms that look real on a webcam
-- Keep everything visible within ~0.5 m of the back wall, with the back wall 3 m+ behind the camera.
-- Leave a calm, low-contrast wall area behind the presenter's head and shoulders (put furniture, lamps, plants, and art to the sides).
-- Render light passes neutral white and let `set.json` color-temperature states tint them live (only practical lamps bake their warm bulb).
-- Use CC0 assets (like Poly Haven) if you plan to share your room publicly.
+Note that the `proof10..proof17` scripts are **development references**, not a one-command standalone render pipeline: several stages expect previously downloaded HDRIs/assets in `vendor/` and intermediate `places/` folders. If you are building a new custom room from scratch, start from the `examples/sample-room/` layout and validate your rendered passes with `tools/check-room.py`.

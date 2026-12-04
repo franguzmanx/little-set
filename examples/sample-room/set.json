@@ -1,0 +1,28 @@
+{
+  "name": "Sample Studio",
+  "subtitle": "Minimal daylight wall (CC0 sample room)",
+  "ambient_exposure": {
+    "half_lux": 250,
+    "ceiling": 2.0,
+    "unmetered_gain": 1.2
+  },
+  "over": [1.25, 1.25],
+  "tilt": 8.0,
+  "size": 1.0,
+  "head": [0.5, 0.52, 0.18],
+  "dirs": [
+    [0.72, 0.05],
+    [0.45, 0.42],
+    [-0.55, -0.10],
+    [0.20, 0.15]
+  ],
+  "wall": 3.5,
+  "cam_z": 1.04,
+  "head_z": 1.20,
+  "plate": {
+    "size": [1600, 900],
+    "view_horizontal_degrees": 58,
+    "display_offset_y_px": 0,
+    "reference_view_size": [1280, 720]
+  }
+}

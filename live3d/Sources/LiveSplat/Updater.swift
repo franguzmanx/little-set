@@ -86,7 +86,7 @@ final class AppUpdater {
     ) {
         isCallActiveCheck = isCallActive
         guard controller == nil,
-              isPackagedApp,
+              isOfficialBuild,
               productUI,
               !UIShot.active,
               ProcessInfo.processInfo.environment["SHOT"] == nil,

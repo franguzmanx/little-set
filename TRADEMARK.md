@@ -7,6 +7,7 @@ The MIT License covers the source code only. It does **not** grant any rights to
 - The name **Little Set**
 - The Little Set logo, menu bar glyph, and app icon
 - The domain **littleset.com** and official download pages
+- Official curated rooms (Oak Study, Reading Room, Green Den) shipped with the official Mac app, which are not included in this repository and are not licensed under MIT
 
 ## What you can do
 - Fork the code, build it yourself, modify it, and share or sell your own version under the MIT License.

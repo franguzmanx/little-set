@@ -120,7 +120,8 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
             float cover = clamp(dot(p.rgb - realBackground, direction) / max(energy, 0.0001), 0.0, 1.0);
             float3 wFast = float3(0.2126, 0.7152, 0.0722);
             float3 dpFast = (p.rgb + 0.025) / (dot(p.rgb, wFast) + 0.025) - (realBackground + 0.025) / (dot(realBackground, wFast) + 0.025);
-            float backlitSkin = smoothstep(0.75, 0.95, a)
+            float backlitSkin = smoothstep(0.92, 0.99, a)
+                * smoothstep(0.65, 0.90, coreAlpha)
                 * smoothstep(0.45, 0.80, dot(realBackground, wFast))
                 * smoothstep(0.018, 0.09, dot(dpFast, dpFast));
             cover = max(cover, max(solidInterior, backlitSkin) * a);
@@ -154,7 +155,8 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
     // even when erosion has pulled the compositing matte past it.
     float strand = smoothstep(0.88, 1.08, projection) * smoothstep(0.007, 0.035, contrast) *
                    smoothstep(0.45, 0.87, native.r);
-    float backlitWarmRim = smoothstep(0.75, 0.95, a) * smoothstep(0.45, 0.80, dot(old, w)) * chroma;
+    float backlitWarmRim = smoothstep(0.92, 0.99, a) * smoothstep(0.65, 0.90, coreAlpha)
+                         * smoothstep(0.45, 0.80, dot(old, w)) * chroma;
     float protectOpaque = max(solidInterior, backlitWarmRim);
     float3 normal = mix(room.rgb, p.rgb, a);
     float inferred = max(max(strand * native.r, protectOpaque * a), mix(a, fit, confidence));
@@ -172,7 +174,9 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
         * (1.0 - smoothstep(0.45, 0.70, a));
     float minimum = clamp(max(max(bounds.r, bounds.g), bounds.b), 0.0, 1.0)
         * (1.0 - max(darkMullion, traced.r));
-    float exterior = smoothstep(0.008, 0.045, outer.a) * smoothstep(0.025, 0.18, native.r);
+    float exterior = smoothstep(0.008, 0.045, outer.a)
+        * smoothstep(0.02, 0.12, inner.a)
+        * smoothstep(0.14, 0.38, native.r);
     inferred = max(inferred, minimum * exterior);
     float3 premul = clamp(p.rgb - old * (1.0 - inferred), float3(0.0), float3(inferred));
     float3 replaced = room.rgb * (1.0 - inferred) + premul;
@@ -181,7 +185,7 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
     // support, and keep the zero-alpha veto for an excluded bystander.
     float band = smoothstep(0.005, 0.10, native.r) * smoothstep(0.008, 0.065, min(inner.a, outer.a));
     band *= 1.0 - smoothstep(0.80, 0.98, native.r) * smoothstep(0.55, 0.92, fit);
-    band *= (1.0 - protectOpaque);
+    band *= (1.0 - solidInterior);
     band = max(band, exterior * smoothstep(0.05, 0.30, minimum - a));
     // The old wall can have a dark stripe next to a pale stripe. A change
     // in brightness alone is weak foreground evidence in a low-confidence matte.
@@ -207,15 +211,20 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
         float3 bound =
             max((b - p.rgb) / max(b, float3(0.00001)), (p.rgb - b) / max(1.0 - b, float3(0.00001)));
         float lower = clamp(max(max(bound.r, bound.g), bound.b), 0.0, 1.0);
-        float3 target = p.rgb + min(1.0 - lower, 1.0 - a) * (room.rgb - b);
-        float3 camCode = mix(12.92 * p.rgb, 1.055 * pow(max(p.rgb, float3(0.0)), float3(0.416667)) - 0.055,
-                             step(float3(0.0031308), p.rgb));
+        float3 target = clamp(p.rgb + min(1.0 - lower, 1.0 - a) * (room.rgb - b), float3(0.0), max(p.rgb, room.rgb) + 0.02);
+        // Smooth camera sample slightly before comparing to recorded empty background so low-light
+        // sensor noise never creates salt-and-pepper speckles on static background leaks.
+        float3 pSmooth = (p.rgb * 2.0
+            + rgbAt(photo, pos + float2(1.5, 0.0)) + rgbAt(photo, pos - float2(1.5, 0.0))
+            + rgbAt(photo, pos + float2(0.0, 1.5)) + rgbAt(photo, pos - float2(0.0, 1.5))) / 6.0;
+        float3 camCode = mix(12.92 * pSmooth, 1.055 * pow(max(pSmooth, float3(0.0)), float3(0.416667)) - 0.055,
+                             step(float3(0.0031308), pSmooth));
         float3 oldCode = mix(12.92 * b, 1.055 * pow(max(b, float3(0.0)), float3(0.416667)) - 0.055,
                              step(float3(0.0031308), b));
         float3 delta = 255.0 * abs(camCode - oldCode);
-        float error = max(max(delta.r, delta.g), delta.b);
-        float empty = 1.0 - smoothstep(6.0, 15.0, error);
-        float occupied = smoothstep(28.0, 58.0, error) * smoothstep(0.12, 0.45, a);
+        float delta_max = max(max(delta.r, delta.g), delta.b);
+        float empty = (1.0 - smoothstep(6.0, 14.0, delta_max)) * (1.0 - smoothstep(0.15, 0.40, a));
+        float occupied = smoothstep(32.0, 64.0, delta_max) * smoothstep(0.18, 0.50, a) * smoothstep(0.02, 0.12, inner.a);
         float mixed = smoothstep(0.0, 0.055, a) * (1.0 - smoothstep(0.94, 0.995, a));
         opacity += mixed * (occupied * (max(lower, a) - opacity) - empty * opacity);
         c += mixed * (occupied * (target - c) + empty * (room.rgb - c));
@@ -641,7 +650,8 @@ kernel void steadyMatteKernel(Tex rawMask [[texture(0)]], Tex prevMatte [[textur
         float3 f = nowGuide.sample(border, gq).rgb;
         float3 g = prevGuide.sample(border, gq).rgb;
         float d = length(f - g);
-        float k = max(smoothstep(0.012f, 0.05f, d), smoothstep(0.25f, 0.6f, abs(m - prev)));
+        float clear = (m < prev) ? (1.0f - smoothstep(0.005f, 0.03f, m)) : 0.0f;
+        float k = max(max(smoothstep(0.012f, 0.05f, d), smoothstep(0.12f, 0.35f, abs(m - prev))), clear);
         v = mix(mix(prev, m, 0.3f), m, k);
     }
     dst.write(float4(v, v, v, 1.0f), p);

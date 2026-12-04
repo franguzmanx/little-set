@@ -25,12 +25,10 @@ public struct AccountConfig: Codable, Sendable, Equatable {
         self.keys = keys
     }
 
-    /// The website the app ships with.
-    /// - Return URL `com.littleset.app://auth`: the one the live /desktop/connect page accepts (checked 25 Nov 2026).
-    /// - Issuer: the site origin (PLAN.md section 5). The site's own value is a server setting the app cannot read, so both
-    ///   spellings of the origin are accepted. The issuer check is a second guard: the signature already proves the site.
-    /// - Key: experiments/auth/desktop-public-key.txt. Its kid is a server setting too; the verifier tries this key when the
-    ///   token names a kid it does not know (see KeyRing).
+    /// The website the official signed app ships with.
+    /// - Return URL `com.littleset.app://auth`: accepted by `/desktop/connect`.
+    /// - Issuer: the site origin (both apex and www spellings are accepted; the Ed25519 signature proves origin).
+    /// - Key: Ed25519 public verification key (holds no secret; verifies entitlement tokens offline).
     public static let littleSet = AccountConfig(
         baseURL: URL(string: "https://littleset.com")!,
         callbackScheme: "com.littleset.app",

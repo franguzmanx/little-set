@@ -23,8 +23,8 @@ final class ForegroundRescue {
     /// Minimum interval between async Vision foreground-instance passes (~10 Hz).
     /// Keeps Neural Engine contention minimal while tracking head tilts and held phones smoothly.
     static let minInterval: Double = 0.095
-    /// Expire stale rescue masks if capture paused or camera switched.
-    static let maxAge: Double = 0.45
+    /// Expire stale rescue masks quickly so fast presenter motion never leaves trailing ghosts.
+    static let maxAge: Double = 0.22
 
     init() {
         let attrs: [String: Any] = [
@@ -243,7 +243,9 @@ final class ForegroundRescue {
             let looksLikeHeadrest = hasFace && boxW > Int(1.25 * Double(fw)) && boxH > Int(0.45 * Double(fh))
                 && maxY[id] > fy0 + fh / 2 && minY[id] < fy1 + fh / 2
             let looksLikeChair = looksLikeChairBack || looksLikeWideChair || looksLikeTallChairWing || looksLikeHeadrest
-            if touchingPerson[id] >= 4 && areaFrac <= 0.09 && !looksLikeChair {
+            let compactRelativeToFace = !hasFace || (boxW <= Int(1.25 * Double(fw)) && boxH <= Int(1.50 * Double(fh)))
+            let minTouch = max(4, 2 * max(1, width / 256))
+            if touchingPerson[id] >= minTouch && areaFrac <= 0.045 && !touchesLowerEdge && compactRelativeToFace && !looksLikeChair {
                 attached.insert(id)
             }
         }
@@ -401,14 +403,49 @@ final class ForegroundRescue {
             }
         }
 
-        guard anyHead || anyBody else { return out }
+        // 2b. Strictly enclosed small interior holes inside the upper body/face (e.g. eye/bridge
+        //     dip when both hands cover the face and face detection drops out): requires
+        //     partial personMask >= 50 and solid personMask >= 230 on all 4 cardinal sides
+        //     within a tight span so outer silhouettes and open finger gaps are never touched.
+        let scale = max(1, width / 256) // 2 at 512x512, 1 at 256x256
+        var faceHoleRescued = [Bool](repeating: false, count: count)
+        var anyFaceHole = false
+        let holeY0 = hasFace ? max(1, fy0) : max(1, height / 10)
+        let holeY1 = hasFace ? min(height - 2, fy1) : min(height - 2, Int(0.60 * Double(height)))
+        let maxSpan = hasFace ? max(8 * scale, fw / 3) : (9 * scale)
+        if holeY0 <= holeY1 {
+            for y in holeY0...holeY1 {
+                let row = y * width
+                let rl = rowLeft[y], rr = rowRight[y]
+                let x0 = hasFace ? max(1, fx0) : max(1, rl + 2)
+                let x1 = hasFace ? min(width - 2, fx1) : min(width - 2, rr - 2)
+                guard x0 <= x1 else { continue }
+                for x in x0...x1 {
+                    let i = row + x
+                    guard personMask[i] >= 50, personMask[i] < 200, !chairConnected[i] else { continue }
+                    var hasL = false, hasR = false, hasU = false, hasD = false
+                    for d in 1...maxSpan {
+                        if !hasL && x - d >= 0 && personMask[row + x - d] >= 230 { hasL = true }
+                        if !hasR && x + d < width && personMask[row + x + d] >= 230 { hasR = true }
+                        if !hasU && y - d >= 0 && personMask[(y - d) * width + x] >= 230 { hasU = true }
+                        if !hasD && y + d < height && personMask[(y + d) * width + x] >= 230 { hasD = true }
+                        if hasL && hasR && hasU && hasD { break }
+                    }
+                    if hasL && hasR && hasU && hasD {
+                        faceHoleRescued[i] = true
+                        anyFaceHole = true
+                    }
+                }
+            }
+        }
+
+        guard anyHead || anyBody || anyFaceHole else { return out }
 
         // 3. Morphological opening (erode thin boundary rims -> reject small specks ->
         //    recessed dilate 1 px shyer than raw fgAlpha so blocky 512x512 borders never
         //    poke into the background wall).
-        let scale = max(1, width / 256) // 2 at 512x512, 1 at 256x256
-        var rescued = [Bool](repeating: false, count: count)
-        var anyRescued = false
+        var rescued = faceHoleRescued
+        var anyRescued = anyFaceHole
 
         if anyHead {
             let rErode = max(2, 2 * scale)     // 4 px at 512x512 (kills <= 8 px rims)
@@ -437,11 +474,11 @@ final class ForegroundRescue {
 
         guard anyRescued else { return out }
 
-        // 4. Write rescued pixels weighted by fgAlpha and apply a gentle 3x3 feather
-        //    so transitions between rescued object and personMask stay smooth.
+        // 4. Write rescued pixels weighted by fgAlpha (or solid 255 for enclosed interior face
+        //    holes) and apply a gentle 3x3 feather so transitions stay smooth.
         var rawOut = [UInt8](repeating: 0, count: count)
         for i in 0..<count where rescued[i] {
-            rawOut[i] = fgAlpha[i]
+            rawOut[i] = faceHoleRescued[i] ? 255 : fgAlpha[i]
         }
         for y in 1..<(height - 1) {
             let row = y * width
@@ -454,7 +491,7 @@ final class ForegroundRescue {
                     + Int(rawOut[i - 1]) + 2 * Int(rawOut[i]) + Int(rawOut[i + 1])
                     + Int(rawOut[i + width - 1]) + Int(rawOut[i + width]) + Int(rawOut[i + width + 1])
                 let feathered = UInt8(min(255, sum / 10))
-                out[i] = min(feathered, fgAlpha[i])
+                out[i] = faceHoleRescued[i] ? feathered : min(feathered, fgAlpha[i])
             }
         }
         return out

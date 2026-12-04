@@ -539,7 +539,7 @@ bpy.ops.mesh.primitive_circle_add(vertices=48, radius=float(os.environ.get("SOIL
 # Iteration 7: the picture is taller and looks lower (OVY=2.6 CAM_TILT=6), so the desk's far edge would be in it. The camera never sees it.
 box("desk", (0.0, 0.25, 0.72), (1.6, 0.8, 0.03), desk_m, [], 0.004).visible_camera = False
 # Something in front of the person, only when asked for (FGPLANT=potted_plant_04): a small plant on the desk whose leaves reach into the corner
-# of the picture, out of focus, with the person's arm behind them. Off by default: Francisco did not like it (2026-11-19).
+# of the picture, out of focus, with the person's arm behind them. Off by default.
 if os.environ.get("FGPLANT"):
     FGX, FGY, FGH = float(os.environ.get("FGX", "0.28")), float(os.environ.get("FGY", "0.60")), float(os.environ.get("FGH", "0.36"))
     _fp = asset(os.environ["FGPLANT"], (FGX, FGY, 0.735), FG, rot=40)

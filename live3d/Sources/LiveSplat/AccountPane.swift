@@ -5,11 +5,11 @@ import AppKit
 import CryptoKit
 import LittleSetAccount
 
-/// Anonymous usage counts (Sources/Account/Usage.swift). Only the downloaded app with its real window sends them: a development
-/// build, the bench and the capture modes send nothing.
+/// Anonymous usage counts (Sources/Account/Usage.swift). Only the official signed app with its real window sends them:
+/// source builds, forks, the bench, and capture modes send nothing.
 let usage = UsageReporter(
     endpoint: AccountConfig.littleSet.baseURL.appendingPathComponent("api/app-event"),
-    active: isPackagedApp && productUI && !UIShot.active && ProcessInfo.processInfo.environment["SHOT"] == nil,
+    active: isOfficialBuild && productUI && !UIShot.active && ProcessInfo.processInfo.environment["SHOT"] == nil,
     context: ["app": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
               "macos": { v in "\(v.majorVersion).\(v.minorVersion)" }(ProcessInfo.processInfo.operatingSystemVersion)])
 
@@ -29,9 +29,9 @@ enum AppAccount {
         shared.startRenewal(isStreaming: isStreaming)
     }
 
-    /// Development builds only: CALL_CAMERA=1, or the bench (BENCH=1), send to the call camera without a purchase, for bench sessions
-    /// and automated checks. The downloaded app has no override. Replays and captures mute the camera on their own (`VirtualCam.muted`).
-    static let callCameraOverride = !isPackagedApp && (ProcessInfo.processInfo.environment["CALL_CAMERA"] == "1" || benchPictures)
+    /// Source builds and third-party forks unlock the virtual camera by default (unless CALL_CAMERA=0 is set for testing).
+    /// Official signed Little Set builds require an active purchase token on disk.
+    static let callCameraOverride = !isOfficialBuild && ProcessInfo.processInfo.environment["CALL_CAMERA"] != "0"
 
     /// The call camera follows the purchase: set now from the token on disk (no network), then again on every change.
     /// `changed` runs after each change, so the engine can re-count who needs the physical camera.

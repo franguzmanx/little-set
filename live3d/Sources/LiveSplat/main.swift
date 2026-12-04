@@ -22,6 +22,9 @@ let benchPictures = ProcessInfo.processInfo.environment["BENCH"] == "1"
 let args = CommandLine.arguments.enumerated().filter { !$0.element.hasPrefix("--") && !$0.element.hasPrefix("-psn") && $0.offset != splatAt }.map { $0.element }
 let bundledRooms = Bundle.main.resourceURL?.appendingPathComponent("Rooms", isDirectory: true)
 let isPackagedApp = bundledRooms.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+/// Official signed Little Set builds only (used to isolate official purchase checks, Sparkle updates,
+/// and littleset.com telemetry/feedback from local source builds and third-party forks).
+let isOfficialBuild = isPackagedApp && Bundle.main.bundleIdentifier == "com.littleset.app"
 let specifiedSet = args.count > 1 ? URL(fileURLWithPath: args[1]).standardizedFileURL : nil
 // Finder and the command line can start with different working directories.
 let developmentRooms = [Bundle.main.bundleURL, URL(fileURLWithPath: FileManager.default.currentDirectoryPath)]
@@ -348,7 +351,7 @@ let leafShadeKernel = CIKernel(source: "kernel vec4 leafshade(sampler b, sampler
 // Steady cut-out: where the camera picture did not change since the last frame, the matte should not change either. There most of the
 // last matte is kept (the edge stops shimmering); where something moved, the new matte is used at once (no trail behind a hand).
 // A big change of the matte itself is never shimmer: skin moving over a wall of the same tone left holes and notches in a fast head.
-let steadyKernel = CIColorKernel(source: "kernel vec4 steady(__sample m, __sample p, __sample f, __sample g) { float d = length(f.rgb - g.rgb); float k = max(smoothstep(0.012, 0.05, d), smoothstep(0.25, 0.6, abs(m.r - p.r))); float v = mix(mix(p.r, m.r, 0.3), m.r, k); return vec4(v, v, v, 1.0); }")
+let steadyKernel = CIColorKernel(source: "kernel vec4 steady(__sample m, __sample p, __sample f, __sample g) { float d = length(f.rgb - g.rgb); float clear = (m.r < p.r) ? (1.0 - smoothstep(0.005, 0.03, m.r)) : 0.0; float k = max(max(smoothstep(0.012, 0.05, d), smoothstep(0.12, 0.35, abs(m.r - p.r))), clear); float v = mix(mix(p.r, m.r, 0.3), m.r, k); return vec4(v, v, v, 1.0); }")
 let addKernel = CIColorKernel(source: "kernel vec4 add1(__sample a, __sample b, float w) { return vec4(a.rgb + b.rgb * w, a.a); }")
 // one more light on the things in front of the person. Their cover (alpha) is the same in every light, so a thing only the new plate has takes its cover from it
 let fgAddKernel = CIColorKernel(source: "kernel vec4 fgadd(__sample a, __sample b, float w) { return vec4(a.rgb + b.rgb * w, max(a.a, b.a)); }")
@@ -3166,7 +3169,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // remembering it briefly brings the rear person's hair and shirt back after a crossing.
         if let st = stage, fine != nil, steady {
             let waitForMatte = st.shake.enabled || st.shake.trace != nil || st.framing != .neutral
-                || cameraRefocuses || st.needsDepthShape || st.look3D || st.tapOn || st.fine
+                || cameraRefocuses || st.needsDepthShape || st.look3D || st.tapOn || st.fine || !st.cleanEdge
                 || st.onReplayMatte != nil || st.replayProbe != nil
                 || selection != nil || presenter.handSupport != nil || !MetalRoomOutput.requested || metalFailed
             mask = steadyMatte(mask, frame, cameraPB: pb, maskPB: maskPB, rescuePB: rescuePB, wait: waitForMatte)

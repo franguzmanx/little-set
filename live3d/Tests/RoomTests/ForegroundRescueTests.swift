@@ -167,4 +167,47 @@ final class ForegroundRescueTests: XCTestCase {
         XCTAssertEqual(rescue[185 * w + 195], 0, "Chair backrest visible in armpit gap must stay 0")
         XCTAssertEqual(rescue[180 * w + 45], 0, "Floating chair wing beside shoulder must stay 0")
     }
+
+    func testBlocksBackgroundChairBesideHandSuitcaseAtBottomAndFillsInteriorFaceHole() {
+        let w = 256, h = 256
+        var person = [UInt8](repeating: 0, count: w * h)
+        var fgLabels = [UInt8](repeating: 0, count: w * h)
+        var fgAlpha = [UInt8](repeating: 0, count: w * h)
+
+        let faceBox = CGRect(x: 0.40, y: 0.50, width: 0.20, height: 0.22)
+        // Head + torso + outstretched left hand & right elbow
+        fillRect(&person, width: w, height: h, x0: 102, y0: 72, x1: 154, y1: 128, value: 255)
+        fillRect(&person, width: w, height: h, x0: 72, y0: 128, x1: 184, y1: 255, value: 255)
+        fillRect(&person, width: w, height: h, x0: 25, y0: 145, x1: 72, y1: 185, value: 255)
+        // Small interior eye-gap hole inside faceBox (hands covering face): alpha dips to 60
+        fillRect(&person, width: w, height: h, x0: 122, y0: 94, x1: 130, y1: 102, value: 60)
+
+        // Primary presenter instance #1
+        fillRect(&fgLabels, width: w, height: h, x0: 102, y0: 72, x1: 154, y1: 128, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 72, y0: 128, x1: 184, y1: 255, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 25, y0: 145, x1: 72, y1: 185, value: 1)
+
+        // Instance #2: distant red office chair sitting beside outstretched hand (taller than 1.5*fh)
+        fillRect(&fgLabels, width: w, height: h, x0: 4, y0: 110, x1: 24, y1: 215, value: 2)
+
+        // Instance #3: suitcase sitting at bottom-right touching lower edge
+        fillRect(&fgLabels, width: w, height: h, x0: 185, y0: 205, x1: 230, y1: 254, value: 3)
+
+        let sel = ForegroundRescue.selectInstances(labels: fgLabels, personMask: person,
+                                                   width: w, height: h,
+                                                   faceBox: faceBox, rejectedFaces: [])
+        XCTAssertTrue(sel.primary.contains(1))
+        XCTAssertFalse(sel.allKept.contains(2), "Background chair beside hand must be rejected")
+        XCTAssertFalse(sel.allKept.contains(3), "Suitcase touching bottom edge must be rejected")
+
+        for i in fgLabels.indices where sel.allKept.contains(Int(fgLabels[i])) {
+            fgAlpha[i] = 255
+        }
+        let rescue = ForegroundRescue.composeRescueMask(fgAlpha: fgAlpha, labels: fgLabels,
+                                                        personMask: person, width: w, height: h,
+                                                        faceBox: faceBox, attachedInstances: sel.attachedObjects)
+        XCTAssertEqual(rescue[98 * w + 126], 255, "Strictly enclosed interior eye hole inside faceBox must be filled")
+        XCTAssertEqual(rescue[160 * w + 14], 0, "Background chair beside hand must stay 0")
+        XCTAssertEqual(rescue[230 * w + 205], 0, "Suitcase touching bottom edge must stay 0")
+    }
 }

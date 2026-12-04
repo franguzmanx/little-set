@@ -297,7 +297,8 @@ final class SubjectEdge {
                 float cover=clamp(dot(p.rgb-realBackground,direction)/max(energy,0.0001),0.0,1.0);
                 vec3 wFast = vec3(0.2126,0.7152,0.0722);
                 vec3 dpFast = (p.rgb + vec3(0.025)) / (dot(p.rgb,wFast) + 0.025) - (realBackground + vec3(0.025)) / (dot(realBackground,wFast) + 0.025);
-                float backlitSkin = smoothstep(0.75,0.95,a)
+                float backlitSkin = smoothstep(0.92,0.99,a)
+                    * smoothstep(0.65,0.90,coreAlpha)
                     * smoothstep(0.45,0.80,dot(realBackground,wFast))
                     * smoothstep(0.018,0.09,dot(dpFast,dpFast));
                 cover = max(cover, max(solidInterior, backlitSkin) * a);
@@ -329,7 +330,7 @@ final class SubjectEdge {
         // even when erosion has pulled the compositing matte past it.
         float strand = smoothstep(0.88,1.08,projection)*smoothstep(0.007,0.035,contrast)
                      *smoothstep(0.45,0.87,native.r);
-        float backlitWarmRim = smoothstep(0.75,0.95,a)*smoothstep(0.45,0.80,dot(old,w))*chroma;
+        float backlitWarmRim = smoothstep(0.92,0.99,a)*smoothstep(0.65,0.90,coreAlpha)*smoothstep(0.45,0.80,dot(old,w))*chroma;
         float protectOpaque = max(solidInterior, backlitWarmRim);
         vec3 normal = mix(room.rgb,p.rgb,a);
         float inferred = max(max(strand*native.r, protectOpaque*a), mix(a,fit,confidence));
@@ -347,7 +348,7 @@ final class SubjectEdge {
             * (1.0-smoothstep(0.45,0.70,a));
         float minimum = clamp(max(max(bounds.r,bounds.g),bounds.b),0.0,1.0)
             * (1.0-max(darkMullion,traced.r));
-        float exterior = smoothstep(0.008,0.045,outer.a)*smoothstep(0.025,0.18,native.r);
+        float exterior = smoothstep(0.008,0.045,outer.a)*smoothstep(0.02,0.12,inner.a)*smoothstep(0.14,0.38,native.r);
         inferred = max(inferred,minimum*exterior);
         vec3 premul = clamp(p.rgb-old*(1.0-inferred),vec3(0.0),vec3(inferred));
         vec3 replaced = room.rgb*(1.0-inferred)+premul;
@@ -356,7 +357,7 @@ final class SubjectEdge {
         // support, and keep the zero-alpha veto for an excluded bystander.
         float band = smoothstep(0.005,0.10,native.r)*smoothstep(0.008,0.065,min(inner.a,outer.a));
         band *= 1.0-smoothstep(0.80,0.98,native.r)*smoothstep(0.55,0.92,fit);
-        band *= (1.0-protectOpaque);
+        band *= (1.0-solidInterior);
         band = max(band,exterior*smoothstep(0.05,0.30,minimum-a));
         // The old wall can have a dark stripe next to a pale stripe. A change
         // in brightness alone is weak foreground evidence in a low-confidence matte.
@@ -380,13 +381,16 @@ final class SubjectEdge {
             vec3 b = history.rgb/history.a;
             vec3 bound = max((b-p.rgb)/max(b,vec3(0.00001)),(p.rgb-b)/max(1.0-b,vec3(0.00001)));
             float lower = clamp(max(max(bound.r,bound.g),bound.b),0.0,1.0);
-            vec3 target = p.rgb + min(1.0-lower,1.0-a)*(room.rgb-b);
-            vec3 camCode = mix(12.92*p.rgb,1.055*pow(max(p.rgb,vec3(0.0)),vec3(0.416667))-0.055,step(vec3(0.0031308),p.rgb));
+            vec3 target = clamp(p.rgb + min(1.0-lower,1.0-a)*(room.rgb-b), vec3(0.0), max(p.rgb, room.rgb) + vec3(0.02));
+            vec3 pSmooth = (p.rgb*2.0
+                + rgbAt(photo,pos+vec2(1.5,0.0)) + rgbAt(photo,pos-vec2(1.5,0.0))
+                + rgbAt(photo,pos+vec2(0.0,1.5)) + rgbAt(photo,pos-vec2(0.0,1.5)))/6.0;
+            vec3 camCode = mix(12.92*pSmooth,1.055*pow(max(pSmooth,vec3(0.0)),vec3(0.416667))-0.055,step(vec3(0.0031308),pSmooth));
             vec3 oldCode = mix(12.92*b,1.055*pow(max(b,vec3(0.0)),vec3(0.416667))-0.055,step(vec3(0.0031308),b));
             vec3 delta = 255.0*abs(camCode-oldCode);
             float error = max(max(delta.r,delta.g),delta.b);
-            float empty = 1.0-smoothstep(6.0,15.0,error);
-            float occupied = smoothstep(28.0,58.0,error)*smoothstep(0.12,0.45,a);
+            float empty = (1.0-smoothstep(6.0,14.0,error))*(1.0-smoothstep(0.15,0.40,a));
+            float occupied = smoothstep(32.0,64.0,error)*smoothstep(0.18,0.50,a)*smoothstep(0.02,0.12,inner.a);
             float mixed = smoothstep(0.0,0.055,a)*(1.0-smoothstep(0.94,0.995,a));
             coverage += mixed*(occupied*(max(lower,a)-coverage)-empty*coverage);
             c += mixed*(occupied*(target-c)+empty*(room.rgb-c));

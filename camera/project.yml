@@ -1,5 +1,6 @@
-# Generates the Xcode project for the Mac app + CoreMediaIO virtual camera extension.
+# Generates the Xcode project for a local/fork Mac app + CoreMediaIO virtual camera extension.
 # Before building: replace YOUR_TEAM_ID and com.example.littleset with your own Apple Developer Team ID and bundle identifier.
+# Builds "Little Set OSS.app" so it never overwrites an official "/Applications/Little Set.app" install.
 # See TRADEMARK.md before distributing modified builds.
 name: LittleSetCamera
 options:
@@ -23,13 +24,21 @@ packages:
     url: https://github.com/sparkle-project/Sparkle
     from: 2.6.0
 targets:
-  LittleSetApp:
+  LittleSetAccount:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: ../live3d/Sources/Account
+    settings:
+      base:
+        PRODUCT_NAME: LittleSetAccount
+  LittleSetOSS:
     type: application
     platform: macOS
     sources:
       - path: ../live3d/Sources/LiveSplat
-      - path: ../live3d/Sources/Account
     dependencies:
+      - { target: LittleSetAccount }
       - { package: MetalSplatter, product: MetalSplatter }
       - { package: MetalSplatter, product: SplatIO }
       - { package: RelightSplatter, product: RelightSplatter }
@@ -38,8 +47,8 @@ targets:
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Little Set
-        NSCameraUsageDescription: Little Set uses your camera to put you in front of the room you choose. Your video stays on this Mac.
+        CFBundleDisplayName: Little Set OSS
+        NSCameraUsageDescription: Little Set OSS reads your camera locally to place you in your chosen 3D room.
         NSHighResolutionCapable: true
         LSApplicationCategoryType: public.app-category.video
     entitlements:
@@ -51,7 +60,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.littleset.app
-        PRODUCT_NAME: Little Set
+        PRODUCT_NAME: Little Set OSS
   Camera:
     type: system-extension
     platform: macOS
@@ -59,8 +68,8 @@ targets:
     info:
       path: Extension/Info.plist
       properties:
-        CFBundleDisplayName: Little Set Camera
-        NSSystemExtensionUsageDescription: Shows your rendered room to other apps as a virtual camera.
+        CFBundleDisplayName: Little Set OSS Camera
+        NSSystemExtensionUsageDescription: Shows your rendered room to video call apps as a virtual camera.
         CMIOExtension:
           CMIOExtensionMachServiceName: "$(TeamIdentifierPrefix)com.example.littleset"
     entitlements:
