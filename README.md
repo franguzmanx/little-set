@@ -1,5 +1,7 @@
 # Little Set
 
+![Little Set: a realistic, relightable 3D room behind you on macOS video calls](DOCS/cover.jpg)
+
 A native macOS virtual camera app that puts a realistic, relightable 3D room behind you on video calls. Everything runs locally on Apple silicon - your video never leaves your Mac.
 
 - **Official signed Mac app + rooms:** [littleset.com](https://littleset.com) ($29.95 once, try free, 1 year of updates)
