@@ -1,0 +1,329 @@
+import AppKit
+import CoreImage
+import simd
+import XCTest
+@testable import LiveSplat
+
+final class SeatDirectionTests: XCTestCase {
+    func testOrientationLocksToSustainedLeftLightAndSurvivesReversal() {
+        var choice = RoomOrientation()
+        for t in 0..<3 { choice.observe(-0.4, at: Double(t), maximumGap: 1) }
+        XCTAssertNil(choice.mirrored)
+        for t in 3...60 { choice.observe(0.6, at: Double(t), maximumGap: 1) }
+        XCTAssertEqual(choice.mirrored, true)
+    }
+
+    func testOrientationDefaultsToAuthoredRoomForWeakConflictingOrMissingLight() {
+        for readings: [Double?] in [
+            [0.4, 0.4, 0.4, 0.4], [-0.03, -0.03, -0.03, -0.03],
+            [-0.45, -0.45, 0.5, 0.5], [nil, nil, nil, nil],
+            [nil, nil, -0.5, -0.5]
+        ] {
+            var choice = RoomOrientation()
+            for (t, side) in readings.enumerated() { choice.observe(side, at: Double(t), maximumGap: 1) }
+            for t in 4...50 { choice.observe(-0.8, at: Double(t), maximumGap: 1) }
+            XCTAssertEqual(choice.mirrored, false)
+        }
+        var gap = RoomOrientation()
+        gap.observe(-0.7, at: 0, maximumGap: 1)
+        gap.observe(-0.7, at: 2.5, maximumGap: 1)
+        gap.advance(to: 3)
+        XCTAssertEqual(gap.mirrored, false)
+    }
+
+    func testNewReaderStartsAnOpeningWindowWhilePreviewIsStillRunning() {
+        var choice = RoomOrientation()
+        XCTAssertFalse(choice.readersChanged(false))
+        choice.advance(to: 0)
+        choice.advance(to: 4)
+        XCTAssertTrue(choice.readersChanged(true))
+        XCTAssertNil(choice.mirrored)
+        for t in 100...103 { choice.observe(-0.7, at: Double(t), maximumGap: 1) }
+        XCTAssertFalse(choice.readersChanged(nil))
+        XCTAssertFalse(choice.readersChanged(true))
+        XCTAssertEqual(choice.mirrored, true)
+        XCTAssertFalse(choice.readersChanged(false))
+        XCTAssertTrue(choice.readersChanged(true))
+        XCTAssertNil(choice.mirrored)
+    }
+
+    func testUnreadableArtworkKeepsTheAuthoredOrientation() {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertFalse(RoomPrint.permitsMirror(in: missing))
+    }
+
+    func testReadableTextBlocksMirrorWhilePlainArtworkAllowsIt() throws {
+        func makeRoom(text: String?, vertical: Bool = false) throws -> URL {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 512, pixelsHigh: 512,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor(white: 0.9, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: 512, height: 512).fill()
+            if let text {
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.boldSystemFont(ofSize: 64),
+                    .foregroundColor: NSColor.black
+                ]
+                if vertical {
+                    let xform = NSAffineTransform()
+                    xform.translateX(by: 256, yBy: 256)
+                    xform.rotate(byDegrees: 90)
+                    xform.concat()
+                    (text as NSString).draw(at: NSPoint(x: -120, y: -32), withAttributes: attrs)
+                } else {
+                    (text as NSString).draw(at: NSPoint(x: 110, y: 220), withAttributes: attrs)
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: dir.appendingPathComponent("beauty.png"))
+            return dir
+        }
+
+        let plain = try makeRoom(text: nil)
+        let horizontal = try makeRoom(text: "STUDIO")
+        let vertical = try makeRoom(text: "STUDIO", vertical: true)
+        defer {
+            try? FileManager.default.removeItem(at: plain)
+            try? FileManager.default.removeItem(at: horizontal)
+            try? FileManager.default.removeItem(at: vertical)
+        }
+        XCTAssertTrue(RoomPrint.permitsMirror(in: plain))
+        XCTAssertFalse(RoomPrint.permitsMirror(in: horizontal))
+        XCTAssertFalse(RoomPrint.permitsMirror(in: vertical))
+    }
+
+    func testDirectionNeedsFrontalUnclippedSkinAndRejectsABriefReversal() throws {
+        func sample(right: Float) -> RoomMatch.Face? {
+            let rgba: [Float] = (0..<32).flatMap { i -> [Float] in
+                let value: Float = i % 8 < 4 ? 0.2 : right
+                return [value, value, value, 1]
+            }
+            return RoomMatch.cheeks(rgba, matte: Array(repeating: 1, count: 32))
+        }
+        let valid = try XCTUnwrap(sample(right: 0.8))
+        XCTAssertEqual(try XCTUnwrap(valid.sideForDirection(yaw: 0)), 0.6, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(valid.sideForDirection(yaw: 0, mirroredSet: true)), -0.6, accuracy: 1e-6)
+        XCTAssertNil(valid.sideForDirection(yaw: 0.35))
+        XCTAssertNil(valid.sideForDirection(yaw: nil))
+        XCTAssertNil(sample(right: 1))
+        var direction = FaceDirection()
+        for time in stride(from: 0.0, to: 10.0, by: 0.5) { direction.observe(0.6, at: time) }
+        XCTAssertNil(direction.accepted)
+        direction.observe(0.6, at: 10)
+        for time in 11...15 { direction.observe(-0.6, at: Double(time)) }
+        direction.observe(valid.sideForDirection(yaw: 0.5), at: 16)
+        for time in 17...26 { direction.observe(-0.6, at: Double(time)) }
+        XCTAssertEqual(direction.accepted, 0.6)
+        direction.observe(-0.6, at: 27)
+        XCTAssertEqual(direction.accepted, -0.6)
+        var slowCamera = FaceDirection()
+        for time in stride(from: 0.0, through: 10.5, by: 1.5) {
+            slowCamera.observe(0.6, at: time, maximumGap: 1.6)
+        }
+        XCTAssertEqual(slowCamera.accepted, 0.6)
+    }
+
+    func testFirstKeyCountsOnlyTimeBetweenUsableCheeks() {
+        var direction = FaceDirection()
+        for t in 0...5 { direction.observe(0.5, at: Double(t)) }
+        direction.observe(nil, at: 6)
+        for t in 9...13 { direction.observe(0.5, at: Double(t)) }
+        XCTAssertNil(direction.accepted)
+        direction.observe(0.5, at: 14)
+        XCTAssertEqual(direction.accepted, 0.5)
+    }
+
+    func testAnOcclusionAfterEvenLightCannotEstablishANewKey() {
+        var direction = FaceDirection()
+        for time in [0.0, 0.5, 1] { direction.observe(0.05, at: time) }
+        for time in stride(from: 1.5, through: 3.5, by: 0.5) { direction.observe(-0.45, at: time) }
+        direction.observe(nil, at: 4)
+        XCTAssertEqual(direction.accepted, 0.05)
+        for time in stride(from: 5.0, through: 15.0, by: 0.5) { direction.observe(-0.45, at: time) }
+        XCTAssertEqual(direction.accepted, -0.45)
+    }
+
+    func testBenchMovesContinuouslyAtConstantPowerAndHoldsWithoutDirections() throws {
+        let mix = StateMix()
+        let m = PersonLight.neutralM
+        let recipe = StateMix.Recipe(level: [0,1,0], mired: [m,m,m], cam: m)
+        mix.states = ["day": recipe]
+        let mean: [CGFloat] = [0.5,1,2], col: [[CGFloat]] = Array(repeating: [1,1,1], count: 3)
+        for (i,x) in [-1.0,0,1].enumerated() {
+            mix.fixtures.append(.init(name: String(i), at: i, level: 2, mired: m, baked: nil,
+                                      sun: false, lit: true, source: .init(direction: CGPoint(x:x,y:0),kind:"area")))
+        }
+        var previous = -Double.infinity
+        for side: Double in [-0.95,-0.6,-0.3,-0.20001,-0.2,0,0.15,0.2,0.20001,0.3,0.7,0.95] {
+            let levels = mix.fitDirection(recipe, side: side, altitude: -18, mean: mean, col: col).level
+            let power = zip(levels,mean).map(*)
+            XCTAssertEqual(power.reduce(0,+), 1, accuracy: 1e-9)
+            let balance = power[2] - power[0]
+            let threshold = Double(Float(0.20))
+            let fraction = min(1, max(0, (abs(side) - threshold) / (0.33 - threshold)))
+            XCTAssertEqual(balance, fraction * side, accuracy: 1e-9)
+            XCTAssertGreaterThanOrEqual(balance, previous)
+            previous = balance
+        }
+        for i in mix.fixtures.indices {
+            let position = try XCTUnwrap(mix.fixtures[i].source).direction
+            mix.fixtures[i].source = .init(direction: position, kind: "point")
+        }
+        let practicals = mix.fitDirection(recipe, side: -0.7, altitude: -18, mean: mean, col: col)
+        XCTAssertEqual(practicals.level[0] * mean[0], 0.7, accuracy: 1e-9)
+        for i in mix.fixtures.indices { mix.fixtures[i].source = nil }
+        XCTAssertEqual(mix.fitDirection(recipe, side: 0.8, altitude: 20, mean: mean, col: col).level, recipe.level)
+    }
+
+    // Asset integration. The original EXRs are distributed separately from SwiftPM.
+    func testBenchSwitchesOnInstalledRoomAssets() throws {
+        guard let root = ProcessInfo.processInfo.environment["SIDE_TEST_PLACES"] else {
+            throw XCTSkip("Set SIDE_TEST_PLACES to the directory containing the three original room sets.")
+        }
+        for name in ["b12_it20_tall", "b13_08_r8", "b14_10_r8"] {
+            try checkRoom(URL(fileURLWithPath: root).appendingPathComponent(name))
+        }
+    }
+
+    private func loadRig(_ folder: URL) throws -> (StateMix, [CGFloat], [[CGFloat]]) {
+        let mix = StateMix(), context = CIContext(), space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("set.json"))) as? [String:Any])
+        let rig = try XCTUnwrap(json["lights3d"] as? [String:Any])
+        let h = try XCTUnwrap(rig["head"] as? [Double]), head = SIMD3(h[0],h[1],h[2])
+        var mean = [CGFloat](), col = [[CGFloat]]()
+        for f in try XCTUnwrap(json["fixtures"] as? [[String:Any]]) {
+            let name = try XCTUnwrap(f["name"] as? String)
+            var rgb = SIMD3<Double>.zero
+            if let file = f["person"] as? String {
+                let image = try XCTUnwrap(CIImage(contentsOf: folder.appendingPathComponent(file)))
+                let average = image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey:CIVector(cgRect:image.extent)])
+                var p = SIMD4<Float>.zero
+                context.render(average, toBitmap:&p, rowBytes:16, bounds:CGRect(x:0,y:0,width:1,height:1), format:.RGBAf, colorSpace:space)
+                rgb = SIMD3(Double(p.x),Double(p.y),Double(p.z)) / Double(max(0.0001,p.w))
+            }
+            let y = simd_dot(rgb, SIMD3(0.2126,0.7152,0.0722))
+            let baked = (f["plate"] as? String).flatMap { Double($0.prefix(while: { $0.isNumber })) }
+            mix.fixtures.append(.init(name:name, at:mean.count, level:try XCTUnwrap(f["level"] as? Double),
+                mired:1e6 / (try XCTUnwrap(f["kelvin"] as? Double)), baked:baked, sun:false, lit:true,
+                source:SeatSource.read(rig[name],head:head)))
+            mean.append(y)
+            col.append(y > 0 ? [rgb.x/y,rgb.y/y,rgb.z/y] : [1,1,1])
+        }
+        mix.states = try XCTUnwrap(mix.decodeRecipes(json, mean: mean, col: col))
+        return (mix, mean, col)
+    }
+
+    func testUnconfirmedSidePreservesRenderedAuthoredLevelsInAllThreeRooms() throws {
+        guard let root = ProcessInfo.processInfo.environment["SIDE_TEST_PLACES"] else {
+            throw XCTSkip("The room fixtures are installed separately.")
+        }
+        for name in ["b12_it20_tall", "b13_08_r8", "b14_10_r8"] {
+            let (mix, mean, col) = try loadRig(URL(fileURLWithPath: root).appendingPathComponent(name))
+            for sensors in [false, true] {
+                mix.resetCamera()
+                mix.test = ["STATE_ALT": 39]
+                if sensors { mix.test["STATE_LUX"] = 618; mix.test["STATE_K"] = 6519 }
+                let state = sensors && mix.states["overcast"] != nil ? "overcast" : "day"
+                let recipe = try XCTUnwrap(mix.states[state])
+                let authored = recipe.level.map { Double(($0 * 1000).rounded() / 1000).bitPattern }
+                mix.sunOwner = state
+                func step(_ side: Double?, _ tick: Int) throws -> [UInt64] {
+                    mix.test["STATE_SIDE"] = side
+                    let seen = mix.seen(at: Double(tick), solarAltitude: 0)
+                    mix.applied = StateRule.shares(seen, available: Array(mix.states.keys))
+                    XCTAssertEqual(mix.applied, [state: 1])
+                    mix.updateDirection(seen: seen, elapsed: 1, mean: mean, col: col)
+                    return try XCTUnwrap(mix.targetRecipe).level.map { Double($0).bitPattern }
+                }
+                XCTAssertEqual(try step(nil, 0), authored, name)
+                for tick in 1...12 { XCTAssertEqual(try step(-0.19, tick), authored, name) }
+                for tick in 13...24 { XCTAssertEqual(try step(Double(Float(0.20)), tick), authored, name) }
+                for tick in 25...34 { XCTAssertEqual(try step(0.8, tick), authored, name) }
+                XCTAssertNotEqual(try step(0.8, 35), authored, name)
+                XCTAssertEqual(try step(0.05, 36), authored, name)
+            }
+        }
+    }
+
+    private func checkRoom(_ folder: URL) throws {
+        let (mix, mean, col) = try loadRig(folder)
+        mix.applied = ["day": 1]
+        mix.sunOwner = "day"
+        let recipe = mix.blendedRecipe(count: mean.count)
+        for sign in [-1.0, 1.0] {
+            let side = sign * (StateRule.softSide + 1e-10)
+            let fitted = mix.fitDirection(recipe, side: side, altitude: 35, mean: mean, col: col)
+            for (original, adjusted) in zip(recipe.level, fitted.level) {
+                XCTAssertEqual(adjusted, original, accuracy: 1e-6, folder.lastPathComponent)
+            }
+        }
+        func levels(_ side: Double, sensors: Bool, altitude: Double = 35) throws -> StateMix.Recipe {
+            mix.resetCamera()
+            mix.test = ["STATE_ALT":altitude, "STATE_SIDE":side]
+            if sensors {
+                mix.test["STATE_LUX"] = altitude > 0 ? 400 : 14
+                mix.test["STATE_K"] = altitude > 0 ? 5500 : 2917
+            }
+            var seen = mix.seen(at:0,solarAltitude:0)
+            for time in stride(from:0.5,through:120,by:0.5) {
+                seen = mix.seen(at:time,solarAltitude:0)
+                let shares = StateRule.shares(seen, available: Array(mix.states.keys))
+                mix.applied = shares
+                mix.updateDirection(seen:seen, elapsed:0.5, mean:mean, col:col)
+            }
+            return try XCTUnwrap(mix.targetRecipe)
+        }
+        let left = try levels(-0.5,sensors:true), right = try levels(0.5,sensors:true), even = try levels(0,sensors:true)
+        XCTAssertEqual(left.level, try levels(-0.5,sensors:false).level)
+        XCTAssertEqual(right.level, try levels(0.5,sensors:false).level)
+        XCTAssertEqual(even.level, try levels(0,sensors:false).level)
+        let wb = PersonLight.gain(mired: recipe.cam)
+        func light(_ fitted: StateMix.Recipe) -> (power: Double, moment: Double) {
+            var power = 0.0, moment = 0.0
+            for f in mix.fixtures {
+                let i = f.at, tint = f.plateGain(mired: fitted.mired[i])
+                let rgb = (0..<3).map { col[i][$0] * tint[$0] / wb[$0] }
+                let y = fitted.level[i] * mean[i] * (0.2126*rgb[0] + 0.7152*rgb[1] + 0.0722*rgb[2])
+                power += y
+                moment += y * (f.source?.x ?? 0)
+            }
+            return (power, moment / power)
+        }
+        XCTAssertLessThan(light(left).moment, 0, folder.lastPathComponent)
+        XCTAssertGreaterThan(light(right).moment, 0, folder.lastPathComponent)
+        XCTAssertEqual(even.level, recipe.level)
+        for levels in [left,right,even] { XCTAssertEqual(light(levels).power,light(recipe).power,accuracy:1e-9) }
+        _ = try levels(0.5, sensors: false)
+        mix.test["STATE_SIDE"] = -0.5
+        let turn = mix.seen(at: 120.5, solarAltitude: 35)
+        XCTAssertEqual(turn.side, 0.5)
+        mix.updateDirection(seen: turn, elapsed: 0.5, mean: mean, col: col)
+        for (held, before) in zip(try XCTUnwrap(mix.targetRecipe).level, right.level) {
+            XCTAssertEqual(held, before, accuracy: 0.00001)
+        }
+        print("Bench \(folder.lastPathComponent): left \(light(left)), even \(light(even)), right \(light(right)), authored seat \(light(recipe).power)")
+        mix.applied = ["day":0.4, (mix.states["night"] != nil ? "night" : "evening"):0.6]
+        let blended = mix.blendedRecipe(count: mean.count)
+        let fit = mix.fitDirection(blended, side: -0.6, altitude: 0, mean: mean, col: col)
+        let cameraGain = PersonLight.gain(mired: blended.cam)
+        let viewed = col.map { color in zip(color, cameraGain).map { $0 / $1 } }
+        XCTAssertEqual(mix.seatLight(blended,mean:mean,col:viewed).0,
+                       mix.seatLight(fit,mean:mean,col:viewed).0, accuracy: 1e-9)
+        let night = try levels(0.8,sensors:false,altitude:-20)
+        XCTAssertEqual(night.level, try levels(0.8,sensors:true,altitude:-20).level)
+        let warm = try levels(0.19,sensors:true,altitude:-25)
+        XCTAssertEqual(warm.level, try levels(0.19,sensors:false,altitude:-25).level)
+        print("Warm sensor and nil \(folder.lastPathComponent): " + zip(mix.fixtures,warm.level).map { String(format:"%@ %.6f",$0.name,$1) }.joined(separator:" "))
+        for f in mix.fixtures where f.source?.kind == "sun" {
+            XCTAssertEqual(even.level[f.at], recipe.level[f.at])
+            XCTAssertEqual(night.level[f.at], 0)
+        }
+    }
+}

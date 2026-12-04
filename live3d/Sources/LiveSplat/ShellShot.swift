@@ -1,0 +1,161 @@
+// Interface capture, for review screenshots only. Off unless UI_SHOT is set. It never shows anything on screen:
+//   - accessory activation policy (no Dock icon, never frontmost, never takes focus);
+//   - the window sits far outside every display; the window server still composites it and the process reads back its own window
+//     (no screen recording permission);
+//   - no engine, no camera, no virtual camera, no network: the main window shows the set's still picture where the live picture goes,
+//     and the camera list is two generic names;
+//   - preferences go to a private defaults suite, removed at the end.
+// UI_SHOT=<png> UI_SCREEN=main|settings|menubar APPEARANCE=light|dark [ACCOUNT=free|pro] [RECORDING=1] [UI_WIDTH=<pt>]  LiveSplat <set> <out>
+//   menubar: the menu bar glyph as macOS tints a template image, on a light and a dark bar (no window at all).
+import SwiftUI
+import AppKit
+import AVFoundation
+
+enum UIShot {
+    static let env = ProcessInfo.processInfo.environment
+    static var active: Bool { env["UI_SHOT"] != nil }
+    static let suite = "dev.local.livesplat.uishot"
+
+    static func run() -> Never {
+        let app = UIShotApp.shared
+        app.setActivationPolicy(.accessory)
+        let d = UIShotDelegate()
+        app.delegate = d
+        app.run()
+        exit(0)
+    }
+}
+
+/// Reports itself as active so AppKit draws the active look without the app ever being frontmost.
+final class UIShotApp: NSApplication {
+    override var isActive: Bool { true }
+}
+
+/// An off-screen window that draws as if it were the key window. The three `_has…Appearance` names are AppKit-private; only the
+/// capture creates this class (as in experiments/app-ui/shell/Capture.swift), so the live windows never use them.
+final class ShotWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+    override var canBecomeKey: Bool { true }
+    override func constrainFrameRect(_ r: NSRect, to s: NSScreen?) -> NSRect { r }       // allow a position outside every display
+    @objc(_hasActiveAppearance) func shotActive() -> Bool { true }
+    @objc(_hasKeyAppearance) func shotKey() -> Bool { true }
+    @objc(_hasMainAppearance) func shotMain() -> Bool { true }
+}
+
+/// The main window as the product shows it, with the set's still picture under the controls.
+private struct MainShot: View {
+    let picture: NSImage?
+    var body: some View {
+        ZStack {
+            if let pic = picture { Image(nsImage: pic).resizable().aspectRatio(contentMode: .fill) } else { Color.gray }
+            MainOverlay()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+        .ignoresSafeArea()
+    }
+}
+
+final class UIShotDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow?
+    private let far = NSPoint(x: -30000, y: -30000)
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        UserDefaults.standard.removePersistentDomain(forName: UIShot.suite)
+        let store = UserDefaults(suiteName: UIShot.suite)!
+        let screen = UIShot.env["UI_SCREEN"] ?? "main"
+        let dark = UIShot.env["APPEARANCE"] == "dark"
+        let model = AppUIModel(engine: nil, setDir: platesDir, defaults: store)
+        model.readOnly = true
+        model.cameras = [CameraChoice(id: "a", name: "Built-in Camera", symbol: "laptopcomputer"),
+                         CameraChoice(id: "b", name: "External Camera", symbol: "web.camera")]
+        model.current = "a"; model.engineCamera = "a"; model.cameraAccess = .authorized
+        switch UIShot.env["UI_CALL_CAM"] {
+        case "needsApproval": model.callCamera = .needsApproval
+        case "stale": model.callCamera = .ready; model.staleCallApps = ["Chrome", "WhatsApp"]
+        case "pickOnce": model.callCamera = .ready; model.callCameraUsedOnce = false; model.callHintDismissed = false
+        case "loginOffer": model.callCamera = .ready; model.callCameraUsedOnce = true; model.openAtLoginEnabled = false; model.loginOfferDismissed = false
+        case "live": model.callCamera = .ready; model.callCameraUsedOnce = true; model.openAtLoginEnabled = true; model.callCameraLive = true
+        case "ready": model.callCamera = .ready; model.callCameraUsedOnce = true; model.openAtLoginEnabled = true
+        default: model.callCamera = .notIncluded
+        }
+        if let id = UIShot.env["NOTICE"] { model.notice = Notice.named(id) }
+        if UIShot.env["UI_OFF"] == "1" { model.on = false }
+        if UIShot.env["RECORDING"] == "1" { ClipUI.shared.recording = true; ClipUI.shared.seconds = 12; model.recordClip = { } }
+        if screen == "menubar" { menuBarShot(); exit(0) }
+
+        let w: NSWindow
+        if screen == "main" {
+            let hc = NSHostingController(rootView: MainShot(picture: model.room.flatMap { RoomCatalog.picture(for: $0, thumbnail: false) }).environment(model).environment(\.controlActiveState, .key))
+            hc.sizingOptions = []
+            w = ShotWindow(contentViewController: hc)
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            let width = Double(UIShot.env["UI_WIDTH"] ?? "") ?? 880
+            w.setContentSize(NSSize(width: width, height: width * 9 / 16))
+        } else {
+            w = SettingsWindow.make(model: model, shot: true, defaults: store)
+        }
+        w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        w.setFrameOrigin(far)
+        w.orderFrontRegardless()
+        window = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
+            w.setFrameOrigin(far)                         // a size change from the pane moves the frame; put it back off-screen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in shootChecked(w, tries: 5) }
+        }
+    }
+
+    /// The window server sometimes hands back a partial read (seen: 4 x 2 px). Keep a picture only at the window's full size.
+    private func shootChecked(_ w: NSWindow, tries: Int) {
+        if shoot(w) || tries <= 1 {
+            UserDefaults.standard.removePersistentDomain(forName: UIShot.suite)
+            exit(0)
+        }
+        w.setFrameOrigin(far)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in shootChecked(w, tries: tries - 1) }
+    }
+
+    @discardableResult private func shoot(_ w: NSWindow) -> Bool {
+        // View.cacheDisplay draws nothing of SwiftUI's GPU layers (glass, pictures), so ask the window server for this one window.
+        // A process may read its own windows without the screen recording permission. Looked up by name: the SDK hides the call.
+        typealias WindowImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { fail("no window capture call", 3) }
+        let create = unsafeBitCast(sym, to: WindowImage.self)
+        let onlyThisWindow: UInt32 = 1 << 3, boundsIgnoreShadow: UInt32 = 1 << 0, bestResolution: UInt32 = 1 << 3
+        guard let cg = create(.null, onlyThisWindow, UInt32(w.windowNumber), boundsIgnoreShadow | bestResolution)?.takeRetainedValue() else { fail("no image", 4) }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        // A whole window has the window's shape and at least 1 px per point. The pixel scale may differ from backingScaleFactor
+        // (a scaled display mode gave 1.8 px per point, 2026-11-24), so the scale itself is not checked.
+        let ratio = (CGFloat(rep.pixelsWide) / max(CGFloat(rep.pixelsHigh), 1)) / (w.frame.width / w.frame.height)
+        guard CGFloat(rep.pixelsWide) >= w.frame.width - 2, abs(ratio - 1) < 0.01 else { print("ui shot: partial read \(rep.pixelsWide) x \(rep.pixelsHigh) px, trying again"); return false }
+        guard let png = rep.representation(using: .png, properties: [:]), let path = UIShot.env["UI_SHOT"] else { fail("no png", 5) }
+        do { try png.write(to: URL(fileURLWithPath: path)) } catch { fail("cannot write \(path)", 6) }
+        print(String(format: "ui shot: %@ %.0f x %.0f pt, %d x %d px", UIShot.env["UI_SCREEN"] ?? "main", w.frame.width, w.frame.height, rep.pixelsWide, rep.pixelsHigh))
+        return true
+    }
+
+    /// The template glyph at 2x on a light and a dark menu bar, tinted as macOS tints templates (black / white).
+    private func menuBarShot() {
+        let glyph = Brand.menuBarImage(), scale: CGFloat = 4, cell = NSSize(width: 44, height: 24)
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(cell.width * 2 * scale), pixelsHigh: Int(cell.height * scale), bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = NSSize(width: cell.width * 2, height: cell.height)
+        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        for (i, (bar, ink)) in [(NSColor(white: 0.93, alpha: 1), NSColor.black), (NSColor(white: 0.16, alpha: 1), NSColor.white)].enumerated() {
+            let r = NSRect(x: CGFloat(i) * cell.width, y: 0, width: cell.width, height: cell.height)
+            bar.setFill(); r.fill()
+            let tinted = NSImage(size: glyph.size, flipped: false) { b in glyph.draw(in: b); ink.set(); b.fill(using: .sourceAtop); return true }
+            tinted.draw(in: NSRect(x: r.midX - glyph.size.width / 2, y: r.midY - glyph.size.height / 2, width: glyph.size.width, height: glyph.size.height))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]), let path = UIShot.env["UI_SHOT"] else { fail("no png", 5) }
+        do { try png.write(to: URL(fileURLWithPath: path)) } catch { fail("cannot write \(path)", 6) }
+        print("ui shot: menubar \(rep.pixelsWide) x \(rep.pixelsHigh) px")
+    }
+
+    private func fail(_ message: String, _ code: Int32) -> Never {
+        FileHandle.standardError.write(Data("ui shot: \(message)\n".utf8)); exit(code)
+    }
+}

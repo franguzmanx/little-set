@@ -1,0 +1,479 @@
+import CoreImage
+
+// The soft edge in the camera already contains some of the original room.
+// Estimate both local colours and replace only the background contribution.
+final class SubjectEdge {
+    private var generation=0
+    private var historyFrame = -1
+    var metalInputs: BoundaryInputs?
+    private var pool = BufPool(Int(W), Int(H))
+    private var historySize = CGSize(width: W, height: H)
+    private var history: CIImage?
+    private let historyQueue = DispatchQueue(label:"camera background history")
+    private final class HistoryRead {
+        let ready = DispatchGroup()
+        var image: CIImage?
+    }
+    private var historyRead: HistoryRead?
+    private var nextObservation: CIImage?
+
+    // This frame composites against the previous observation. The new one is
+    // first needed by the next frame, after today's output has been submitted.
+    func submitHistory(meter: LiveFrameMeter?) {
+        guard let sample = nextObservation else { return }
+        nextObservation = nil
+        let read = HistoryRead()
+        historyRead = read
+        historyQueue.async(group:read.ready) { [pool] in
+            let started = meter?.threadSystemTime()
+            read.image = pool.keep(sample,sample.extent,linearSpace)
+            meter?.finish("edge history worker",since:started)
+        }
+    }
+
+    private func consumeHistory() {
+        guard let read = historyRead else { return }
+        read.ready.wait()
+        history = read.image
+        historyRead = nil
+    }
+    private var heldBackground: CIImage?
+    private var pendingObservation: (() -> CIImage?)?
+    private var lastHold = -1000
+    private var lastPose = CGPoint.zero
+    private var lastCameraToMatte = CGAffineTransform.identity
+
+    // Alpha encodes confidence and age. A cleared position needs two agreeing
+    // camera samples. A covered position expires after 2.5 s at 30 fps.
+    private static let record = CIColorKernel(source: """
+    kernel vec4 record(__sample camera, __sample mask, __sample past) {
+        vec3 old = past.rgb/max(past.a,0.001);
+        float age = max(0.0,past.a-0.02);
+        if (mask.r < 0.015) {
+            vec3 delta = abs(sqrt(max(camera.rgb,vec3(0.0)))-sqrt(max(old,vec3(0.0))));
+            float agrees = step(max(max(delta.r,delta.g),delta.b),0.06)*step(0.49,past.a);
+            age = mix(0.5,1.0,agrees);
+            old = camera.rgb;
+        }
+        return vec4(old*age,age);
+    }
+    """)
+    // Only an independently tracked part can reclaim photographed pixels here.
+    // A visible change must agree with a previously observed empty background.
+    private static let held = CIColorKernel(source:"""
+    kernel vec4 held(__sample matte, __sample frame, __sample past, __sample tracked) {
+        vec3 empty = past.rgb/max(0.001,past.a);
+        vec3 delta = abs(sqrt(max(frame.rgb,0.0))-sqrt(max(empty,0.0)));
+        float occupied=smoothstep(0.115,0.24,max(delta.r,max(delta.g,delta.b)));
+        float a=max(matte.r,tracked.r*occupied*smoothstep(0.50,0.64,past.a));
+        return vec4(vec3(a),1.0);
+    }
+    """)
+
+    func heldMatte(_ matte: CIImage, camera: CIImage, support: CIImage, pose: CGPoint,
+                   cameraToMatte: CGAffineTransform, frame: Int, probe: ((String, CIImage) -> Void)?) -> CIImage {
+        guard abs(pose.x-lastPose.x)<=0.1, abs(pose.y-lastPose.y)<=0.1, cameraToMatte==lastCameraToMatte else {
+            heldBackground=nil
+            return matte
+        }
+        if frame-lastHold>1 {
+            consumeHistory()
+            heldBackground = pendingObservation?() ?? history
+        }
+        lastHold=frame
+        guard let heldBackground,
+              let region=HeldPieces.connected(camera,heldBackground,support,matte) else { return matte }
+        probe?("held-support",support.cropped(to:matte.extent))
+        probe?("held-background",heldBackground.cropped(to:matte.extent))
+        return Self.held?.apply(extent:matte.extent,arguments:[matte,camera,heldBackground,region]) ?? matte
+    }
+
+    private static let seed = CIColorKernel(source: """
+    kernel vec4 seed(__sample p, __sample m, float outside) {
+        float a = mix(smoothstep(0.82,0.98,m.r), 1.0-smoothstep(0.02,0.18,m.r),outside);
+        return vec4(p.rgb*a,a);
+    }
+    """)
+    // An exposed window mullion can continue into the uncertain matte against
+    // the temple. Trace only thin dark lines with a bright surface on both sides.
+    private static let ridge = CIKernel(source: """
+    float light(sampler cam, vec2 d) {
+        return sqrt(max(0.0,dot(sample(cam,samplerTransform(cam,d)).rgb,vec3(0.2126,0.7152,0.0722))));
+    }
+    float flanks(sampler cam, vec2 d, vec2 v) {
+        return min(light(cam,d+v),light(cam,d-v));
+    }
+    kernel vec4 ridge(sampler cam, __sample matte) {
+        vec2 d = destCoord();
+        float l = light(cam,d);
+        float peak = max(max(flanks(cam,d,vec2(6.0,0.0)),flanks(cam,d,vec2(0.0,6.0))),
+                         max(flanks(cam,d,vec2(4.24,4.24)),flanks(cam,d,vec2(4.24,-4.24))));
+        return vec4(max(0.0,peak-l),matte.r,0.0,1.0);
+    }
+    """)
+    private static let trace = CIKernel(source: """
+    vec2 ridgeAt(sampler lines, vec2 d) { return sample(lines,samplerTransform(lines,d)).rg; }
+    float follow(sampler lines, vec2 start, vec2 direction, float strength) {
+        vec2 p = start;
+        vec2 side = vec2(-direction.y,direction.x)*1.6;
+        float previousMask = 1.0;
+        for (int i=0; i<9; i++) {
+            p += direction*4.0;
+            vec2 center = ridgeAt(lines,p);
+            vec2 left = ridgeAt(lines,p-side);
+            vec2 right = ridgeAt(lines,p+side);
+            if (left.r >= center.r && left.r >= right.r) { center=left; p-=side; }
+            else if (right.r > center.r) { center=right; p+=side; }
+            strength=min(strength,center.r);
+            if (strength<0.21 || center.g>=0.80) { return 0.0; }
+            if (i>=3 && max(previousMask,center.g)<0.08) { return strength; }
+            previousMask=center.g;
+        }
+        return 0.0;
+    }
+    kernel vec4 trace(sampler lines) {
+        vec2 d=destCoord();
+        vec2 here=ridgeAt(lines,d);
+        float v=0.0;
+        if (here.g>0.01 && here.g<0.80 && here.r>0.21) {
+            for (int k=0; k<8; k++) {
+                float angle=float(k)*0.78539816;
+                v=max(v,follow(lines,d,vec2(cos(angle),sin(angle)),here.r));
+            }
+        }
+        return vec4(vec3(smoothstep(0.21,0.27,v)*(1.0-smoothstep(0.7,0.8,here.g))),1.0);
+    }
+    """)
+    // Shared by the reference and sparse Metal compositors. A linear mixture
+    // cannot be brighter than both of its endpoints. A photographed backlit
+    // rim can be, even on the opaque side of Vision's silhouette.
+    static let backlitRim = """
+    vec3 replaceRimLight(vec3 composite, vec3 camera, vec3 room, float a,
+                         vec3 own, vec3 old, float support) {
+        vec3 w = vec3(0.2126, 0.7152, 0.0722);
+        old = max(old, vec3(0.0));
+        own = max(own, vec3(0.0));
+        float wall = dot(old, w), subject = dot(own, w);
+        float peak = smoothstep(0.0, 0.025, sqrt(max(0.0, dot(camera, w))) - sqrt(wall));
+        float backlit = smoothstep(0.02, 0.08, sqrt(wall) - sqrt(subject));
+        // Retain as much of the old light as the new surrounding colour can
+        // supply in every channel. Ignore channels without a resolved contrast.
+        vec3 loss = clamp((old - max(room, own)) / max(old - own, vec3(0.001)), 0.0, 1.0);
+        loss *= smoothstep(vec3(0.02), vec3(0.08), sqrt(old) - sqrt(own));
+        float amount = peak * backlit * max(loss.r, max(loss.g, loss.b))
+                     * smoothstep(0.008, 0.065, support) * smoothstep(0.08, 0.5, a);
+        vec3 base = mix(room, own, a);
+        float excess = max(dot(composite - base, w), 0.0);
+        vec3 removed = min(max(composite - base, vec3(0.0)), old * (excess / max(wall, 0.001)));
+        return composite - amount * removed;
+    }
+    """
+
+    // An edge estimate can still contain light from the old wall. Measure only
+    // the component beyond both nearby interior samples along the wall colour
+    // direction. Keep alpha, strand geometry and orthogonal colour detail.
+    static let residualRim = """
+    vec3 removeWallSpill(vec3 c, vec3 camera, vec3 room, float coverage,
+                         vec3 own1, vec3 own2, vec3 wall, float support) {
+        vec3 axis = wall - (own1 + own2) * 0.5;
+        float energy = dot(axis, axis);
+        vec3 interior = dot(own1 - own2, axis) > 0.0 ? own1 : own2;
+        vec3 base = mix(room, interior, coverage);
+        float visible = max(dot(c - base, axis), 0.0);
+        float captured = max(dot(camera - interior, axis), 0.0);
+        float loss = clamp(dot(wall - room, axis) / max(energy, 0.0001), 0.0, 1.0);
+        float amount = min(visible, coverage * captured) / max(energy, 0.0001);
+        return c - axis * (amount * loss * support * smoothstep(0.002, 0.026, energy));
+    }
+    """
+
+    // The camera can record a bright ridge even when Vision's foreground is
+    // opaque. Estimate local radiance on both sides of the matte normal.
+    // Preserve coverage, foreground hue, and any highlight the room supports.
+    static func photographicRim(samplerType: String) -> String {
+        """
+        vec4 photographicRim(vec4 subject, vec3 room, vec3 camera, \(samplerType) photo,
+                             \(samplerType) alpha, vec2 pos, vec2 size, float support, float traced) {
+            if (subject.a <= 0.0 || support < 0.006 || traced >= 0.15) { return subject; }
+            // Outside the sensor there is no evidence of wall or foreground.
+            vec2 margin = min(pos, size - pos) - vec2(0.5);
+            if (min(margin.x, margin.y) < 5.0) { return subject; }
+            vec2 dx = vec2(5.0, 0.0), dy = vec2(0.0, 5.0);
+            vec2 grad = vec2(rgbAt(alpha, pos + dx).r - rgbAt(alpha, pos - dx).r,
+                             rgbAt(alpha, pos + dy).r - rgbAt(alpha, pos - dy).r);
+            float strength = length(grad);
+            if (strength < 0.08) { return subject; }
+            vec2 n = grad / strength;
+            vec2 marginLeft = margin - 10.0 * abs(n);
+            if (min(marginLeft.x, marginLeft.y) < 0.0) { return subject; }
+            float confidence = smoothstep(0.08, 0.25, strength)
+                * smoothstep(0.75, 0.97, rgbAt(alpha, pos + 7.0*n).r)
+                * (1.0 - smoothstep(0.03, 0.25, rgbAt(alpha, pos - 7.0*n).r));
+            if (confidence <= 0.0) { return subject; }
+
+            vec3 w = vec3(0.2126, 0.7152, 0.0722);
+            float f1 = dot(rgbAt(photo, pos + 5.0*n), w), f2 = dot(rgbAt(photo, pos + 7.0*n), w),
+                  f3 = dot(rgbAt(photo, pos + 10.0*n), w);
+            float b1 = dot(rgbAt(photo, pos - 5.0*n), w), b2 = dot(rgbAt(photo, pos - 7.0*n), w),
+                  b3 = dot(rgbAt(photo, pos - 10.0*n), w);
+            // The median rejects a single crossing hair or noisy endpoint.
+            float own = max(min(f1, f2), min(max(f1, f2), f3));
+            float wall = max(min(b1, b2), min(max(b1, b2), b3));
+            float raw = dot(camera, w), next = dot(room, w);
+            // The immediate interior can still contain the tail of a bright
+            // ridge. Extend the estimate only while that tail keeps falling
+            // inside the subject. A flat or rising profile keeps its own light.
+            float peakEvidence = max(raw - max(own, wall), 0.0);
+            vec2 deep = pos + 22.0*n;
+            vec2 deepMargin = min(deep, size - deep);
+            if (peakEvidence > 0.0 && f1 > f3 && min(deepMargin.x, deepMargin.y) >= 0.5) {
+                float f4 = dot(rgbAt(photo, pos + 15.0*n), w), f5 = dot(rgbAt(photo, deep), w);
+                float tail = smoothstep(0.0, 0.025, peakEvidence)
+                    * smoothstep(0.004, 0.025, f1-f3) * smoothstep(0.004, 0.025, f3-f4)
+                    * smoothstep(0.97, 0.995, rgbAt(alpha, deep).r);
+                float core = mix(max(f4, f5), f5, smoothstep(0.004, 0.025, f4-f5));
+                own = mix(own, min(own, core), tail);
+            }
+            // Preserve recorded texture along the contour. Only neighbours
+            // of comparable coverage can say how bright this detail is.
+            if (raw > own && subject.a > 0.1) {
+                vec2 tangent = 3.0 * vec2(n.y, -n.x);
+                float a = rgbAt(alpha, pos).r;
+                float delta = max(abs(rgbAt(alpha, pos+tangent).r-a), abs(rgbAt(alpha, pos-tangent).r-a));
+                float side = dot((rgbAt(photo, pos+tangent) + rgbAt(photo, pos-tangent))*0.5, w);
+                float detail = max(raw-side, 0.0) * (1.0-smoothstep(0.06, 0.25, delta)) * subject.a;
+                own += detail * clamp(max(own, next) / max(raw, 0.00001), 0.0, 1.0);
+            }
+            float change = sqrt(max(wall, 0.0)) - sqrt(max(next, 0.0));
+            float peak = max(raw - max(wall, own), 0.0) * smoothstep(0.005, 0.075, abs(change));
+            float mixed = max(raw - own, 0.0) * smoothstep(0.005, 0.075, change)
+                * smoothstep(0.01, 0.08, sqrt(max(wall, 0.0)) - sqrt(max(own, 0.0)));
+            float foreground = dot(subject.rgb, w);
+            float outputY = foreground + (1.0 - subject.a) * next;
+            float excess = max(outputY - max(own, next), 0.0);
+            float removed = min(excess, max(peak, mixed)) * confidence;
+            return vec4(subject.rgb * (1.0 - clamp(removed / max(foreground, 0.00001), 0.0, 1.0)), subject.a);
+        }
+        """
+    }
+
+    private static let extractSubject = CIKernel(source: """
+    vec3 rgbAt(sampler img, vec2 at) {
+        return sample(img,samplerTransform(img,at)).rgb;
+    }
+    float high(vec3 x) { return max(x.r,max(x.g,x.b)); }
+    \(backlitRim)
+    \(residualRim)
+    \(photographicRim(samplerType: "sampler"))
+    kernel vec4 boundary(__sample room, sampler photo, sampler alpha, __sample inner, __sample outer, __sample history, __sample traced, vec2 size) {
+        vec2 pos=destCoord();
+        vec4 native=sample(alpha,samplerCoord(alpha));
+        vec4 p=sample(photo,samplerCoord(photo));
+        float a = clamp(native.r,0.0,1.0);
+        // Pixels well inside Vision's opaque mask (>=3 px from the silhouette) must never
+        // be turned semi-transparent when backlit specular highlights resemble the bright window.
+        float coreAlpha = min(min(rgbAt(alpha,pos+vec2(2.5,0.0)).r,rgbAt(alpha,pos-vec2(2.5,0.0)).r),
+                              min(rgbAt(alpha,pos+vec2(0.0,2.5)).r,rgbAt(alpha,pos-vec2(0.0,2.5)).r));
+        float solidInterior = smoothstep(0.85,0.97,a)*smoothstep(0.80,0.95,coreAlpha);
+        vec3 rimNear = vec3(0.0), rimFar = vec3(0.0);
+        float rimSupport = 0.0;
+        // A clean photographic edge gives the original background and foreground
+        // directly along its normal, including motion blur and lens defocus.
+        if (a>0.01 && min(inner.a,outer.a)>0.006 && traced.r<0.15) {
+            vec2 grad=vec2(rgbAt(alpha,pos+vec2(2,0)).r-rgbAt(alpha,pos-vec2(2,0)).r,
+                           rgbAt(alpha,pos+vec2(0,2)).r-rgbAt(alpha,pos-vec2(0,2)).r);
+            float strength=length(grad);
+            if (strength>0.08) {
+                vec2 n=grad/strength;
+                vec3 f1=rgbAt(photo,pos+4.0*n),f2=rgbAt(photo,pos+7.0*n),f3=rgbAt(photo,pos+11.0*n);
+                vec3 b1=rgbAt(photo,pos-4.0*n),b2=rgbAt(photo,pos-7.0*n),b3=rgbAt(photo,pos-11.0*n);
+                rimNear = f1;
+                rimFar = f2;
+                rimSupport = smoothstep(0.08, 0.4, strength)
+                    * smoothstep(0.80, 0.98, rgbAt(alpha,pos+4.0*n).r)
+                    * (1.0-smoothstep(0.02, 0.18, rgbAt(alpha,pos-4.0*n).r));
+                vec3 realBackground=(b1+b2+b3)/3.0, direction=(f1+f2+f3)/3.0-realBackground;
+                float energy=dot(direction,direction);
+                float cover=clamp(dot(p.rgb-realBackground,direction)/max(energy,0.0001),0.0,1.0);
+                vec3 wFast = vec3(0.2126,0.7152,0.0722);
+                vec3 dpFast = (p.rgb + vec3(0.025)) / (dot(p.rgb,wFast) + 0.025) - (realBackground + vec3(0.025)) / (dot(realBackground,wFast) + 0.025);
+                float backlitSkin = smoothstep(0.75,0.95,a)
+                    * smoothstep(0.45,0.80,dot(realBackground,wFast))
+                    * smoothstep(0.018,0.09,dot(dpFast,dpFast));
+                cover = max(cover, max(solidInterior, backlitSkin) * a);
+                vec3 frange=sqrt(max(f1,max(f2,f3)))-sqrt(min(f1,min(f2,f3)));
+                vec3 brange=sqrt(max(b1,max(b2,b3)))-sqrt(min(b1,min(b2,b3)));
+                float stable=1.0-smoothstep(0.07,0.13,max(high(frange),high(brange)));
+                float reliable=stable*smoothstep(0.018,0.032,energy)
+                    *(1.0-smoothstep(0.015,0.036,high(abs(p.rgb-realBackground-cover*direction))))
+                    *smoothstep(0.80,0.96,rgbAt(alpha,pos+7.0*n).r)
+                    *(1.0-smoothstep(0.02,0.12,rgbAt(alpha,pos-7.0*n).r));
+                if (reliable>0.80) {
+                    vec4 subject = vec4(clamp(p.rgb-(1.0-cover)*realBackground,vec3(0.0),vec3(cover)),cover);
+                    return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, size, min(inner.a, outer.a), traced.r);
+                }
+            }
+        }
+        vec3 old = outer.rgb/max(outer.a,0.001), own = inner.rgb/max(inner.a,0.001);
+        vec3 w = vec3(0.2126,0.7152,0.0722);
+        vec3 dp = (p.rgb + vec3(0.025)) / (dot(p.rgb,w) + 0.025) - (old + vec3(0.025)) / (dot(old,w) + 0.025);
+        float chroma = smoothstep(0.012,0.10,dot(dp,dp));
+        vec3 axis = own-old;
+        float contrast = dot(axis,axis);
+        float projection = dot(p.rgb-old,axis)/max(contrast,0.0001);
+        float fit = clamp(projection,0.0,1.0);
+        vec3 residual = p.rgb-mix(old,own,fit);
+        float confidence = smoothstep(0.002,0.026,contrast) * (1.0-smoothstep(0.002,0.025,dot(residual,residual)));
+        // Hair can be darker than the local inner average. On the foreground
+        // side of the colour line, let the native coverage protect that strand
+        // even when erosion has pulled the compositing matte past it.
+        float strand = smoothstep(0.88,1.08,projection)*smoothstep(0.007,0.035,contrast)
+                     *smoothstep(0.45,0.87,native.r);
+        float backlitWarmRim = smoothstep(0.75,0.95,a)*smoothstep(0.45,0.80,dot(old,w))*chroma;
+        float protectOpaque = max(solidInterior, backlitWarmRim);
+        vec3 normal = mix(room.rgb,p.rgb,a);
+        float inferred = max(max(strand*native.r, protectOpaque*a), mix(a,fit,confidence));
+        // A camera pixel can only mix the old wall with an RGB colour in [0,1].
+        // This lower bound also works on thin fingers with no opaque inner sample.
+        // Suppress it on achromatic dark window frames flanking a blown-out window
+        // so mullions outside the head never get pinned onto the rim as opaque slivers.
+        vec3 lo = (old-p.rgb-0.012)/max(old,vec3(0.06));
+        vec3 hi = (p.rgb-old-0.012)/max(1.0-old,vec3(0.06));
+        vec3 bounds = max(lo,hi);
+        float darkMullion = smoothstep(0.45,0.75,dot(old,w))
+            * (1.0-smoothstep(0.05,0.15,dot(p.rgb,w)))
+            * smoothstep(0.06,0.16,dot(own,w)-dot(p.rgb,w))
+            * (1.0-chroma)
+            * (1.0-smoothstep(0.45,0.70,a));
+        float minimum = clamp(max(max(bounds.r,bounds.g),bounds.b),0.0,1.0)
+            * (1.0-max(darkMullion,traced.r));
+        float exterior = smoothstep(0.008,0.045,outer.a)*smoothstep(0.025,0.18,native.r);
+        inferred = max(inferred,minimum*exterior);
+        vec3 premul = clamp(p.rgb-old*(1.0-inferred),vec3(0.0),vec3(inferred));
+        vec3 replaced = room.rgb*(1.0-inferred)+premul;
+        // The native mask can label a strip of the old wall as fully opaque.
+        // Both neighbours are still present there. Protect interiors by spatial
+        // support, and keep the zero-alpha veto for an excluded bystander.
+        float band = smoothstep(0.005,0.10,native.r)*smoothstep(0.008,0.065,min(inner.a,outer.a));
+        band *= 1.0-smoothstep(0.80,0.98,native.r)*smoothstep(0.55,0.92,fit);
+        band *= (1.0-protectOpaque);
+        band = max(band,exterior*smoothstep(0.05,0.30,minimum-a));
+        // The old wall can have a dark stripe next to a pale stripe. A change
+        // in brightness alone is weak foreground evidence in a low-confidence matte.
+        float support = max(smoothstep(0.15,0.70,a),chroma);
+        float weight = mix(1.0,support,smoothstep(0.008,0.055,outer.a));
+        float coverage = weight * mix(a,inferred,band);
+        vec3 c = mix(room.rgb,mix(normal,replaced,band),weight);
+        // Replacing a brighter wall by a darker one cannot make a mixed
+        // edge brighter. The raw pixel bounds its luminance in that case.
+        float roomChange = dot(old-room.rgb,w);
+        // A dark line in the old wall also satisfies this bound. Require
+        // foreground colour or enough native coverage before applying it.
+        float trust = smoothstep(0.035,0.12,roomChange) * max(chroma,smoothstep(0.12,0.45,a)) * smoothstep(0.012,0.055,outer.a);
+        // The camera can bound a mixed hair pixel only where the presenter mask has coverage.
+        trust *= smoothstep(0.0,0.10,a);
+        vec3 bound = p.rgb + max(room.rgb-old,vec3(0.0))*(1.0-minimum);
+        c = mix(c,min(c,bound),trust);
+        // A camera pixel C already includes motion blur against its photographed
+        // background B. On a verified observation replace just that contribution.
+        if (history.a > 0.51 && a > 0.0 && a < 0.995) {
+            vec3 b = history.rgb/history.a;
+            vec3 bound = max((b-p.rgb)/max(b,vec3(0.00001)),(p.rgb-b)/max(1.0-b,vec3(0.00001)));
+            float lower = clamp(max(max(bound.r,bound.g),bound.b),0.0,1.0);
+            vec3 target = p.rgb + min(1.0-lower,1.0-a)*(room.rgb-b);
+            vec3 camCode = mix(12.92*p.rgb,1.055*pow(max(p.rgb,vec3(0.0)),vec3(0.416667))-0.055,step(vec3(0.0031308),p.rgb));
+            vec3 oldCode = mix(12.92*b,1.055*pow(max(b,vec3(0.0)),vec3(0.416667))-0.055,step(vec3(0.0031308),b));
+            vec3 delta = 255.0*abs(camCode-oldCode);
+            float error = max(max(delta.r,delta.g),delta.b);
+            float empty = 1.0-smoothstep(6.0,15.0,error);
+            float occupied = smoothstep(28.0,58.0,error)*smoothstep(0.12,0.45,a);
+            float mixed = smoothstep(0.0,0.055,a)*(1.0-smoothstep(0.94,0.995,a));
+            coverage += mixed*(occupied*(max(lower,a)-coverage)-empty*coverage);
+            c += mixed*(occupied*(target-c)+empty*(room.rgb-c));
+        }
+        // A weak residual is already fading with the native matte. Erasing
+        // it outright can put a one-frame step at the end of that fade.
+        float visible = abs(sqrt(max(0.0,dot(c,w)))-sqrt(max(0.0,dot(room.rgb,w))));
+        // A line inferred from its neighbours still carries native foreground uncertainty.
+        float remove = traced.r*(1.0-a*a)*smoothstep(0.10,0.19,visible);
+        // In the outer, low-coverage band the same verified window line remains
+        // background even when the replacement wall happens to have a similar tone.
+        remove += (1.0-remove)*0.45*traced.r*(1.0-smoothstep(0.12,0.35,a));
+        c = replaceRimLight(c, p.rgb, room.rgb, a, own, old, min(inner.a, outer.a));
+        c = removeWallSpill(c, p.rgb, room.rgb, coverage, rimNear, rimFar, old, rimSupport);
+        // A boundary is filtered as premultiplied foreground. The projected plate
+        // stays at display resolution, including behind partially covered pixels.
+        vec4 subject = vec4(max(c - room.rgb*(1.0-coverage),vec3(0.0)),coverage)*(1.0-remove);
+        return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, size, min(inner.a, outer.a), traced.r);
+    }
+    """)
+
+    func compose(room: CIImage, person: CIImage, native: CIImage, foreground: CIImage, frame: Int, pose: CGPoint, cameraToMatte: CGAffineTransform, hasOwnership:Bool, useMetal:Bool, placement: CGAffineTransform = .identity) -> CIImage? {
+        let ext = person.extent
+        let sizeChanged = historySize != ext.size
+        if sizeChanged {
+            historySize = ext.size
+            pool = BufPool(Int(ext.width), Int(ext.height))
+        }
+        if abs(pose.x-lastPose.x) > 0.1 || abs(pose.y-lastPose.y) > 0.1 || cameraToMatte != lastCameraToMatte || sizeChanged {
+            historyRead = nil
+            nextObservation = nil
+            generation += 1
+            pendingObservation = nil
+            history = nil
+            heldBackground = nil
+            lastPose = pose
+            lastCameraToMatte = cameraToMatte
+        }
+        consumeHistory()
+        let historyEmpty = (history == nil)
+        let past = history ?? CIImage(color:.clear).cropped(to:ext)
+        var observation: CIImage?
+        if frame % 3 == 1 {
+            let guardMask = native.clampedToExtent().applyingFilter("CIMorphologyMaximum",parameters:["inputRadius":4])
+            if let sample = Self.record?.apply(extent:ext,arguments:[person,guardMask,past]) {
+                // Selection may need this observation before the GPU completion is delivered.
+                // The lazy reference graph supplies the same frame immediately; it is rendered only on demand.
+                pendingObservation = nil
+                observation = sample
+                historyFrame = frame
+                if useMetal { history = sample } else { nextObservation = sample }
+            }
+        }
+        if useMetal {
+            var inputs = BoundaryInputs(placement: placement, room: room, person: person, mask: native, foreground: foreground, history: past)
+            inputs.historyEmpty = historyEmpty
+            inputs.seedScale = SIMD2(Float(0.5 * cameraToMatte.a), Float(0.5 * cameraToMatte.d))
+            let generation = self.generation
+            inputs.record = BackgroundRecord(owner:ObjectIdentifier(self), generation:generation, sample:observation, submitted: { [weak self] observation in
+                guard let self, self.generation == generation, self.historyFrame == frame else { return }
+                self.pendingObservation = observation
+            }) { [weak self] image in
+                guard let self, self.generation == generation, self.historyFrame == frame else { return }
+                self.pendingObservation = nil
+                self.history = image
+            }
+            metalInputs = inputs
+        }
+        func neighbourhood(_ outside: CGFloat) -> CIImage? {
+            // The matte often extends a few pixels into the old wall. Take both
+            // colour samples beyond that uncertainty before solving coverage.
+            // Seeds estimate the two sides of the stabilized coverage field. Its
+            // pixel grid is independent of both the sensor format and digital framing.
+            let down = CGAffineTransform(scaleX:0.5*cameraToMatte.a,y:0.5*cameraToMatte.d)
+            let area = ext.applying(down)
+            let support = native.transformed(by:down).clampedToExtent().applyingFilter(
+                outside > 0 ? "CIMorphologyMaximum" : "CIMorphologyMinimum", parameters:["inputRadius":2])
+            guard let pixels = Self.seed?.apply(extent:area,arguments:[person.transformed(by:down),support,outside]) else { return nil }
+            return pixels.clampedToExtent().applyingGaussianBlur(sigma:4.5).transformed(by:down.inverted()).cropped(to:ext)
+        }
+        guard let inside = neighbourhood(0), let outside = neighbourhood(1),
+              let lines = Self.ridge?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-7,dy:-7) },arguments:[person,native]),
+              let traced = Self.trace?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-52,dy:-52) },arguments:[lines]) else { return nil }
+        if useMetal && hasOwnership { metalInputs?.preparedSeeds = (inside,outside) }
+        let behind = room.clampedToExtent().transformed(by: placement.inverted())
+        guard let subject = Self.extractSubject?.apply(extent:ext,roiCallback:{ i,r in (i==1 || i==2) ? r.insetBy(dx:-23,dy:-23) : r },arguments:[behind,person,native,inside,outside,past,traced,CIVector(x:ext.width,y:ext.height)]) else { return nil }
+        let placed = subject.clampedToExtent().transformed(by:placement).cropped(to:room.extent)
+        return foreground.composited(over:placed.composited(over:room)).cropped(to:room.extent)
+    }
+}

@@ -1,0 +1,170 @@
+import XCTest
+@testable import LiveSplat
+
+final class ForegroundRescueTests: XCTestCase {
+    private func fillRect(_ buf: inout [UInt8], width: Int, height: Int,
+                          x0: Int, y0: Int, x1: Int, y1: Int, value: UInt8) {
+        for y in max(0, y0)...min(height - 1, y1) {
+            let row = y * width
+            for x in max(0, x0)...min(width - 1, x1) {
+                buf[row + x] = value
+            }
+        }
+    }
+
+    func testRescuesOverEarHeadphonesAndTranslucentPhoneWhileBlockingChairAndSecondPerson() {
+        let w = 256, h = 256
+        var person = [UInt8](repeating: 0, count: w * h)
+        var fgLabels = [UInt8](repeating: 0, count: w * h)
+        var fgAlpha = [UInt8](repeating: 0, count: w * h)
+
+        // Face box in normalized bottom-up Vision coordinates: centered x=[0.40..0.60], y=[0.50..0.72]
+        // In top-down 256x256: x=[102..154], y=[72..128]
+        let faceBox = CGRect(x: 0.40, y: 0.50, width: 0.20, height: 0.22)
+
+        // Person silhouette: head (102..154, 72..128) + torso/shoulders (72..184, 128..255)
+        fillRect(&person, width: w, height: h, x0: 102, y0: 72, x1: 154, y1: 128, value: 255)
+        fillRect(&person, width: w, height: h, x0: 72, y0: 128, x1: 184, y1: 255, value: 255)
+
+        // Phone held in front of chest (110..146, 150..210): Vision person-seg left it translucent (alpha 80)!
+        fillRect(&person, width: w, height: h, x0: 110, y0: 150, x1: 146, y1: 210, value: 80)
+
+        // Foreground instance #1: presenter + headband (96..160, 52..71) + ear cups (84..101 & 155..172, 85..118) + solid phone
+        fillRect(&fgLabels, width: w, height: h, x0: 102, y0: 72, x1: 154, y1: 128, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 72, y0: 128, x1: 184, y1: 255, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 96, y0: 52, x1: 160, y1: 71, value: 1)   // headband above head
+        fillRect(&fgLabels, width: w, height: h, x0: 84, y0: 85, x1: 101, y1: 118, value: 1)  // left ear cup
+        fillRect(&fgLabels, width: w, height: h, x0: 155, y0: 85, x1: 172, y1: 118, value: 1) // right ear cup
+
+        // Foreground instance #2: compact phone/mug held beside right hand touching shoulder (185..204, 155..195)
+        fillRect(&fgLabels, width: w, height: h, x0: 185, y0: 155, x1: 204, y1: 195, value: 2)
+
+        // Foreground instance #3: large office chair backrest behind shoulders extending to bottom (25..71, 130..255)
+        fillRect(&fgLabels, width: w, height: h, x0: 25, y0: 130, x1: 71, y1: 255, value: 3)
+
+        // Foreground instance #4: distant background floor lamp not touching person (10..22, 40..200)
+        fillRect(&fgLabels, width: w, height: h, x0: 10, y0: 40, x1: 22, y1: 200, value: 4)
+
+        // Foreground instance #5: second person behind on the right (215..250, 70..255)
+        fillRect(&fgLabels, width: w, height: h, x0: 215, y0: 70, x1: 250, y1: 255, value: 5)
+        let secondFace = CGRect(x: 0.86, y: 0.55, width: 0.10, height: 0.14)
+
+        let sel = ForegroundRescue.selectInstances(labels: fgLabels, personMask: person,
+                                                   width: w, height: h,
+                                                   faceBox: faceBox, rejectedFaces: [secondFace])
+        XCTAssertTrue(sel.primary.contains(1), "Primary presenter instance must be kept")
+        XCTAssertTrue(sel.attachedObjects.contains(2), "Compact held object touching hand must be kept")
+        XCTAssertFalse(sel.allKept.contains(3), "Large office chair backrest touching bottom must be rejected")
+        XCTAssertFalse(sel.allKept.contains(4), "Distant lamp not touching person must be rejected")
+        XCTAssertFalse(sel.allKept.contains(5), "Second person containing rejected face must be rejected")
+
+        // Generate soft foreground alpha only for kept instances (simulating obs.generateMask).
+        for i in fgLabels.indices where sel.allKept.contains(Int(fgLabels[i])) {
+            fgAlpha[i] = 255
+        }
+
+        let rescue = ForegroundRescue.composeRescueMask(fgAlpha: fgAlpha, labels: fgLabels,
+                                                        personMask: person, width: w, height: h,
+                                                        faceBox: faceBox, attachedInstances: sel.attachedObjects)
+
+        // 1. Headband over crown rescued to 255
+        XCTAssertEqual(rescue[60 * w + 128], 255, "Headband above bald head must be rescued")
+        // 2. Left & right over-ear headphone cups rescued to 255
+        XCTAssertEqual(rescue[100 * w + 92], 255, "Left headphone ear cup must be rescued")
+        XCTAssertEqual(rescue[100 * w + 164], 255, "Right headphone ear cup must be rescued")
+        // 3. Translucent phone held in front of chest promoted to solid 255
+        XCTAssertEqual(rescue[180 * w + 128], 255, "Translucent phone over chest must be promoted to solid 255")
+        // 4. Compact side-held object touching shoulder/hand rescued to 255
+        XCTAssertEqual(rescue[175 * w + 194], 255, "Compact held object beside hand must be rescued")
+        // 5. Chair, distant lamp, and second person strictly stay at 0
+        XCTAssertEqual(rescue[200 * w + 45], 0, "Office chair backrest must stay 0")
+        XCTAssertEqual(rescue[100 * w + 16], 0, "Distant lamp must stay 0")
+        XCTAssertEqual(rescue[120 * w + 232], 0, "Second person must stay 0")
+    }
+
+    func testWavingHandRimAndSpreadFingerGapsProduceZeroRescueHalo() {
+        let w = 256, h = 256
+        var person = [UInt8](repeating: 0, count: w * h)
+        var fgLabels = [UInt8](repeating: 0, count: w * h)
+        var fgAlpha = [UInt8](repeating: 0, count: w * h)
+        let faceBox = CGRect(x: 0.25, y: 0.55, width: 0.18, height: 0.22)
+
+        // Head + torso on left-center
+        fillRect(&person, width: w, height: h, x0: 64, y0: 58, x1: 110, y1: 114, value: 255)
+        fillRect(&person, width: w, height: h, x0: 40, y0: 114, x1: 140, y1: 255, value: 255)
+
+        // Raised open hand with 4 spread fingers (each 10 px wide, 5 px air gaps between fingers)
+        fillRect(&person, width: w, height: h, x0: 148, y0: 155, x1: 210, y1: 215, value: 255) // palm
+        for f in 0..<4 {
+            let fx = 148 + f * 16
+            fillRect(&person, width: w, height: h, x0: fx, y0: 115, x1: fx + 9, y1: 155, value: 255)
+        }
+
+        // Simulate low-res/lagging 512x512 fgAlpha: expanded 2 px outward around EVERY finger
+        // AND bridging the narrow 5 px gaps between spread fingers!
+        fillRect(&fgLabels, width: w, height: h, x0: 62, y0: 56, x1: 112, y1: 114, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 38, y0: 114, x1: 142, y1: 255, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 145, y0: 112, x1: 213, y1: 218, value: 1)
+        // Put realistic partial anti-aliased person alpha (40) along the outer 2 px finger rim
+        fillRect(&person, width: w, height: h, x0: 146, y0: 113, x1: 147, y1: 216, value: 40)
+        for i in fgLabels.indices where fgLabels[i] == 1 { fgAlpha[i] = 255 }
+
+        let rescue = ForegroundRescue.composeRescueMask(fgAlpha: fgAlpha, labels: fgLabels,
+                                                        personMask: person, width: w, height: h,
+                                                        faceBox: faceBox, attachedInstances: [])
+
+        // Every single pixel along the hand rim and in the finger gaps MUST be 0 (zero white halo!)
+        let fingerGapPixel = rescue[135 * w + 160]
+        let handRimPixel = rescue[170 * w + 146]
+        let totalNonZero = rescue.filter { $0 > 0 }.count
+        XCTAssertEqual(fingerGapPixel, 0, "Air gap between spread fingers must never be filled")
+        XCTAssertEqual(handRimPixel, 0, "Anti-aliased finger edge rim must never be overwritten")
+        XCTAssertEqual(totalNonZero, 0, "Normal person + open waving hand with no headphones/phone must produce zero rescue pixels")
+    }
+
+    func testBlocksHighBackChairHeadrestFloatingWingsAndArmpitGap() {
+        let w = 256, h = 256
+        var person = [UInt8](repeating: 0, count: w * h)
+        var fgLabels = [UInt8](repeating: 0, count: w * h)
+        var fgAlpha = [UInt8](repeating: 0, count: w * h)
+
+        // Centered presenter: face x=[102..154], y=[72..128] (fw=52, fh=56)
+        let faceBox = CGRect(x: 0.40, y: 0.50, width: 0.20, height: 0.22)
+        fillRect(&person, width: w, height: h, x0: 102, y0: 72, x1: 154, y1: 128, value: 255)  // head
+        fillRect(&person, width: w, height: h, x0: 72, y0: 128, x1: 184, y1: 255, value: 255)  // torso
+        // Outstretched right elbow/arm creating an armpit gap at x=[185..204], y=[155..220]
+        fillRect(&person, width: w, height: h, x0: 205, y0: 155, x1: 222, y1: 225, value: 255)
+
+        // Scenario A: High-back office/gaming chair merged into primary instance #1:
+        // rises behind head/neck (x=76..180, y=48..255) AND fills the armpit gap (x=185..204, y=155..220)
+        fillRect(&fgLabels, width: w, height: h, x0: 76, y0: 48, x1: 180, y1: 255, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 54, y0: 140, x1: 204, y1: 255, value: 1)
+        fillRect(&fgLabels, width: w, height: h, x0: 205, y0: 155, x1: 222, y1: 225, value: 1)
+
+        // Scenario B: Separate tall chair wing peeking behind left shoulder (not touching bottom)
+        fillRect(&fgLabels, width: w, height: h, x0: 36, y0: 132, x1: 53, y1: 230, value: 2)
+
+        // Scenario C: Separate floating wide chair headrest behind head/neck (occluded by head #1 in front)
+        fillRect(&fgLabels, width: w, height: h, x0: 80, y0: 46, x1: 176, y1: 112, value: 3)
+        fillRect(&fgLabels, width: w, height: h, x0: 102, y0: 72, x1: 154, y1: 128, value: 1)
+
+        let sel = ForegroundRescue.selectInstances(labels: fgLabels, personMask: person,
+                                                   width: w, height: h,
+                                                   faceBox: faceBox, rejectedFaces: [])
+        XCTAssertTrue(sel.primary.contains(1), "Primary presenter instance must be kept")
+        XCTAssertFalse(sel.allKept.contains(2), "Tall chair wing behind shoulder must be rejected")
+        XCTAssertFalse(sel.allKept.contains(3), "Wide floating chair headrest must be rejected")
+
+        for i in fgLabels.indices where sel.allKept.contains(Int(fgLabels[i])) {
+            fgAlpha[i] = 255
+        }
+        let rescue = ForegroundRescue.composeRescueMask(fgAlpha: fgAlpha, labels: fgLabels,
+                                                        personMask: person, width: w, height: h,
+                                                        faceBox: faceBox, attachedInstances: sel.attachedObjects)
+
+        XCTAssertEqual(rescue[60 * w + 128], 0, "High-back chair headrest above head must stay 0")
+        XCTAssertEqual(rescue[100 * w + 88], 0, "High-back chair bolster beside ear must stay 0")
+        XCTAssertEqual(rescue[185 * w + 195], 0, "Chair backrest visible in armpit gap must stay 0")
+        XCTAssertEqual(rescue[180 * w + 45], 0, "Floating chair wing beside shoulder must stay 0")
+    }
+}

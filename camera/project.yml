@@ -1,0 +1,74 @@
+# Generates the Xcode project for the Mac app + CoreMediaIO virtual camera extension.
+# Before building: replace YOUR_TEAM_ID and com.example.littleset with your own Apple Developer Team ID and bundle identifier.
+# See TRADEMARK.md before distributing modified builds.
+name: LittleSetCamera
+options:
+  deploymentTarget: { macOS: "26.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: YOUR_TEAM_ID
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  MetalSplatter:
+    url: https://github.com/scier/MetalSplatter.git
+    revision: 464eb37c55d90d7362a79120fdf8b50d4ae03296
+  RelightSplatter:
+    path: ../Packages/RelightSplatter
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.6.0
+targets:
+  LittleSetApp:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../live3d/Sources/LiveSplat
+      - path: ../live3d/Sources/Account
+    dependencies:
+      - { package: MetalSplatter, product: MetalSplatter }
+      - { package: MetalSplatter, product: SplatIO }
+      - { package: RelightSplatter, product: RelightSplatter }
+      - { package: Sparkle, product: Sparkle }
+      - { target: Camera, embed: true }
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Little Set
+        NSCameraUsageDescription: Little Set uses your camera to put you in front of the room you choose. Your video stays on this Mac.
+        NSHighResolutionCapable: true
+        LSApplicationCategoryType: public.app-category.video
+    entitlements:
+      path: App/App.entitlements
+      properties:
+        com.apple.developer.system-extension.install: true
+        com.apple.security.device.camera: true
+        com.apple.security.application-groups: [ "$(TeamIdentifierPrefix)com.example.littleset" ]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.littleset.app
+        PRODUCT_NAME: Little Set
+  Camera:
+    type: system-extension
+    platform: macOS
+    sources: [ Extension ]
+    info:
+      path: Extension/Info.plist
+      properties:
+        CFBundleDisplayName: Little Set Camera
+        NSSystemExtensionUsageDescription: Shows your rendered room to other apps as a virtual camera.
+        CMIOExtension:
+          CMIOExtensionMachServiceName: "$(TeamIdentifierPrefix)com.example.littleset"
+    entitlements:
+      path: Extension/Camera.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups: [ "$(TeamIdentifierPrefix)com.example.littleset" ]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.littleset.app.camera
+        PRODUCT_NAME: com.example.littleset.app.camera

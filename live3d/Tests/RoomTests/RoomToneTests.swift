@@ -1,0 +1,265 @@
+import XCTest
+import CoreImage
+@testable import LiveSplat
+
+final class RoomToneTests: XCTestCase {
+    private let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    private let linear = CGColorSpace(name: CGColorSpace.linearSRGB)!
+
+    private func range(_ black: Float, _ mid: Float, _ white: Float) -> RoomTone.Range {
+        RoomTone.Range(levels: Array(repeating: black, count: 20)
+            + Array(repeating: mid, count: 960) + Array(repeating: white, count: 20))!
+    }
+
+    private func patch(_ low: Float, _ black: Float, _ high: Float) throws -> DarkMaterial {
+        // With 1001 samples these ranks are the 2nd, 11th and 51st values.
+        let levels = [low, low] + Array(repeating: black, count: 9)
+            + Array(repeating: high, count: 40) + Array(repeating: high + 3, count: 950)
+        return try XCTUnwrap(DarkMaterial(levels: levels.map { $0 / 255 }))
+    }
+
+    private func render(_ codes: [Float], _ tone: RoomTone) -> [Float] {
+        let pixels = codes.map { SIMD4<Float>($0 / 255, $0 / 255, $0 / 255, 1) }
+        let image = CIImage(bitmapData: pixels.withUnsafeBytes { Data($0) }, bytesPerRow: codes.count * 16,
+                            size: CGSize(width: codes.count, height: 1), format: .RGBAf, colorSpace: srgb)
+        var output = pixels
+        CIContext(options: [.workingColorSpace: linear, .workingFormat: CIFormat.RGBAf.rawValue])
+            .render(tone.apply(image), toBitmap: &output, rowBytes: codes.count * 16,
+                    bounds: image.extent, format: .RGBAf, colorSpace: srgb)
+        return output.map { $0.x * 255 }
+    }
+
+    func testMeasuredDarkClothingAnchorsAndRoomSeparation() throws {
+        // camera-ref-27/referencia.json, torso P0.1/P1/P5, sRGB Y′ codes.
+        // Day (Nov 26), backlight (Nov 23), dawn and night (Nov 25).
+        for (a, b, c): (Float, Float, Float) in [(1.72,2.86,4.65), (6.66,8.45,9.94),
+                                                 (0.15,1.00,1.93), (0.86,1.00,1.65)] {
+            let subject = try patch(a, b, c), material = try patch(2, 4, 6)
+            var tone = RoomTone()
+            tone.observeBlack(presenter: subject, material: material)
+            let knots = render([0, 2, 4, 6, 32, 64, 128, 250], tone)
+            XCTAssertEqual(knots[0], 0, accuracy: 0.01)
+            XCTAssertEqual(knots[1], a, accuracy: 0.02)
+            XCTAssertEqual(knots[2], b, accuracy: 0.02)
+            XCTAssertGreaterThanOrEqual(knots[3] - knots[1], 3.98)
+            XCTAssertGreaterThanOrEqual(knots[3], c - 0.02)
+            for (i, expected): (Int, Float) in [(4,32), (5,64), (6,128), (7,250)] {
+                XCTAssertEqual(knots[i], expected, accuracy: 0.04)
+            }
+            let sweep = render((0...128).map { Float($0) / 4 }, tone)
+            XCTAssertTrue(zip(sweep, sweep.dropFirst()).allSatisfy(<))
+        }
+    }
+
+    func testWithoutComparableDarkMaterialToeIsNeutral() throws {
+        var tone = RoomTone()
+        let subject = try patch(1, 2, 4), material = try patch(3, 5, 8)
+        tone.observeBlack(presenter: nil, material: material)
+        XCTAssertEqual(tone.value.source, .zero)
+        tone.observeBlack(presenter: subject, material: material)
+        XCTAssertNotEqual(tone.value.source, .zero)
+        for (p, r) in [(Optional(subject), nil), (nil, Optional(material))] {
+            tone.observeBlack(presenter: p, material: r)
+            XCTAssertEqual(tone.value.source, .zero)
+        }
+        XCTAssertNil(DarkMaterial(levels: Array(repeating: 0, count: 1024)))
+        XCTAssertNil(DarkMaterial(levels: Array(repeating: 0.5, count: 1024)))
+        XCTAssertNil(DarkMaterial(levels: Array(repeating: 0.02, count: 255)))
+    }
+
+    func testWindowCannotSupplyDiffuseWhite() {
+        let room = range(0.006, 0.2, 0.94)
+        var tone = RoomTone()
+        for _ in 0..<5 { tone.observeCameraWhite(range(0.002, 0.18, 1)) }
+        tone.observeWhite(room:room)
+        XCTAssertEqual(tone.value.shoulder, 0)
+        for _ in 0..<4 { tone.observeCameraWhite(range(0.002, 0.18, 0.82)) }
+        tone.observeWhite(room:room)
+        XCTAssertEqual(tone.value.shoulder, 0)
+        tone.observeCameraWhite(range(0.002, 0.18, 0.82))
+        tone.observeWhite(room:room)
+        tone.step(60)
+        XCTAssertEqual(0.5 + 0.44 / (1 + 0.44 * tone.value.shoulder), 0.82, accuracy: 0.001)
+        XCTAssertNil(RoomTone.Range(levels: Array(repeating: 0.02, count: 5)))
+    }
+
+    func testOnlyMaskedTorsoAndResolvedRoomMaterialCanSetTheBlack() throws {
+        let width = 128
+        let bounds = CGRect(x: 0, y: 0, width: width, height: width)
+        let ctx = CIContext(options: [.workingColorSpace: linear, .workingFormat: CIFormat.RGBAf.rawValue])
+        let pixels = (0..<(width * width)).map { i in
+            let level = Float(10 + (i * 47 % 199)) / (255 * 25)
+            return SIMD4(level, level, level, 1)
+        }
+        let frame = CIImage(bitmapData: pixels.withUnsafeBytes { Data($0) }, bytesPerRow: width * 16,
+                            size: bounds.size, format: .RGBAf, colorSpace: srgb)
+        let inside = CIImage(color: .white).cropped(to: bounds)
+        let outside = CIImage(color: .black).cropped(to: bounds)
+        let face = CGRect(x: 0.25, y: 0.55, width: 0.3, height: 0.25)
+        XCTAssertNotNil(DarkMaterial.presenter(frame: frame, mask: inside, face: face, context: ctx))
+        XCTAssertNil(DarkMaterial.presenter(frame: frame, mask: outside, face: face, context: ctx))
+        XCTAssertNil(DarkMaterial.presenter(frame: frame, mask: inside, face: nil, context: ctx))
+        XCTAssertNotNil(DarkMaterial.room(frame, context: ctx))
+        XCTAssertNil(DarkMaterial.room(outside, context: ctx))
+    }
+
+    func testRecoveredToeUsesNoiseMeasuredInDeepShadows() {
+        XCTAssertEqual(CameraGrain.deepNoiseScale(measured: [], atlasRMS: 0.5), 0)
+        XCTAssertEqual(CameraGrain.deepNoiseScale(measured: [Float](repeating: 0.2, count: 12), atlasRMS: 0.5),
+                       0.4, accuracy: 0.0001)
+        XCTAssertEqual(CameraGrain.deepNoiseScale(measured: [Float](repeating: 0.2, count: 12), atlasRMS: 0), 0)
+    }
+
+    func testOverlappingMaterialCannotLiftAndResolvedShadowsKeepTheirKnots() throws {
+        let room = try patch(2, 5, 7), day = try patch(3, 6, 10), night = try patch(0.5, 1, 2)
+        var tone = RoomTone()
+        tone.observeBlack(presenter: day, material: room)
+        XCTAssertEqual(tone.value.source, .zero)
+        XCTAssertEqual(tone.blackOffset, 0)
+        tone.observeBlack(presenter: night, material: room)
+        tone.step(1.0 / 30)
+        XCTAssertEqual(255 * tone.value.destination.y, 1, accuracy: 0.01)
+        tone.step(60)
+        XCTAssertEqual(255 * tone.value.destination.y, 1, accuracy: 0.01)
+        XCTAssertLessThan(tone.value.destination.x, tone.value.destination.y)
+        XCTAssertLessThan(tone.value.destination.y, tone.value.destination.z)
+    }
+
+    func testClippedFabricCanStillIdentifyItsBlackAndFlatPixelsCannot() throws {
+        let measured = try patch(0, 2, 6)
+        XCTAssertEqual(measured.tail.x, 0)
+        XCTAssertEqual(measured.tail.y * 255, 2, accuracy: 0.01)
+        XCTAssertNil(DarkMaterial(levels: Array(repeating: 0, count: 1024)))
+    }
+
+    func testAuthoredRoomMeterFindsDarkMaterialAboveCameraBlackRange() throws {
+        let size = CGSize(width: 96, height: 48)
+        let rgba = (0..<4608).map { i -> SIMD4<Float> in
+            let x = i % 96
+            let codes = x < 32 ? 3 : (x < 52 ? 46 : 180)
+            let y = Float(codes + i % 7) / 255
+            return SIMD4(y, y, y, 1)
+        }
+        let room = CIImage(bitmapData: rgba.withUnsafeBytes { Data($0) }, bytesPerRow: 96 * 16,
+                           size: size, format: .RGBAf, colorSpace: srgb)
+        let brightSection = room.cropped(to: CGRect(x:32,y:0,width:64,height:48))
+        let ctx = CIContext(options: [.workingColorSpace: linear])
+        let exposed = try XCTUnwrap(DarkMaterial.room(brightSection, context: ctx))
+        XCTAssertGreaterThan(exposed.median, DarkMaterial.limit)
+        XCTAssertEqual(exposed.tail.y * 255, 46, accuracy: 1)
+        XCTAssertLessThan(try XCTUnwrap(DarkMaterial.room(room, context: ctx)).tail.y * 255, 6)
+    }
+
+    func testToneLogReportsOnlyChangedStateOnceASecond() {
+        var log = RoomToneLog()
+        XCTAssertEqual(log.update(at: 0, line: "A"), "A")
+        XCTAssertNil(log.update(at: 0.5, line: "B"))
+        XCTAssertEqual(log.update(at: 1, line: "B"), "B")
+        XCTAssertNil(log.update(at: 2, line: "B"))
+        XCTAssertEqual(log.update(at: 3, line: "C"), "C")
+    }
+
+    func testSixtySecondsOfSteadyLightWithChangingPoseAndCameraPedestal() throws {
+        var camera = CaptureLuma(), room = RoomTone(), hold = SeatExposureHold(), exposure = RoomExposure()
+        let surface = try patch(20, 23, 25)
+        let shirts = try [patch(1, 3, 5), patch(3, 5, 7)]
+        let ramp = (0..<256).map { UInt8(10 + ($0 % 128) * 215 / 127) }
+        let raised = ramp.map { UInt8((0.90 * Double($0) + 11).rounded()) }
+        let mask = ramp.indices.map { UInt8($0 < 128 ? 255 : 0) }
+        var gains = [Double](), offsets = [Float](), cameraEstimatedLift = false
+        for frame in 0..<(60 * 30) {
+            let t = Double(frame) / 30
+            let brightPose = sin(t) > 0
+            XCTAssertFalse(hold.lightChanged(lux: 150 + 8 * sin(t)))
+            camera.observe(.init(codes: frame / 150 % 2 == 0 ? ramp : raised, matte: mask, sRGB: false), seconds: 1 / 30)
+            cameraEstimatedLift = cameraEstimatedLift || (camera.black.confirmed?.offset ?? 0) > 8
+            exposure.meter(face: brightPose ? 0.52 : 0.38, seat: 0.2, peak: nil, highlight: nil)
+            let held = hold.exposure(in: "first", measuredEV: exposure.targetEV)
+            exposure.step(seconds: 1 / 30, heldEV: held)
+            room.observeBlack(presenter: shirts[brightPose ? 1 : 0], material: surface)
+            room.step(1 / 30)
+            if t >= 5 { gains.append(exposure.seatGain); offsets.append(room.blackOffset) }
+        }
+        XCTAssertTrue(cameraEstimatedLift)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(offsets.max()) - XCTUnwrap(offsets.min()), 1)
+        XCTAssertEqual(offsets.max(), 0)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(gains.max()) / XCTUnwrap(gains.min()), 1.03)
+        XCTAssertTrue(hold.lightChanged(lux: 300))
+        XCTAssertEqual(hold.exposure(in: "first", measuredEV: -1), -1)
+    }
+
+    func testSwitchStartsNeutralAndLiftNeedsCurrentConsistentMaterial() throws {
+        var hold = SeatExposureHold()
+        XCTAssertEqual(hold.exposure(in: "first", measuredEV: 1.1), 1.1)
+        XCTAssertNil(hold.exposure(in: "second", measuredEV: nil))
+        XCTAssertEqual(hold.exposure(in: "second", measuredEV: -0.3), -0.3)
+        XCTAssertEqual(hold.exposure(in: "first", measuredEV: 1.8), 1.1)
+        let dark = try patch(1, 2, 3), shirt = try patch(5, 7, 9), lighter = try patch(18, 21, 24)
+        var old = RoomTone()
+        old.observeBlack(presenter: shirt, material: dark)
+        XCTAssertEqual(old.blackOffset, 5, accuracy: 0.01)
+        var next = old
+        next.startRoom(from: old)
+        XCTAssertEqual(next.blackOffset, 0)
+        XCTAssertNil(next.anchor)
+        next.observeBlack(presenter: shirt, material: nil)
+        XCTAssertEqual(next.blackOffset, 0)
+        next.observeBlack(presenter: shirt, material: lighter)
+        XCTAssertEqual(next.blackOffset, 0)
+        XCTAssertLessThan(render([21], next)[0], 10)
+        old.observeBlack(presenter: shirt, material: lighter)
+        XCTAssertEqual(old.blackOffset, 0)
+        old.observeBlack(presenter: shirt, material: dark)
+        XCTAssertEqual(old.blackOffset, 0)
+        var weak = RoomTone()
+        weak.observeBlack(presenter: try patch(1, 3, 5), material: dark)
+        XCTAssertEqual(weak.blackOffset, 0)
+    }
+
+    func testNegativeToeShiftPreservesDarkWallMidtones() throws {
+        // Simulate a dark-walled evening room whose dark tail is ~11/255 while the presenter wears a dark shirt (~5.6/255).
+        let size = CGSize(width: 96, height: 48)
+        let rgba = (0..<4608).map { i -> SIMD4<Float> in
+            let x = i % 96
+            let codes: Int = x < 24 ? (10 + i % 5) : (x < 72 ? 52 : 90)
+            let y = Float(codes) / 255
+            return SIMD4(y, y, y, 1)
+        }
+        let roomImage = CIImage(bitmapData: rgba.withUnsafeBytes { Data($0) }, bytesPerRow: 96 * 16,
+                                size: size, format: .RGBAf, colorSpace: srgb)
+        let ctx = CIContext(options: [.workingColorSpace: linear])
+        let material = try XCTUnwrap(DarkMaterial.room(roomImage, context: ctx))
+        let shirt = try patch(4, 5.6, 8)
+        var tone = RoomTone()
+        tone.observeBlack(presenter: shirt, material: material)
+        let out = render([11, 52, 90], tone)
+        XCTAssertLessThan(out[0], 10)
+        // Dark-wall midtones above the shadow toe must remain intact.
+        XCTAssertEqual(out[1], 52, accuracy: 0.25)
+        XCTAssertEqual(out[2], 90, accuracy: 0.25)
+    }
+
+    func testSunlitRoomWithoutDarkMaterialIsNotCrushedByDarkClothing() throws {
+        // Oak Study in bright daylight: darkest uniform patch is ~37/255 (above DarkMaterial.limit = 32/255).
+        // A presenter wearing a dark shirt (~2.6/255) must not pull the sunlit room's shadows down.
+        let size = CGSize(width: 96, height: 48)
+        let rgba = (0..<4608).map { i -> SIMD4<Float> in
+            let x = i % 96
+            let codes: Int = x < 24 ? (37 + i % 5) : 175
+            let y = Float(codes) / 255
+            return SIMD4(y, y, y, 1)
+        }
+        let roomImage = CIImage(bitmapData: rgba.withUnsafeBytes { Data($0) }, bytesPerRow: 96 * 16,
+                                size: size, format: .RGBAf, colorSpace: srgb)
+        let ctx = CIContext(options: [.workingColorSpace: linear])
+        let material = try XCTUnwrap(DarkMaterial.room(roomImage, context: ctx))
+        XCTAssertGreaterThan(material.tail.y * 255, 32)
+        let shirt = try patch(1.5, 2.6, 4.5)
+        var tone = RoomTone()
+        tone.observeBlack(presenter: shirt, material: material)
+        XCTAssertEqual(tone.value.source, .zero)
+        let out = render([37, 80, 175], tone)
+        XCTAssertEqual(out[0], 37, accuracy: 0.1)
+        XCTAssertEqual(out[1], 80, accuracy: 0.1)
+    }
+}

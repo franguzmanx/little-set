@@ -1,0 +1,650 @@
+enum MetalEdgeShader {
+    static let source = """
+
+
+#include <metal_stdlib>
+using namespace metal;
+typedef texture2d<float, access::sample> Tex;
+constexpr sampler px(coord::pixel, address::clamp_to_zero, filter::linear);
+constexpr sampler border(coord::pixel, address::clamp_to_edge, filter::linear);
+float4 at(Tex t, float2 p) { return t.sample(px, p); }
+float3 rgbAt(Tex t, float2 p) { return at(t, p).rgb; }
+float high(float3 v) { return max(v.r, max(v.g, v.b)); }
+float2 ridgeAt(Tex t, float2 p) { return at(t, p).rg; }
+
+struct SampledTex {
+    Tex tex;
+    float2 photoSize;
+    float2 scale;
+    float2 lo;
+    float2 hi;
+    bool clampEdge;
+    bool flipY;
+};
+inline float4 at(SampledTex s, float2 p) {
+    float2 c = p * s.scale;
+    if (s.flipY) c.y = float(s.tex.get_height()) - c.y;
+    if (s.clampEdge) {
+        float2 edge = clamp(min(p, s.photoSize - p) + 0.5f, 0.0f, 1.0f);
+        float inside = edge.x * edge.y;
+        if (inside <= 0.0f) return float4(0.0f);
+        return s.tex.sample(border, clamp(c, s.lo, s.hi)) * inside;
+    }
+    return s.tex.sample(px, c);
+}
+inline float4 sampleMaskBorder(SampledTex s, float2 p) {
+    float2 c = p * s.scale;
+    if (s.flipY) c.y = float(s.tex.get_height()) - c.y;
+    if (s.clampEdge) c = clamp(c, s.lo, s.hi);
+    return s.tex.sample(border, c);
+}
+inline float3 rgbAt(SampledTex s, float2 p) { return at(s, p).rgb; }
+inline SampledTex makePhoto(Tex photo) {
+    float2 ps = float2(photo.get_width(), photo.get_height());
+    return { photo, ps, float2(1.0f), float2(0.0f), float2(0.0f), false, false };
+}
+inline SampledTex makeMaskSize(Tex alpha, float2 ps, float4 mp) {
+    float2 ms = float2(alpha.get_width(), alpha.get_height());
+    bool cl = mp.z > 0.5f;
+    float2 lo = cl ? float2(mp.x, mp.y) : float2(0.0f);
+    float2 hi = cl ? (ms - float2(mp.x, mp.y)) : ms;
+    return { alpha, ps, ms / ps, lo, hi, cl, mp.w > 0.5f };
+}
+inline SampledTex makeMask(Tex alpha, Tex photo, float4 mp) {
+    return makeMaskSize(alpha, float2(photo.get_width(), photo.get_height()), mp);
+}
+
+float follow(Tex lines, float2 start, float2 direction, float strength) {
+    float2 p = start;
+    float2 side = float2(direction.y, -direction.x) * 1.6;
+    float previousMask = 1.0;
+    for (int i = 0; i < 9; i++) {
+        p += direction * 4.0;
+        float2 center = ridgeAt(lines, p);
+        float2 left = ridgeAt(lines, p - side);
+        float2 right = ridgeAt(lines, p + side);
+        if (left.r >= center.r && left.r >= right.r) {
+            center = left;
+            p -= side;
+        } else if (right.r > center.r) {
+            center = right;
+            p += side;
+        }
+        strength = min(strength, center.r);
+        if (strength < 0.21 || center.g >= 0.80) {
+            return 0.0;
+        }
+        if (i >= 3 && max(previousMask, center.g) < 0.08) {
+            return strength;
+        }
+        previousMask = center.g;
+    }
+    return 0.0;
+}
+typedef float2 vec2;
+typedef float3 vec3;
+typedef float4 vec4;
+\(SubjectEdge.backlitRim)
+\(SubjectEdge.residualRim)
+\(SubjectEdge.photographicRim(samplerType: "SampledTex"))
+float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, float4 outer, float4 history,
+                float4 traced, float2 pos) {
+    float4 native = at(alpha, pos), p = at(photo, pos);
+    float a = clamp(native.r, 0.0, 1.0);
+    // Pixels well inside Vision's opaque mask (>=3 px from the silhouette) must never
+    // be turned semi-transparent when backlit specular highlights resemble the bright window.
+    float coreAlpha = min(min(rgbAt(alpha, pos + float2(2.5, 0)).r, rgbAt(alpha, pos - float2(2.5, 0)).r),
+                          min(rgbAt(alpha, pos + float2(0, 2.5)).r, rgbAt(alpha, pos - float2(0, 2.5)).r));
+    float solidInterior = smoothstep(0.85, 0.97, a) * smoothstep(0.80, 0.95, coreAlpha);
+    float3 rimNear = float3(0), rimFar = float3(0);
+    float rimSupport = 0;
+    // A clean photographic edge gives the original background and foreground
+    // directly along its normal, including motion blur and lens defocus.
+    if (a > 0.01 && min(inner.a, outer.a) > 0.006 && traced.r < 0.15) {
+        float2 grad = float2(rgbAt(alpha, pos + float2(2, 0)).r - rgbAt(alpha, pos - float2(2, 0)).r,
+                             rgbAt(alpha, pos + float2(0, 2)).r - rgbAt(alpha, pos - float2(0, 2)).r);
+        float strength = length(grad);
+        if (strength > 0.08) {
+            float2 n = grad / strength;
+            float3 f1 = rgbAt(photo, pos + 4.0 * n), f2 = rgbAt(photo, pos + 7.0 * n),
+                   f3 = rgbAt(photo, pos + 11.0 * n);
+            float3 b1 = rgbAt(photo, pos - 4.0 * n), b2 = rgbAt(photo, pos - 7.0 * n),
+                   b3 = rgbAt(photo, pos - 11.0 * n);
+            rimNear = f1;
+            rimFar = f2;
+            rimSupport = smoothstep(0.08, 0.4, strength)
+                * smoothstep(0.80, 0.98, rgbAt(alpha, pos + 4.0 * n).r)
+                * (1.0-smoothstep(0.02, 0.18, rgbAt(alpha, pos - 4.0 * n).r));
+            float3 realBackground = (b1 + b2 + b3) / 3.0, direction = (f1 + f2 + f3) / 3.0 - realBackground;
+            float energy = dot(direction, direction);
+            float cover = clamp(dot(p.rgb - realBackground, direction) / max(energy, 0.0001), 0.0, 1.0);
+            float3 wFast = float3(0.2126, 0.7152, 0.0722);
+            float3 dpFast = (p.rgb + 0.025) / (dot(p.rgb, wFast) + 0.025) - (realBackground + 0.025) / (dot(realBackground, wFast) + 0.025);
+            float backlitSkin = smoothstep(0.75, 0.95, a)
+                * smoothstep(0.45, 0.80, dot(realBackground, wFast))
+                * smoothstep(0.018, 0.09, dot(dpFast, dpFast));
+            cover = max(cover, max(solidInterior, backlitSkin) * a);
+            float3 frange = sqrt(max(f1, max(f2, f3))) - sqrt(min(f1, min(f2, f3)));
+            float3 brange = sqrt(max(b1, max(b2, b3))) - sqrt(min(b1, min(b2, b3)));
+            float stable = 1.0 - smoothstep(0.07, 0.13, max(high(frange), high(brange)));
+            float reliable =
+                stable * smoothstep(0.018, 0.032, energy) *
+                (1.0 - smoothstep(0.015, 0.036, high(abs(p.rgb - realBackground - cover * direction)))) *
+                smoothstep(0.80, 0.96, rgbAt(alpha, pos + 7.0 * n).r) *
+                (1.0 - smoothstep(0.02, 0.12, rgbAt(alpha, pos - 7.0 * n).r));
+            if (reliable > 0.80) {
+                float4 subject = float4(clamp(p.rgb - (1.0 - cover) * realBackground, float3(0), float3(cover)), cover);
+                return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, float2(photo.tex.get_width(), photo.tex.get_height()), min(inner.a, outer.a), traced.r);
+            }
+        }
+    }
+    float3 old = outer.rgb / max(outer.a, 0.001), own = inner.rgb / max(inner.a, 0.001);
+    float3 w = float3(0.2126, 0.7152, 0.0722);
+    float3 dp = (p.rgb + 0.025) / (dot(p.rgb, w) + 0.025) - (old + 0.025) / (dot(old, w) + 0.025);
+    float chroma = smoothstep(0.012, 0.10, dot(dp, dp));
+    float3 axis = own - old;
+    float contrast = dot(axis, axis);
+    float projection = dot(p.rgb - old, axis) / max(contrast, 0.0001);
+    float fit = clamp(projection, 0.0, 1.0);
+    float3 residual = p.rgb - mix(old, own, fit);
+    float confidence =
+        smoothstep(0.002, 0.026, contrast) * (1.0 - smoothstep(0.002, 0.025, dot(residual, residual)));
+    // Hair can be darker than the local inner average. On the foreground
+    // side of the colour line, let the native coverage protect that strand
+    // even when erosion has pulled the compositing matte past it.
+    float strand = smoothstep(0.88, 1.08, projection) * smoothstep(0.007, 0.035, contrast) *
+                   smoothstep(0.45, 0.87, native.r);
+    float backlitWarmRim = smoothstep(0.75, 0.95, a) * smoothstep(0.45, 0.80, dot(old, w)) * chroma;
+    float protectOpaque = max(solidInterior, backlitWarmRim);
+    float3 normal = mix(room.rgb, p.rgb, a);
+    float inferred = max(max(strand * native.r, protectOpaque * a), mix(a, fit, confidence));
+    // A camera pixel can only mix the old wall with an RGB colour in [0,1].
+    // This lower bound also works on thin fingers with no opaque inner sample.
+    // Suppress it on achromatic dark window frames flanking a blown-out window
+    // so mullions outside the head never get pinned onto the rim as opaque slivers.
+    float3 lo = (old - p.rgb - 0.012) / max(old, float3(0.06));
+    float3 hi = (p.rgb - old - 0.012) / max(1.0 - old, float3(0.06));
+    float3 bounds = max(lo, hi);
+    float darkMullion = smoothstep(0.45, 0.75, dot(old, w))
+        * (1.0 - smoothstep(0.05, 0.15, dot(p.rgb, w)))
+        * smoothstep(0.06, 0.16, dot(own, w) - dot(p.rgb, w))
+        * (1.0 - chroma)
+        * (1.0 - smoothstep(0.45, 0.70, a));
+    float minimum = clamp(max(max(bounds.r, bounds.g), bounds.b), 0.0, 1.0)
+        * (1.0 - max(darkMullion, traced.r));
+    float exterior = smoothstep(0.008, 0.045, outer.a) * smoothstep(0.025, 0.18, native.r);
+    inferred = max(inferred, minimum * exterior);
+    float3 premul = clamp(p.rgb - old * (1.0 - inferred), float3(0.0), float3(inferred));
+    float3 replaced = room.rgb * (1.0 - inferred) + premul;
+    // The native mask can label a strip of the old wall as fully opaque.
+    // Both neighbours are still present there. Protect interiors by spatial
+    // support, and keep the zero-alpha veto for an excluded bystander.
+    float band = smoothstep(0.005, 0.10, native.r) * smoothstep(0.008, 0.065, min(inner.a, outer.a));
+    band *= 1.0 - smoothstep(0.80, 0.98, native.r) * smoothstep(0.55, 0.92, fit);
+    band *= (1.0 - protectOpaque);
+    band = max(band, exterior * smoothstep(0.05, 0.30, minimum - a));
+    // The old wall can have a dark stripe next to a pale stripe. A change
+    // in brightness alone is weak foreground evidence in a low-confidence matte.
+    float support = max(smoothstep(0.15, 0.70, a), chroma);
+    float weight = mix(1.0, support, smoothstep(0.008, 0.055, outer.a));
+    float opacity = weight * mix(a, inferred, band);
+    float3 c = mix(room.rgb, mix(normal, replaced, band), weight);
+    // Replacing a brighter wall by a darker one cannot make a mixed
+    // edge brighter. The raw pixel bounds its luminance in that case.
+    float roomChange = dot(old - room.rgb, w);
+    // A dark line in the old wall also satisfies this bound. Require
+    // foreground colour or enough native coverage before applying it.
+    float trust = smoothstep(0.035, 0.12, roomChange) * max(chroma, smoothstep(0.12, 0.45, a)) *
+                  smoothstep(0.012, 0.055, outer.a);
+    // The camera can bound a mixed hair pixel only where the presenter mask has coverage.
+    trust *= smoothstep(0.0, 0.10, a);
+    float3 bound = p.rgb + max(room.rgb - old, float3(0.0)) * (1.0 - minimum);
+    c = mix(c, min(c, bound), trust);
+    // A camera pixel C already includes motion blur against its photographed
+    // background B. On a verified observation replace just that contribution.
+    if (history.a > 0.51 && a > 0.0 && a < 0.995) {
+        float3 b = history.rgb / history.a;
+        float3 bound =
+            max((b - p.rgb) / max(b, float3(0.00001)), (p.rgb - b) / max(1.0 - b, float3(0.00001)));
+        float lower = clamp(max(max(bound.r, bound.g), bound.b), 0.0, 1.0);
+        float3 target = p.rgb + min(1.0 - lower, 1.0 - a) * (room.rgb - b);
+        float3 camCode = mix(12.92 * p.rgb, 1.055 * pow(max(p.rgb, float3(0.0)), float3(0.416667)) - 0.055,
+                             step(float3(0.0031308), p.rgb));
+        float3 oldCode = mix(12.92 * b, 1.055 * pow(max(b, float3(0.0)), float3(0.416667)) - 0.055,
+                             step(float3(0.0031308), b));
+        float3 delta = 255.0 * abs(camCode - oldCode);
+        float error = max(max(delta.r, delta.g), delta.b);
+        float empty = 1.0 - smoothstep(6.0, 15.0, error);
+        float occupied = smoothstep(28.0, 58.0, error) * smoothstep(0.12, 0.45, a);
+        float mixed = smoothstep(0.0, 0.055, a) * (1.0 - smoothstep(0.94, 0.995, a));
+        opacity += mixed * (occupied * (max(lower, a) - opacity) - empty * opacity);
+        c += mixed * (occupied * (target - c) + empty * (room.rgb - c));
+    }
+    // A weak residual is already fading with the native matte. Erasing
+    // it outright can put a one-frame step at the end of that fade.
+    float visible = abs(sqrt(max(0.0, dot(c, w))) - sqrt(max(0.0, dot(room.rgb, w))));
+    // A line inferred from its neighbours still carries native foreground uncertainty.
+    float remove = traced.r * (1.0 - a * a) * smoothstep(0.10, 0.19, visible);
+    // In the outer, low-coverage band the same verified window line remains
+    // background even when the replacement wall happens to have a similar tone.
+    remove += (1.0 - remove) * 0.45 * traced.r * (1.0 - smoothstep(0.12, 0.35, a));
+    c = replaceRimLight(c, p.rgb, room.rgb, a, own, old, min(inner.a, outer.a));
+    c = removeWallSpill(c, p.rgb, room.rgb, opacity, rimNear, rimFar, old, rimSupport);
+    float4 subject = float4(max(c - room.rgb * (1.0 - opacity), float3(0)), opacity) * (1.0 - remove);
+    return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, float2(photo.tex.get_width(), photo.tex.get_height()), min(inner.a, outer.a), traced.r);
+}
+// Each threadgroup owns a 16×16 tile. The count also forms the indirect argument.
+struct Work {
+    atomic_uint x;
+    uint y, z;
+};
+kernel void clearCount(device Work &work [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    atomic_store_explicit(&work.x, 0, memory_order_relaxed);
+    work.y = 1;
+    work.z = 1;
+}
+float4 encodeOutput(float3 rgb) {
+    float3 c = max(rgb, 0.0f);
+    return float4(select(12.92f * c, 1.055f * pow(c, float3(1.0f / 2.4f)) - .055f, c > .0031308f), 1.0f);
+}
+
+float3 sensorNoise(Tex atlas, float2 p, float y) {
+    float band = clamp((1.055 * pow(max(y, 0.0), 1.0 / 2.4) - .055 - .28) / .22, 0.0, 2.0), f = fract(band);
+    float3 a = at(atlas, p + float2(0, 128 * floor(band))).rgb - .5;
+    float3 b = at(atlas, p + float2(0, 128 * min(2., floor(band) + 1))).rgb - .5;
+    return mix(a, b, f) * rsqrt(f * f + (1 - f) * (1 - f));
+}
+\(RoomTone.shader)
+float3 preserveShadows(float3 light, float3 view) {
+    float3 weights = float3(0.2126f, 0.7152f, 0.0722f);
+    float x = dot(light, weights), y = dot(view, weights);
+    float k = 0.0051815167f;
+    float floorY = x <= k ? x : k * (2.0f - k / x);
+    if (y >= floorY) return view;
+    if (x <= k) return light;
+    return mix(view, light, (floorY - y) / (x - y));
+}
+kernel void gradeRoom(Tex base [[texture(0)]], texture3d<float> viewCube [[texture(1)]],
+                      texture2d<float, access::write> dst [[texture(2)]],
+                      constant float4 *u [[buffer(9)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+    float2 q = float2(p) + 0.5f;
+    float4 b = at(base, q);
+    float2 center = 0.5f * float2(base.get_width(), base.get_height()), d = (q - center) / center.x;
+    float3 incident = max(b.rgb * u[3].rgb * u[1].x / max(b.a, 0.0005f) * (1.0f - u[0].w * dot(d, d)), 0.0f);
+    float3 x;
+    int mode = int(u[6].x + 0.5f);
+    if (mode == 0) {
+        x = incident;
+        float m = max(max(x.r, x.g), x.b);
+        x = mix(x, float3(m), step(0.0001f, u[0].z) * smoothstep(u[0].x, max(u[0].z, u[0].x + 0.001f), m));
+        float k = u[0].x, tw = (u[0].y - k) / (1.0f - k);
+        float3 t = max(x - k, 0.0f) / (1.0f - k);
+        float3 shoulder = k + (1.0f - k) * t * (1.0f + t / (tw * tw)) / (1.0f + t);
+        x = mix(x, min(shoulder, 1.0f), step(k, x));
+    } else if (mode == 1) {
+        float3 rgb = incident;
+        float low = min(rgb.r, min(rgb.g, rgb.b));
+        rgb -= (low < 0.08f) ? (low - 6.25f * low * low) : 0.04f;
+        float peak = max(rgb.r, max(rgb.g, rgb.b));
+        if (peak >= 0.76f) {
+            float compressed = 1.0f - 0.0576f / (peak - 0.52f);
+            float chroma = 1.0f / (1.0f + 0.15f * (peak - compressed));
+            rgb = mix(float3(compressed), rgb * (compressed / peak), chroma);
+        }
+        x = preserveShadows(incident, rgb);
+    } else {
+        constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float3 stops = log2(max(incident / 0.18f, float3(0.000244140625f)));
+        float3 coord = clamp((stops + 12.0f) / 22.0f, 0.0f, 1.0f);
+        float n = float(viewCube.get_width());
+        float3 e = viewCube.sample(lutSampler, (coord * (n - 1.0f) + 0.5f) / n).rgb;
+        float3 rgb = select(e / 12.92f, pow((e + 0.055f) / 1.055f, float3(2.4f)), e >= 0.04045f);
+        x = preserveShadows(incident, rgb);
+    }
+    x = roomToneRGB(x, u[4].xyz, u[5].xyz, float2(u[1].y, u[2].w), u[3].w) * b.a;
+    float3 o = max(x * (1.0f - u[2].y * dot(d, d)), 0.0f);
+    dst.write(float4(o, b.a), p);
+}
+float4 roomPixel(Tex base, Tex old, Tex grain, float2 q, constant float4 *u) {
+    float4 b = at(base, q);
+    if (u[2].z == 0)
+        return b;
+    float3 o = max(b.rgb, 0.0f);
+    float y = dot(o, float3(.2126, .7152, .0722));
+    float2 p = fmod(floor(q) + u[1].zw, 128.) + .5;
+    float f = u[2].x;
+    float supported = smoothstep(16.0/255.0, 32.0/255.0, roomEncode(y));
+    float3 n = sensorNoise(grain, p, y) * mix(u[5].w, 1.0f, supported);
+    if (f < 1)
+        n = mix(sensorNoise(old, p, y) * mix(u[4].w, 1.0f, supported), n, f) * rsqrt((1 - f) * (1 - f) + f * f);
+    float3 slope = max(float3(1. / 12.92), (2.4 / 1.055) * pow(o, float3(1. - 1. / 2.4)));
+    return float4(o + n * (32. / 255.) * slope, b.a);
+}
+kernel void mark(Tex alpha [[texture(2)]],
+                 device uint *flags [[buffer(3)]], constant float4 &maskParams [[buffer(11)]],
+                 constant uint2 &photoDims [[buffer(12)]],
+                 uint tid [[thread_index_in_threadgroup]],
+                 uint2 group [[threadgroup_position_in_grid]], uint2 p [[thread_position_in_grid]]) {
+    threadgroup atomic_uint covered, open;
+    if (tid == 0) {
+        atomic_store_explicit(&covered, 0, memory_order_relaxed);
+        atomic_store_explicit(&open, 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.x < photoDims.x && p.y < photoDims.y) {
+        SampledTex alphaS = makeMaskSize(alpha, float2(photoDims), maskParams);
+        float2 q = float2(p) + .5;
+        float a = at(alphaS, q).r;
+        if (a > 0)
+            atomic_store_explicit(&covered, 1, memory_order_relaxed);
+        if (a < 1 || at(alphaS, q + float2(1, 0)).r < 1 ||
+            at(alphaS, q - float2(1, 0)).r < 1 ||
+            at(alphaS, q + float2(0, 1)).r < 1 || at(alphaS, q - float2(0, 1)).r < 1)
+            atomic_store_explicit(&open, 1, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint cov = atomic_load_explicit(&covered, memory_order_relaxed);
+        uint opn = atomic_load_explicit(&open, memory_order_relaxed);
+        flags[group.y * ((photoDims.x + 15) / 16) + group.x] = (cov && opn) | (cov << 1);
+    }
+}
+kernel void neighbours(device const uint *flags [[buffer(3)]], device uint *tileFlags [[buffer(13)]],
+                       device Work &count [[buffer(4)]],
+                       device uint2 *tiles [[buffer(5)]], constant uint2 &dims [[buffer(6)]],
+                       device Work &edgeCount [[buffer(0)]], device uint2 *edgeTiles [[buffer(1)]],
+                       uint2 p [[thread_position_in_grid]]) {
+    if (any(p >= dims))
+        return;
+    int rad = 8, near = 100;
+    int2 lo = max(int2(p) - rad, int2(0)), hi = min(int2(p) + rad, int2(dims) - 1);
+    for (int y = lo.y; y <= hi.y; y++)
+        for (int x = lo.x; x <= hi.x; x++)
+            if (flags[y * dims.x + x] & 1)
+                near = min(near, max(abs(x - int(p.x)), abs(y - int(p.y))));
+    uint idx = p.y * dims.x + p.x;
+    uint f = flags[idx];
+    uint tf = (f & 3u)
+            | (near <= 2 ? 4u : 0u)
+            | (near <= 8 ? 8u : 0u)
+            | ((f & 3u) == 2u ? 16u : 0u);
+    tileFlags[idx] = tf;
+    if (near <= 7)
+        tiles[atomic_fetch_add_explicit(&count.x, 1, memory_order_relaxed)] = p;
+    if (near <= 3)
+        edgeTiles[atomic_fetch_add_explicit(&edgeCount.x, 1, memory_order_relaxed)] = p;
+}
+kernel void seedNeighbours(device const uint *flags [[buffer(3)]], device Work &seedCount [[buffer(0)]],
+                           device uint2 *seedTiles [[buffer(1)]], constant uint4 &dims [[buffer(6)]],
+                           uint2 sp [[thread_position_in_grid]]) {
+    if (any(sp >= dims.zw))
+        return;
+    float2 scale = float2(dims.xy) / float2(dims.zw);
+    int2 rad = int2(ceil(5.0f * scale)) + 5;
+    int2 center = int2((float2(sp) + 0.5f) * scale);
+    int2 lo = max(center - rad, int2(0)), hi = min(center + rad, int2(dims.xy) - 1);
+    for (int y = lo.y; y <= hi.y; y++)
+        for (int x = lo.x; x <= hi.x; x++)
+            if (flags[y * dims.x + x] & 1) {
+                seedTiles[atomic_fetch_add_explicit(&seedCount.x, 1, memory_order_relaxed)] = sp;
+                return;
+            }
+}
+float L(Tex im, float2 q) { return sqrt(max(0.0, dot(rgbAt(im, q), float3(.2126, .7152, .0722)))); }
+float flank(Tex im, float2 q, float2 d) { return min(L(im, q + d), L(im, q - d)); }
+kernel void ridge(Tex im [[texture(1)]], Tex matte [[texture(2)]],
+                  texture2d<float, access::write> lines [[texture(8)]],
+                  device const uint2 *tiles [[buffer(5)]], constant float4 &maskParams [[buffer(11)]],
+                  uint2 group [[threadgroup_position_in_grid]],
+                  uint2 local [[thread_position_in_threadgroup]]) {
+    uint2 i = tiles[group.x] * 16 + local;
+    if (i.x >= lines.get_width() || i.y >= lines.get_height())
+        return;
+    SampledTex alphaS = makeMask(matte, im, maskParams);
+    float2 q = float2(i) + .5;
+    float k = max(max(flank(im, q, float2(6, 0)), flank(im, q, float2(0, 6))),
+                  max(flank(im, q, float2(4.24, 4.24)), flank(im, q, float2(4.24, -4.24))));
+    lines.write(float4(max(0.0, k - L(im, q)), at(alphaS, q).r, 0, 1), i);
+}
+kernel void support(Tex cam [[texture(1)]], Tex matte [[texture(2)]],
+                    texture2d<float, access::write> inside [[texture(9)]],
+                    texture2d<float, access::write> outside [[texture(10)]],
+                    device const uint2 *tiles [[buffer(5)]], constant float4 &maskParams [[buffer(11)]],
+                    uint2 group [[threadgroup_position_in_grid]],
+                    uint2 local [[thread_position_in_threadgroup]]) {
+    uint2 h = tiles[group.x] * 8 + local;
+    if (h.x >= inside.get_width() || h.y >= inside.get_height())
+        return;
+    float2 invScale = float2(cam.get_width(), cam.get_height()) / float2(inside.get_width(), inside.get_height());
+    float2 q = (float2(h) + 0.5f) * invScale;
+    float4 c = float4(cam.sample(border, q).rgb, 1.0f);
+    SampledTex alphaS = makeMask(matte, cam, maskParams);
+    float lo = 1, hi = 0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++)
+            if (x * x + y * y <= 4) {
+                float a = sampleMaskBorder(alphaS, q + float2(x, y) * invScale).r;
+                lo = min(lo, a);
+                hi = max(hi, a);
+            }
+    inside.write(c * smoothstep(.82, .98, lo), h);
+    outside.write(c * (1 - smoothstep(.02, .18, hi)), h);
+}
+kernel void blurSeed(Tex a [[texture(9)]], Tex b [[texture(10)]],
+                     texture2d<float, access::write> oa [[texture(11)]],
+                     texture2d<float, access::write> ob [[texture(12)]],
+                     device const uint2 *tiles [[buffer(5)]], constant float *w [[buffer(7)]],
+                     constant uint &axis [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                     uint2 local [[thread_position_in_threadgroup]]) {
+    uint2 h = tiles[group.x] * 8 + local;
+    if (h.x >= oa.get_width() || h.y >= oa.get_height())
+        return;
+    float2 q = float2(h) + .5, v = axis ? float2(0, 1) : float2(1, 0);
+    float4 i = a.sample(border, q) * w[0], o = b.sample(border, q) * w[0];
+    for (int j = 1; j <= 17; j += 2) {
+        float weight = w[j] + w[j + 1];
+        float2 d = v * (float(j) + w[j + 1] / max(weight, 1e-12));
+        i += (a.sample(border, q - d) + a.sample(border, q + d)) * weight;
+        o += (b.sample(border, q - d) + b.sample(border, q + d)) * weight;
+    }
+    oa.write(i, h);
+    ob.write(o, h);
+}
+kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
+                  Tex inner [[texture(3)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
+                  constant float4 *params [[buffer(9)]], Tex outer [[texture(4)]],
+                  constant float4 &placement [[buffer(10)]], Tex history [[texture(6)]],
+                  texture2d<float, access::write> output [[texture(7)]], Tex lines [[texture(8)]],
+                  device const uint2 *tiles [[buffer(1)]], constant float4 &maskParams [[buffer(11)]],
+                  uint2 tile [[threadgroup_position_in_grid]],
+                  uint2 local [[thread_position_in_threadgroup]]) {
+    uint2 p = tiles[tile.x] * 16 + local;
+    if (p.x >= output.get_width() || p.y >= output.get_height())
+        return;
+    SampledTex photoS = makePhoto(photo);
+    SampledTex alphaS = makeMask(alpha, photo, maskParams);
+    float2 q = float2(p) + 0.5;
+    if (at(alphaS, q).r == 0) {
+        output.write(float4(0.0f), p);
+        return;
+    }
+    float2 here = ridgeAt(lines, q);
+    float v = 0;
+    if (here.g > 0.01 && here.g < 0.80 && here.r > 0.21) {
+        for (int k = 0; k < 8; k++) {
+            float ang = float(k) * 0.78539816;
+            v = max(v, follow(lines, q, float2(cos(ang), -sin(ang)), here.r));
+        }
+    }
+    float4 traced = float4(float3(smoothstep(.21, .27, v) * (1 - smoothstep(.7, .8, here.g))), 1);
+    float2 placed = clamp(q * placement.xy + placement.zw, float2(.5),
+                          float2(room.get_width(),room.get_height()) - .5);
+    float2 seedCoord = q * float2(inner.get_width(), inner.get_height()) / float2(photo.get_width(), photo.get_height());
+    output.write(boundary(roomPixel(room, prior, grain, placed, params), photoS, alphaS,
+                          inner.sample(border, seedCoord), outer.sample(border, seedCoord),
+                          at(history, q), traced, q), p);
+}
+kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
+                         Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
+                         device const uint *tileFlags [[buffer(13)]], constant uint4 &placeDims [[buffer(6)]],
+                         constant float4 *params [[buffer(9)]], constant float4 &placement [[buffer(10)]],
+                         texture2d<float,access::write> output [[texture(7)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
+    float2 q = float2(p) + 0.5f;
+    float2 c = (q - placement.zw) / placement.xy;
+    float2 camSize = float2(photo.get_width(), photo.get_height());
+    uint2 tile = uint2(clamp(floor(c), float2(0.0f), camSize - 1.0f)) / 16u;
+    uint tf = tileFlags[tile.y * placeDims.x + tile.x];
+    float3 rgb;
+    if (tf & 4u) {
+        float4 fg = subject.sample(border, c);
+        rgb = fg.a >= 1.0f ? fg.rgb : (fg.rgb + (1.0f - fg.a) * roomPixel(room, prior, grain, q, params).rgb);
+    } else if (tf & 2u) {
+        rgb = photo.sample(border, c).rgb;
+    } else {
+        rgb = roomPixel(room, prior, grain, q, params).rgb;
+    }
+    if (placeDims.z == 0u) {
+        float4 f = at(front, q);
+        rgb = f.rgb + (1.0f - f.a) * rgb;
+    }
+    output.write(encodeOutput(rgb), uint2(p.x, output.get_height() - 1 - p.y));
+}
+kernel void recordBackground(Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
+                             Tex past [[texture(6)]], texture2d<float, access::write> dst [[texture(7)]],
+                             device const uint *flags [[buffer(3)]], device const uint *tileFlags [[buffer(13)]],
+                             constant uint2 &dims [[buffer(6)]],
+                             constant float4 &maskParams [[buffer(11)]],
+                             uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+    float2 q = float2(p) + 0.5f;
+    float4 prev = at(past, q);
+    float3 old = prev.rgb / max(prev.a, 0.001f);
+    float age = max(0.0f, prev.a - 0.02f);
+    int2 tile = int2(p / 16);
+    uint tf = tileFlags[tile.y * dims.x + tile.x];
+    bool covered = (tf & 16u) != 0u;
+    if (!covered) {
+        bool anyNear = false;
+        int2 lo = max(tile - 1, int2(0)), hi = min(tile + 1, int2(dims) - 1);
+        for (int ty = lo.y; ty <= hi.y && !anyNear; ty++)
+            for (int tx = lo.x; tx <= hi.x; tx++)
+                if (flags[ty * dims.x + tx] & 2u) { anyNear = true; break; }
+        if (anyNear) {
+            SampledTex alphaS = makeMask(alpha, photo, maskParams);
+            if (sampleMaskBorder(alphaS, q).r >= 0.015f) {
+                covered = true;
+            } else {
+                for (int dy = -4; dy <= 4 && !covered; dy++)
+                    for (int dx = -4; dx <= 4; dx++)
+                        if (dx * dx + dy * dy <= 16 && sampleMaskBorder(alphaS, q + float2(dx, dy)).r >= 0.015f) {
+                            covered = true;
+                            break;
+                        }
+            }
+        }
+    }
+    if (!covered) {
+        float3 cam = at(photo, q).rgb;
+        float3 delta = abs(sqrt(max(cam, float3(0.0f))) - sqrt(max(old, float3(0.0f))));
+        float agrees = step(max(max(delta.r, delta.g), delta.b), 0.06f) * step(0.49f, prev.a);
+        age = mix(0.5f, 1.0f, agrees);
+        old = cam;
+    }
+    dst.write(float4(old * age, age), p);
+}
+kernel void cameraSurface(Tex src [[texture(0)]], texture3d<float> cube [[texture(1)]],
+    texture2d<float,access::write> dest [[texture(2)]],
+    uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dest.get_width() || p.y >= dest.get_height()) return;
+    constexpr sampler sampleCamera(coord::normalized,address::clamp_to_edge,filter::linear);
+    float3 code = src.read(uint2(p.x,src.get_height()-1-p.y)).rgb;
+    float n = cube.get_width();
+    float3 v = cube.sample(sampleCamera,(code*(n-1)+0.5)/n).rgb;
+    dest.write(float4(v,1),p);
+}
+kernel void cameraSurfaceSparse(Tex src [[texture(0)]], texture3d<float> cube [[texture(1)]],
+    texture2d<float,access::write> dest [[texture(2)]],
+    device const uint *tileFlags [[buffer(13)]], constant uint2 &dims [[buffer(6)]],
+    uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dest.get_width() || p.y >= dest.get_height()) return;
+    uint2 tile = p / 16u;
+    if ((tileFlags[tile.y * dims.x + tile.x] & 0xAu) == 0u) return;
+    constexpr sampler sampleCamera(coord::normalized,address::clamp_to_edge,filter::linear);
+    float3 code = src.read(uint2(p.x,src.get_height()-1-p.y)).rgb;
+    float n = cube.get_width();
+    float3 v = cube.sample(sampleCamera,(code*(n-1)+0.5)/n).rgb;
+    dest.write(float4(v,1),p);
+}
+// Pure-Metal matte stabilization (replaces 2 CIContext renders in MetalMatteHistory).
+kernel void guideDown(Tex src [[texture(0)]], texture3d<float> cube [[texture(1)]],
+                      texture2d<float, access::write> dst [[texture(2)]],
+                      uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+    constexpr sampler sampleCamera(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 dstSize = float2(dst.get_width(), dst.get_height());
+    float2 srcSize = float2(src.get_width(), src.get_height());
+    float2 scale = srcSize / dstSize;
+    // y-up destination -> y-down source; 4-tap bilinear covers 3x downscale (1080p -> 360p) without aliasing.
+    float2 center = float2(float(p.x) + 0.5f, dstSize.y - (float(p.y) + 0.5f)) * scale;
+    float n = float(cube.get_width());
+    float3 v;
+    if (scale.x > 2.05f || scale.y > 2.05f) {
+        float2 off = 0.25f * scale;
+        float3 sum = float3(0.0f);
+        for (int dy = -1; dy <= 1; dy += 2) {
+            for (int dx = -1; dx <= 1; dx += 2) {
+                float3 code = src.sample(border, center + float2(float(dx) * off.x, float(dy) * off.y)).rgb;
+                sum += cube.sample(sampleCamera, (code * (n - 1.0f) + 0.5f) / n).rgb;
+            }
+        }
+        v = sum * 0.25f;
+    } else {
+        float3 code = src.sample(border, center).rgb;
+        v = cube.sample(sampleCamera, (code * (n - 1.0f) + 0.5f) / n).rgb;
+    }
+    dst.write(float4(v, 1.0f), p);
+}
+kernel void guideBlur(Tex src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],
+                      constant uint &axis [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+    // Separable Gaussian sigma=1.0 at 640x360 (= sigma=2.0 at 1280x720), 5 bilinear-folded taps.
+    constexpr float w0 = 0.39894228f, w1 = 0.24197072f, w2 = 0.05399097f, w3 = 0.00443185f;
+    constexpr float w12 = w1 + w2;
+    constexpr float off12 = (w1 + 2.0f * w2) / w12;
+    constexpr float invSum = 1.0f / (w0 + 2.0f * (w12 + w3));
+    float2 q = float2(p) + 0.5f;
+    float2 d = axis ? float2(0.0f, 1.0f) : float2(1.0f, 0.0f);
+    float4 c = src.sample(border, q) * w0
+             + (src.sample(border, q - off12 * d) + src.sample(border, q + off12 * d)) * w12
+             + (src.sample(border, q - 3.0f * d) + src.sample(border, q + 3.0f * d)) * w3;
+    dst.write(float4(c.rgb * invSum, 1.0f), p);
+}
+kernel void steadyMatteKernel(Tex rawMask [[texture(0)]], Tex prevMatte [[texture(1)]],
+                              Tex nowGuide [[texture(2)]], Tex prevGuide [[texture(3)]],
+                              texture2d<float, access::write> dst [[texture(4)]],
+                              Tex rescueMask [[texture(5)]],
+                              constant uint &hasPrev [[buffer(0)]],
+                              uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+    float2 dstSize = float2(dst.get_width(), dst.get_height());
+    float2 q = float2(p) + 0.5f;
+    // Vision OneComponent8 buffers are y-down; destination is y-up.
+    float2 mq = float2(q.x, dstSize.y - q.y) * float2(rawMask.get_width(), rawMask.get_height()) / dstSize;
+    float2 rq = float2(q.x, dstSize.y - q.y) * float2(rescueMask.get_width(), rescueMask.get_height()) / dstSize;
+    float m = max(rawMask.sample(border, mq).r, rescueMask.sample(border, rq).r);
+    float v = m;
+    if (hasPrev != 0) {
+        float prev = prevMatte.sample(border, q).r;
+        float2 gq = q * 0.5f;
+        float3 f = nowGuide.sample(border, gq).rgb;
+        float3 g = prevGuide.sample(border, gq).rgb;
+        float d = length(f - g);
+        float k = max(smoothstep(0.012f, 0.05f, d), smoothstep(0.25f, 0.6f, abs(m - prev)));
+        v = mix(mix(prev, m, 0.3f), m, k);
+    }
+    dst.write(float4(v, v, v, 1.0f), p);
+}
+"""
+}

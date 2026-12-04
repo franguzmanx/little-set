@@ -1,0 +1,242 @@
+// Match the ends of the displayed room range. Seat exposure owns middle grey.
+// A single natural photograph cannot identify a camera response without material
+// priors. Only a resolved low-reflectance tail or broad diffuse white is evidence.
+import CoreImage
+import simd
+
+struct RoomTone {
+    struct Range {
+        let black, middle, white: Float
+
+        init?(levels: [Float]) {
+            let sorted = levels.filter { $0.isFinite && $0 >= 0 }.sorted()
+            guard sorted.count >= 256 else { return nil }
+            let last = sorted.count - 1
+            black = sorted[last / 100]
+            middle = sorted[last / 2]
+            white = sorted[last * 99 / 100]
+        }
+
+        static let grid = CGRect(x: 0, y: 0, width: 96, height: 54)
+
+        static func thumbnail(_ image: CIImage, grid: CGRect = Range.grid) -> CIImage {
+            let box = image.extent
+            return image.samplingNearest().transformed(by: CGAffineTransform(translationX: -box.minX, y: -box.minY)
+                .concatenating(CGAffineTransform(scaleX: grid.width / box.width, y: grid.height / box.height)))
+                .cropped(to: grid)
+        }
+
+        init?(image: CIImage) {
+            var pixels = [SIMD4<Float>](repeating: .zero, count: Int(Self.grid.width * Self.grid.height))
+            ciContext.render(image, toBitmap: &pixels, rowBytes: Int(Self.grid.width) * 16,
+                             bounds: Self.grid, format: .RGBAf, colorSpace: linearSpace)
+            self.init(levels: pixels.compactMap { p in
+                p.w > 0.99 ? simd_dot(SIMD3(p.x, p.y, p.z), SIMD3(0.2126, 0.7152, 0.0722)) : nil
+            })
+        }
+    }
+
+    struct Fit: Equatable {
+        var source = SIMD3<Float>.zero
+        var destination = SIMD3<Float>.zero
+        var join = SIMD2<Float>(repeating: DarkMaterial.limit)
+        var shoulder: Float = 0
+        static let neutral = Fit()
+    }
+
+    // The relative ISP pedestal never grades the room. This is the actual
+    // positive displacement of the visible material at its measured P1, in codes.
+    var blackOffset: Float { 255 * max(0, value.destination.y - value.source.y) }
+    private(set) var anchor: Float?
+    private var refusedLift = false
+
+    mutating func clearBlack() {
+        refusedLift = false
+        anchor = nil
+        target.source = .zero
+        target.destination = .zero
+        value.source = .zero
+        value.destination = .zero
+    }
+
+    private(set) var cameraWhite: Float?
+    private var whiteSamples = [Float]()
+    private var target = Fit.neutral
+    private var sampled = false
+    var needsRoomWhite: Bool { !sampled && cameraWhite != nil }
+    private(set) var value = Fit.neutral
+
+    mutating func startRoom(from previous: Self) {
+        self = Self()
+        cameraWhite = previous.cameraWhite
+    }
+
+    mutating func observeBlack(presenter: DarkMaterial?, material: DarkMaterial?) {
+        if let presenter, let material {
+            let s = material.tail, d = presenter.tail
+            // Hold the fitted curve in steady incident light. A later material
+            // clearly lighter than the held lift vetoes it, with 2-code hysteresis
+            // so sub-code sensor jitter never permanently disables lift.
+            if value.source != .zero {
+                let supportedLift = d.y - max(s.y, value.source.y)
+                if blackOffset > 0 && supportedLift + 2.0 / 255.0 < blackOffset / 255 {
+                    clearBlack()
+                    refusedLift = true
+                }
+                return
+            }
+            // Overlapping dark tails cannot establish which material is darker.
+            if d.y > s.y && (refusedLift || d.x <= s.z) { return }
+            // A sunlit room whose darkest surface sits above the dark-material threshold
+            // has no black object to match against dark clothing; never crush its shadows.
+            if d.y < s.y && s.y > DarkMaterial.limit { return }
+            anchor = d.y
+            // The darkest percentile of a small patch can fall on a single
+            // quantization plateau. Map that plateau once, at its measured P1.
+            let resolved = s.x < s.y && s.y < s.z
+            target.source = resolved ? s : SIMD3(repeating: s.y)
+            var dest = resolved ? SIMD3(d.x, d.y, max(d.z, d.y + s.z - s.y, d.x + s.z - s.x)) : SIMD3(repeating: d.y)
+            // Keep the broad room tail clear of the presenter's measured black
+            // texture. A single dark surface must not crush a larger area.
+            if let population = material.population {
+                let shift = min(0, dest.z - target.source.z)
+                let allowed = min(0, d.z - population.x)
+                if shift < allowed { dest += SIMD3(repeating: allowed - shift) }
+            }
+            // A population guard may spare detail; it cannot authorize a
+            // positive black displacement beyond the measured garment gap.
+            dest.y = min(dest.y, max(s.y, d.y))
+            dest.x = min(dest.x, dest.y)
+            target.destination = dest
+            let upperShift = dest.z - target.source.z
+            if upperShift < 0 {
+                // Keep black-point compensation strictly inside the shadow toe so
+                // dark clothing never darkens a room's walls, wood or foliage.
+                let lower = target.source.z
+                target.join = SIMD2(lower, max(DarkMaterial.limit, lower + 1 / 255))
+            } else {
+                target.join = SIMD2(target.source.z, max(DarkMaterial.limit, dest.z + 1 / 255))
+            }
+        } else {
+            // A temporary presenter occlusion (e.g. raising a hand/mug) clears
+            // the current fit without permanently banning future black-level fits.
+            anchor = nil
+            target.source = .zero
+        }
+        if target.source == .zero || value.source == .zero {
+            value.source = target.source
+            value.destination = target.source == .zero ? .zero : target.destination
+            target.destination = value.destination
+            value.join = target.join
+        }
+    }
+
+    mutating func interruptWhiteOpening() { whiteSamples.removeAll() }
+
+    mutating func observeCameraWhite(_ camera: Range?) {
+        guard cameraWhite == nil else { return }
+        guard let camera, camera.middle > 3 * camera.black, camera.white - camera.middle > 0.08,
+              camera.white > 0.78, camera.white < 0.95 else { interruptWhiteOpening(); return }
+        whiteSamples.append(camera.white)
+        if whiteSamples.count > 5 { whiteSamples.removeFirst() }
+        guard whiteSamples.count == 5 else { return }
+        let sorted = whiteSamples.sorted()
+        if log2(sorted[4]/sorted[0]) <= 1.0/8 { cameraWhite = sorted[2] }
+    }
+
+    mutating func observeWhite(room: Range?) {
+        guard !sampled, let cameraWhite, let room else { return }
+        var shoulder: Float = 0
+        if room.white > cameraWhite {
+            shoulder = min(1, 1 / (cameraWhite - 0.5) - 1 / (room.white - 0.5))
+        }
+        value.shoulder = shoulder
+        target.shoulder = shoulder
+        sampled = true
+    }
+
+    mutating func step(_ elapsed: Double) {
+        let blend = Float(-expm1(-max(0, elapsed) / 4))
+        value.source += (target.source - value.source) * blend
+        value.destination += (target.destination - value.destination) * blend
+        value.join += (target.join - value.join) * blend
+        value.shoulder += (target.shoulder - value.shoulder) * blend
+        if abs(target.shoulder - value.shoulder) < 0.001 { value.shoulder = target.shoulder }
+    }
+
+    // Both implementations evaluate the same piecewise-linear curve in
+    // display Y′. Multiplying encoded RGB by a common factor maps Y′ exactly.
+    static let shader = """
+    float roomEncode(float x) {
+        return x <= 0.0031308 ? 12.92*x : 1.055*pow(x, 1.0/2.4)-0.055;
+    }
+    float roomDecode(float x) {
+        return x <= 0.04045 ? x/12.92 : pow((x+0.055)/1.055, 2.4);
+    }
+    vec3 roomToneRGB(vec3 rgb, vec3 s, vec3 d, vec2 join, float shoulder) {
+        float end = join.y;
+        if (s.z > 0.0) {
+            vec3 e = vec3(roomEncode(rgb.r), roomEncode(rgb.g), roomEncode(rgb.b));
+            float y = dot(e, vec3(0.2126, 0.7152, 0.0722));
+            if (y < end) {
+                float outY = 0.0;
+                if (y < s.x) outY = s.x > 0.000001 ? y * d.x / s.x : d.x;
+                else if (y < s.y) outY = mix(d.x, d.y, (y-s.x)/max(s.y-s.x, 0.000001));
+                else if (y < s.z) outY = mix(d.y, d.z, (y-s.y)/max(s.z-s.y, 0.000001));
+                else {
+                    float fade = clamp((y-join.x)/max(end-join.x, 0.000001), 0.0, 1.0);
+                    outY = y + (d.z-s.z)*(1.0-fade);
+                }
+                if (outY > y) {
+                    // Lifting blacks: blend additive pedestal near zero so near-black
+                    // tinted pixels never suffer huge multiplicative chroma blowup,
+                    // and pure black (y == 0) lifts cleanly when s.x == 0 && d.x > 0.
+                    float addShare = 1.0 - smoothstep(0.008, 0.035, y);
+                    vec3 mulE = y > 0.00001 ? e * (outY / y) : vec3(outY);
+                    vec3 addE = e + vec3(outY - y);
+                    e = mix(mulE, addE, addShare);
+                } else if (y > 0.00001) {
+                    e *= outY / y;
+                }
+                e = clamp(e, vec3(0.0), vec3(1.0));
+                rgb = vec3(roomDecode(e.r), roomDecode(e.g), roomDecode(e.b));
+            }
+        }
+        float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        float h = max(0.0, y - 0.5);
+        return rgb * (1.0 - (shoulder*h*h) / max(y * (1.0 + shoulder*h), 0.000001));
+    }
+
+    """
+    private static let kernel = CIColorKernel(source: shader + """
+    kernel vec4 roomTone(__sample s, vec3 source, vec3 dest, vec2 join, float shoulder) {
+        return vec4(roomToneRGB(s.rgb / max(s.a, 0.0005), source, dest, join, shoulder) * s.a, s.a);
+    }
+    """)
+
+    func apply(_ image: CIImage) -> CIImage {
+        guard value.source != .zero || value.shoulder != 0, let kernel = Self.kernel else { return image }
+        func vector(_ v: SIMD3<Float>) -> CIVector {
+            CIVector(x: CGFloat(v.x), y: CGFloat(v.y), z: CGFloat(v.z))
+        }
+        return kernel.apply(extent: image.extent, arguments: [image, vector(value.source),
+                                                               vector(value.destination),
+                                                               CIVector(x: CGFloat(value.join.x), y: CGFloat(value.join.y)), value.shoulder]) ?? image
+    }
+}
+
+/// This state follows the capture across room switches. A changed room or
+/// rounded control value is reported on the next one-second capture tick.
+struct RoomToneLog {
+    private var lastTime = -Double.infinity
+    private var lastLine = ""
+
+    mutating func update(at time: Double, line: @autoclosure () -> String) -> String? {
+        guard time < lastTime || time - lastTime >= 1 else { return nil }
+        lastTime = time
+        let current = line()
+        guard current != lastLine else { return nil }
+        lastLine = current
+        return current
+    }
+}

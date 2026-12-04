@@ -1,0 +1,386 @@
+import CoreImage
+
+// Restore contrast between two lens scales. The narrower Gaussian suppresses
+// detail beyond the measured camera bandwidth. Local bounds prevent ringing.
+private let detailKernel = CIKernel(source: """
+float light(vec3 c) {return dot(c,vec3(0.2126,0.7152,0.0722));}
+kernel vec4 roomLensDetail(sampler original, sampler core, sampler surround, float amount) {
+    vec2 p=destCoord(); vec4 pixel=sample(original,samplerTransform(original,p));
+    float y=light(pixel.rgb);
+    float narrow=light(sample(core,samplerTransform(core,p)).rgb);
+    float broad=light(sample(surround,samplerTransform(surround,p)).rgb);
+    float low=y, high=y, outerLow=y, outerHigh=y;
+    for (int i=0;i<8;i++) {
+        float theta=0.78539816*float(i);
+        vec2 offset=floor(vec2(cos(theta),sin(theta))+vec2(0.5));
+        float a=light(sample(original,samplerTransform(original,p+offset)).rgb);
+        float z=light(sample(original,samplerTransform(original,p+3.0*offset)).rgb);
+        low=min(low,a);high=max(high,a);outerLow=min(outerLow,z);outerHigh=max(outerHigh,z);
+    }
+    float contrast=sqrt(max(outerHigh,0.0))-sqrt(max(outerLow,0.0));
+    float midBand = smoothstep(0.045,0.125,contrast)*(narrow-broad);
+    float outY=mix(y,clamp(narrow+1.25*midBand,low,high),amount);
+    return vec4(pixel.rgb*(outY/max(y,0.00001)),pixel.a);
+}
+""")
+
+func roomDetail(_ image: CIImage, amount: CGFloat, sigma: CGFloat) -> CIImage {
+    guard amount>0, let k=detailKernel else {return image}
+    let padded=image.clampedToExtent()
+    return k.apply(extent:image.extent,roiCallback:{ _,r in r.insetBy(dx:-3,dy:-3) },
+                   arguments:[padded,padded.applyingGaussianBlur(sigma:sigma),padded.applyingGaussianBlur(sigma:3*sigma),amount]) ?? image
+}
+
+/// Applied optics belong to the capture device. Samples awaiting confirmation
+/// belong to the current run of frames.
+struct CameraLensFit {
+    private var cameraID: String?
+    var softness = 0.0
+    var detail = 0.0
+    var sigma = 1.0
+    var hasReading = false
+
+    mutating func selectCamera(_ id: String) {
+        if id != cameraID {
+            self = CameraLensFit()
+            cameraID = id
+        }
+        discardSamples()
+    }
+
+    mutating func clearGoal() {
+        goal = nil
+        discardSamples()
+    }
+
+    private var window: (start: Double, last: Double, low: Double, count: Int)?
+    private(set) var goal: Double?
+
+    /// When capture EXIF does not report focus/aperture, presenter features have
+    /// a small intrinsic edge-width margin over crisp 3D surfaces. Subtract that
+    /// margin in quadrature so blur rises continuously from zero instead of
+    /// jumping across a hard 1 px cliff, while sharp cameras stay at the natural
+    /// optical floor instead of 0 px.
+    static let unmeasuredFloorSigma = 0.55
+    static let unmeasuredStartSigma = 0.65
+
+    /// Reference natural optical defocus (Gaussian sigma in display px at 1280x720)
+    /// for a near-pinhole 3D room whose back wall sits 3.8 m behind a presenter at
+    /// 0.65 m. Matches real laptop-webcam DoF (~0.52 px) plus mild lens MTF so the
+    /// room never looks CGI-sharp or artificially blurred like portrait mode.
+    static let naturalBaseSigma = 0.70
+    static let referenceSubjectMetres = 0.65
+    static let referenceWallMetres = 3.80
+
+    /// Minimum optical background blur (Gaussian sigma in display pixels), scaled
+    /// physically by thin-lens wall separation (1 - subject / wall) and camera zoom.
+    static func naturalFloor(wallMetres: Double?, zoomScale: Double = 1.0) -> Double {
+        let wall = wallMetres.flatMap { $0.isFinite && $0 > referenceSubjectMetres ? $0 : nil } ?? referenceWallMetres
+        let refFactor = 1.0 - referenceSubjectMetres / referenceWallMetres
+        let wallFactor = max(0.0, 1.0 - referenceSubjectMetres / wall) / refFactor
+        let clampedZoom = min(max(zoomScale.isFinite ? zoomScale : 1.0, 1.0), 1.6)
+        return max(0.45, naturalBaseSigma * wallFactor * clampedZoom)
+    }
+
+    /// Nyquist softness added when a low-resolution camera (e.g. 640x480 or zoomed 720p)
+    /// is upscaled to display pixels. Zero on native >= 1080p cameras at 1x zoom.
+    static func upscaleSigma(cameraSize: CGSize?, outputSize: CGSize = CGSize(width: 1280, height: 720),
+                             zoomScale: Double = 1.0) -> Double {
+        guard let s = cameraSize, s.width > 0, s.height > 0,
+              outputSize.width > 0, outputSize.height > 0 else { return 0 }
+        let baseScale = max(Double(outputSize.width / s.width), Double(outputSize.height / s.height))
+        let z = min(max(zoomScale.isFinite ? zoomScale : 1.0, 1.0), 2.5)
+        let effective = baseScale * z
+        guard effective > 1.05 else { return 0 }
+        let raw = min(1.6, 0.55 * sqrt(effective * effective - 1.0))
+        return (raw * 20).rounded() / 20
+    }
+
+    /// Softness caused by webcam spatial/temporal denoising in dim or high-ISO rooms.
+    /// Zero in normal indoor/daylight conditions; quantized to 0.05 px to avoid cache thrash.
+    static func lowLightSigma(grainRMS: Double, lux: Double?, iso: Double?) -> Double {
+        var extra = 0.0
+        if grainRMS.isFinite, grainRMS > 1.8 {
+            let t = min(1.0, (grainRMS - 1.8) / 3.7)
+            extra = max(extra, 0.80 * t)
+        }
+        if let lux, lux.isFinite, lux >= 0, lux < 80 {
+            let t = min(1.0, log2(80.0 / max(lux, 5.0)) / 3.0)
+            extra = max(extra, 0.65 * t)
+        }
+        if let iso, iso.isFinite, iso > 400 {
+            let t = min(1.0, log2(iso / 400.0) / 3.0)
+            extra = max(extra, 0.65 * t)
+        }
+        return (extra * 20).rounded() / 20
+    }
+
+    /// Combine room wall depth-of-field with camera-plane softness (resolution upscaling,
+    /// low-light denoising, and edge-measured softness) in quadrature. When `measuredBlur`
+    /// already represents wall-plane defocus (EXIF `diskPixels` or shallow-DoF background),
+    /// use `max` so real lens bokeh is never double-counted.
+    static func combineBlur(dofFloor: Double,
+                            cameraResolutionSigma: Double = 0,
+                            lowLightSigma: Double = 0,
+                            measuredBlur: Double = 0,
+                            measuredIncludesWallDoF: Bool = false) -> Double {
+        let floorPlane = max(max(0, cameraResolutionSigma), max(0, lowLightSigma))
+        let wallDoF = max(0, dofFloor)
+        let measured = max(0, measuredBlur)
+        if measuredIncludesWallDoF {
+            return max(hypot(wallDoF, floorPlane), measured)
+        }
+        return hypot(wallDoF, max(floorPlane, measured))
+    }
+
+    /// A defocus disk has per-axis sigma diameter/4. The measured edge
+    /// widths use contrast/peak gradient (sqrt(2π) times Gaussian sigma).
+    static func targetWidth(presenter: Double, disk: Double?) -> Double {
+        hypot(presenter, (disk ?? 0) * sqrt(2 * .pi) / 4)
+    }
+
+    static func required(target: Double, source: Double, disk: Double?) -> Bool {
+        disk == nil && target*target - source*source > 2 * .pi * unmeasuredStartSigma * unmeasuredStartSigma
+    }
+
+    static func blurTarget(target: Double, source: Double, disk: Double?) -> Double {
+        guard disk == nil else { return target }
+        let floorVariance = 2 * .pi * unmeasuredFloorSigma * unmeasuredFloorSigma
+        return sqrt(max(source * source, target * target - floorVariance))
+    }
+
+    mutating func discardSamples() { window = nil }
+
+    /// A moving face can briefly look softer. Use the sharpest of successive
+    /// readings, so one blurred frame cannot raise the confirmed width.
+    mutating func confirmedWidth(_ width: Double, at time: Double) -> Double? {
+        guard let w = window, time > w.last, time - w.last <= 1 else {
+            window = (time, time, width, 1)
+            return nil
+        }
+        let low = min(w.low, width)
+        if w.count + 1 >= 3, time - w.start >= 0.5 {
+            window = nil
+            return low
+        }
+        window = (w.start, time, low, w.count + 1)
+        return nil
+    }
+
+    mutating func accept(radius: Double) {
+        let bounded = max(0, radius)
+        if let goal, abs(bounded-goal) < 0.05 { return }
+        goal = bounded
+    }
+
+    func advance(_ current: Double, seconds: Double) -> Double {
+        guard let goal else { return current }
+        let next = current + (goal-current) * -expm1(-min(max(0,seconds),0.15)/0.55)
+        return abs(next-goal) <= 0.005 ? goal : next
+    }
+}
+
+// Compare the resolving width of real and rendered edges of similar contrast,
+// in native display pixels. A thin matte contour is never an optical reference.
+struct LensEdges {
+    enum Region { case presenter(CGRect), renderedRoom }
+    private var widths = [[Float]](repeating: [], count: 4)
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    static func lumaMap(_ image: CIImage) -> [Float] {
+        renderLuma(image, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullH: Int(H))
+    }
+
+    private static func renderLuma(_ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int) -> [Float] {
+        var rgba = [UInt8](repeating: 0, count: 4 * rw * rh)
+        ciContext.render(image, toBitmap: &rgba, rowBytes: 4 * rw,
+                         bounds: CGRect(x: rx0, y: fullH - (ry0 + rh), width: rw, height: rh),
+                         format: .RGBA8, colorSpace: Self.srgb)
+        let count = rw * rh
+        var lum = [Float](repeating: 0, count: count)
+        rgba.withUnsafeBufferPointer { src in
+            lum.withUnsafeMutableBufferPointer { dst in
+                for i in 0..<count {
+                    let o = 4 * i
+                    dst[i] = Float(54 * Int(src[o]) + 183 * Int(src[o + 1]) + 19 * Int(src[o + 2])) * (1.0 / 256.0)
+                }
+            }
+        }
+        return lum
+    }
+
+    init(luma: [Float], coverage: [Float]) {
+        scan(lum: luma, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullW: Int(W), fullH: Int(H),
+             coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: Int(W) - 11, yLo: 10, yHi: Int(H) - 11)
+    }
+
+    /// One read of the picture serves every region measured in it.
+    static func luminance(_ image: CIImage) -> [Float] {
+        lumaMap(image)
+    }
+
+    init(_ image: CIImage, coverage: [Float], region: Region, noiseRMS: Double = 0) {
+        let w = Int(W), h = Int(H)
+        let noise = noiseRMS.isFinite ? max(0, Float(noiseRMS)) : 0
+        switch region {
+        case .presenter(let box):
+            // Include the hairline, collar and upper chest of the observed
+            // face. The eroded mask below still excludes the silhouette.
+            let face = CGRect(x: box.minX - 0.5 * box.width, y: box.minY - box.height,
+                              width: 2 * box.width, height: 2.15 * box.height)
+            let xLo = max(10, Int(floor(face.minX * W)))
+            let xHi = min(w - 11, Int(ceil(face.maxX * W)))
+            let yLo = max(10, Int(floor((1 - face.maxY) * H)))
+            let yHi = min(h - 11, Int(ceil((1 - face.minY) * H)))
+            guard xLo <= xHi, yLo <= yHi else { return }
+            let rx0 = max(0, xLo - 7), rx1 = min(w, xHi + 8)
+            let ry0 = max(0, yLo - 7), ry1 = min(h, yHi + 8)
+            let rw = rx1 - rx0, rh = ry1 - ry0
+            let lum = Self.renderLuma(image, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullH: h)
+            scan(lum: lum, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullW: w, fullH: h,
+                 coverage: coverage, presenter: true, face: face, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi, noiseRMS: noise)
+        case .renderedRoom:
+            let lum = Self.renderLuma(image, rx0: 0, ry0: 0, rw: w, rh: h, fullH: h)
+            scan(lum: lum, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h,
+                 coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: w - 11, yLo: 10, yHi: h - 11, noiseRMS: noise)
+        }
+    }
+
+    init(luminance lum: [Float], coverage: [Float], region: Region, noiseRMS: Double = 0,
+         width: Int? = nil, height: Int? = nil, gridWidth: Int? = nil, gridHeight: Int? = nil) {
+        let w = width ?? (Int(W) > 0 ? Int(W) : 1280)
+        let h = height ?? (Int(H) > 0 ? Int(H) : 720)
+        let gw = gridWidth ?? (GW > 0 ? GW : 64)
+        let gh = gridHeight ?? (GH > 0 ? GH : 36)
+        let noise = noiseRMS.isFinite ? max(0, Float(noiseRMS)) : 0
+        switch region {
+        case .presenter(let box):
+            let face = CGRect(x: box.minX - 0.5 * box.width, y: box.minY - box.height,
+                              width: 2 * box.width, height: 2.15 * box.height)
+            let xLo = max(10, Int(floor(face.minX * CGFloat(w))))
+            let xHi = min(w - 11, Int(ceil(face.maxX * CGFloat(w))))
+            let yLo = max(10, Int(floor((1 - face.maxY) * CGFloat(h))))
+            let yHi = min(h - 11, Int(ceil((1 - face.minY) * CGFloat(h))))
+            guard xLo <= xHi, yLo <= yHi else { return }
+            scan(lum: lum, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h, gw: gw, gh: gh,
+                 coverage: coverage, presenter: true, face: face, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi, noiseRMS: noise)
+        case .renderedRoom:
+            scan(lum: lum, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h, gw: gw, gh: gh,
+                 coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: w - 11, yLo: 10, yHi: h - 11, noiseRMS: noise)
+        }
+    }
+
+    private mutating func scan(lum: [Float], rx0: Int, ry0: Int, rw: Int, rh: Int, fullW w: Int, fullH h: Int,
+                               gw: Int = GW, gh: Int = GH,
+                               coverage: [Float], presenter: Bool, face: CGRect?,
+                               xLo: Int, xHi: Int, yLo: Int, yHi: Int, noiseRMS: Float = 0) {
+        let stridePixels = presenter ? 2 : 3
+        let remX = (xLo - 10) % stridePixels
+        let startX = xLo <= 10 ? 10 : (remX == 0 ? xLo : xLo + stridePixels - remX)
+        let remY = (yLo - 10) % stridePixels
+        let startY = yLo <= 10 ? 10 : (remY == 0 ? yLo : yLo + stridePixels - remY)
+        // On noisy low-light frames, average 5 pixels perpendicular to the scan direction
+        // (cuts noise RMS by sqrt(5) with zero blur across vertical/horizontal edges,
+        // preventing noise spikes from inflating peak gradient and making soft low-light
+        // faces look falsely sharp) and relax shoulder/variation thresholds proportionally.
+        let denoise = noiseRMS > 1.5
+        let shoulderPad: Float = denoise ? min(10, 2.2 * (noiseRMS - 1.0)) : 0
+        let variationPad: Float = denoise ? min(45, 6.0 * noiseRMS) : 0
+        let gridW = gw > 0 ? gw : 64, gridH = gh > 0 ? gh : 36
+        lum.withUnsafeBufferPointer { L in
+            coverage.withUnsafeBufferPointer { cov in
+                for y in stride(from: startY, through: yHi, by: stridePixels) {
+                    let my = y * gridH / h
+                    guard my > 0, my + 1 < gridH else { continue }
+                    let rowCell = my * gridW
+                    let localRow = (y - ry0) * rw - rx0
+                    let ny = 1 - CGFloat(y) / CGFloat(h)
+                    if presenter, let face, ny < face.minY || ny >= face.maxY { continue }
+                    for x in stride(from: startX, through: xHi, by: stridePixels) {
+                        let mx = x * gridW / w
+                        guard mx > 0, mx + 1 < gridW else { continue }
+                        let cell = rowCell + mx
+                        let mid = cov[4 * cell], left = cov[4 * (cell - 1)], right = cov[4 * (cell + 1)]
+                        let up = cov[4 * (cell - gridW)], down = cov[4 * (cell + gridW)]
+                        let inside = min(mid, left, right, up, down) > 0.97
+                        guard inside == presenter else { continue }
+                        if !inside && max(mid, left, right, up, down) > 0.025 { continue }
+                        if inside, let face, !face.contains(CGPoint(x: CGFloat(x) / CGFloat(w), y: ny)) { continue }
+                        let i = localRow + x
+                        var step = 1
+                        for _ in 0..<2 {
+                            let perp = step == 1 ? rw : 1
+                            @inline(__always) func sample(_ k: Int) -> Float {
+                                let idx = i + k * step
+                                if !denoise { return L[idx] }
+                                return (L[idx - 2 * perp] + L[idx - perp] + L[idx] + L[idx + perp] + L[idx + 2 * perp]) * 0.2
+                            }
+                            let a = sample(-7), b = sample(-6), c = sample(-5)
+                            let d = sample(5), e = sample(6), f = sample(7)
+                            let contrast = abs((a + b + c - d - e - f) / 3)
+                            let shoulderLimit = max(Float(6), min(Float(12), 0.12 * contrast)) + shoulderPad
+                            if contrast >= 24, contrast < 150,
+                               max(a, b, c) - min(a, b, c) < shoulderLimit,
+                               max(d, e, f) - min(d, e, f) < shoulderLimit {
+                                var peak: Float = 0, variation: Float = 0
+                                var prev = sample(-7)
+                                for j in -6...7 {
+                                    let cur = sample(j)
+                                    let change = abs(cur - prev)
+                                    peak = max(peak, change); variation += change
+                                    prev = cur
+                                }
+                                if peak > 0, variation < max(1.45 * contrast, contrast + 12) + variationPad {
+                                    let band = contrast < 40 ? 0 : contrast < 65 ? 1 : contrast < 100 ? 2 : 3
+                                    widths[band].append(contrast / peak)
+                                }
+                            }
+                            step = rw
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Both sides use the same lower decile for each contrast band. Soft skin
+    // and gradual shading cannot turn the median into a lens measurement.
+    static func resolvedWidth(_ widths: [Float]) -> Double {
+        Double(widths.sorted()[widths.count / 10])
+    }
+
+    /// Skin has no hard edge, so a bare face reads wide however sharp the lens is. The real room behind the person is
+    /// seen through the same lens: the sharper of the two readings is the most this camera is known to resolve.
+    static func sharper(_ a: (camera: Double, room: Double)?, _ b: (camera: Double, room: Double)?) -> (camera: Double, room: Double)? {
+        guard let a else { return b }
+        guard let b else { return a }
+        return a.camera <= b.camera ? a : b
+    }
+
+    /// Combine presenter and background edge widths: on a deep-DoF webcam the real
+    /// room behind can prove the lens is sharper than soft skin, whereas a sharp
+    /// presenter (< 2.2 px) in front of a clearly defocused background (> +1.2 px)
+    /// indicates genuine shallow depth of field (DSLR/mirrorless/fast portrait lens).
+    static func cameraResolution(onPerson: (camera: Double, room: Double)?,
+                                 behind: (camera: Double, room: Double)?) -> (camera: Double, room: Double)? {
+        if let onPerson, let behind,
+           onPerson.camera < 2.2, behind.camera > onPerson.camera + 1.2 {
+            return behind
+        }
+        return sharper(onPerson, behind)
+    }
+
+    func match(_ plate: Self) -> (camera: Double, room: Double)? {
+        var weight = 0, camera = 0.0, rendered = 0.0
+        for i in widths.indices {
+            let a = widths[i], b = plate.widths[i]
+            let count = min(a.count,b.count)
+            guard count >= 16 else { continue }
+            weight += count
+            camera += Self.resolvedWidth(a)*Double(count)
+            rendered += Self.resolvedWidth(b)*Double(count)
+        }
+        if weight >= 24 { return (camera/Double(weight),rendered/Double(weight)) }
+        return nil
+    }
+}

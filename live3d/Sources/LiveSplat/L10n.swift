@@ -1,0 +1,471 @@
+// Scalable app-wide localization for Little Set (macOS).
+// To add a new language (e.g. Portuguese, French, German, Japanese):
+//   1. Add its case to `AppLanguage` in Sources/Account/AccountL10n.swift.
+//   2. Add a dictionary here in `L10n.tables` and in `AccountL10n.tables`.
+//   3. Add its code to `CFBundleLocalizations` and `InfoPlist.strings` in tools/package-app.sh.
+// RoomTests/L10nTests verifies every language has every key and matching format specifiers.
+import Foundation
+import Observation
+import LittleSetAccount
+
+@MainActor
+@Observable
+final class LanguageStore {
+    static let shared = LanguageStore()
+    var choice: AppLanguage {
+        didSet {
+            guard choice != oldValue else { return }
+            AppLanguage.saved = choice
+            revision += 1
+        }
+    }
+    /// Observed by SwiftUI views so changing language in Settings updates every label live.
+    var revision: Int = 0
+
+    private init() {
+        choice = AppLanguage.saved
+    }
+
+    var active: AppLanguage { AppLanguage.current }
+}
+
+enum L10n {
+    static let tables: [AppLanguage: [String: String]] = [
+        .en: [
+            // Menus
+            "menu.about": "About %@",
+            "menu.check_updates": "Check for Updates…",
+            "menu.settings": "Settings…",
+            "menu.services": "Services",
+            "menu.hide_app": "Hide %@",
+            "menu.hide_others": "Hide Others",
+            "menu.show_all": "Show All",
+            "menu.quit": "Quit %@",
+            "menu.file": "File",
+            "menu.close_window": "Close Window",
+            "menu.view": "View",
+            "menu.hide_controls": "Hide Controls",
+            "menu.show_controls": "Show Controls",
+            "menu.zoom_in": "Zoom In",
+            "menu.zoom_out": "Zoom Out",
+            "menu.reset_zoom": "Reset Zoom",
+            "menu.enter_full_screen": "Enter Full Screen",
+            "menu.camera": "Camera",
+            "menu.room": "Room",
+            "menu.window": "Window",
+            "menu.minimize": "Minimize",
+            "menu.zoom": "Zoom",
+            "menu.bring_all_front": "Bring All to Front",
+            "menu.help": "Help",
+            "menu.app_help": "%@ Help",
+            "menu.turn_room_off": "Turn Room Off",
+            "menu.turn_room_on": "Turn Room On",
+            "menu.show_only_me": "Show Only Me",
+            "menu.recalibrate": "Recalibrate",
+            "menu.camera_colon": "Camera: %@",
+            "menu.none": "None",
+            "menu.no_camera": "No Camera",
+            "menu.stop_recording_clip": "Stop Recording Test Clip",
+            "menu.open_app": "Open %@",
+            "menu.coming_soon_paren": "%@ (Coming Soon)",
+
+            // Main window controls & tips
+            "ui.off": "Off",
+            "ui.off_tip": "Show your real background.",
+            "ui.room_on": "Room On",
+            "ui.room_off": "Room Off",
+            "ui.only_me": "Only Me",
+            "ui.everyone": "Everyone",
+            "ui.people_accessibility": "People in the picture",
+            "ui.people_tip_only_me": "Other people are hidden. Click to show everyone.",
+            "ui.people_tip_everyone": "Everyone is shown. Click to show only you.",
+            "ui.recalibrate": "Recalibrate",
+            "ui.recalibrate_needs_camera": "Recalibrate needs a camera",
+            "ui.recalibrate_tip": "Matches your real room and light again. Use it after you move.",
+            "ui.camera": "Camera",
+            "ui.no_camera": "No Camera",
+            "ui.zoom_in": "Zoom In",
+            "ui.zoom_out": "Zoom Out",
+            "ui.reset_zoom": "Reset Zoom",
+            "ui.zoom_needs_camera": "Zoom needs a camera",
+            "ui.zoom_accessibility": "Zoom, %@ times",
+            "ui.coming_soon": "Coming soon",
+            "ui.coming_soon_label": "%@, coming soon",
+            "ui.recording": "Recording",
+            "ui.recording_accessibility": "Recording test clip, %d seconds",
+            "ui.stop_recording": "Stop Recording",
+
+            // Notices
+            "notice.nocam": "No camera found. Open the lid or connect one.",
+            "notice.dark": "It is too dark. Turn on a light in front of you.",
+            "notice.back": "The light is behind you. Turn to face it.",
+            "notice.side": "Face the camera. Side views are not supported yet.",
+            "notice.stop_clip_for_room": "Stop the test clip to change rooms.",
+            "notice.room_load_failed": "Couldn’t load %@. Try again.",
+            "notice.recalibrated": "Matched to your real room and light.",
+            "notice.recalibrating": "Matching your real room and light…",
+            "notice.camera_access_off": "Camera access is off for Little Set.",
+            "notice.open_system_settings": "Open System Settings…",
+            "notice.calls_locked": "Not in your calls yet. Buy once to use Little Set in calls.",
+            "notice.calls_needs_approval": "Allow the Little Set camera to use it in calls.",
+            "notice.calls_needs_restart": "The Little Set camera is not showing up in call apps.",
+            "notice.calls_not_installed": "The camera for calls is not installed.",
+            "notice.calls_restarting": "Restarting the Little Set camera…",
+            "notice.calls_pick_once": "Choose Little Set as your camera in any video call app.",
+            "notice.calls_ready_pill": "Ready for any video call",
+            "notice.calls_live_pill": "Live in your call",
+            "notice.login_offer": "Open Little Set automatically when your Mac starts?",
+            "notice.login_enable": "Enable",
+            "notice.login_enabled_done": "Little Set will open automatically at login.",
+            "notice.approval_step_1": "1. Click Open System Settings below.",
+            "notice.approval_step_2": "2. Scroll to Extensions and click (i) next to Little Set or Camera Extensions.",
+            "notice.approval_step_3": "3. Turn the switch on and click Done.",
+            "notice.approval_skip_bg": "Skip \"Allow in the Background\" at the top.",
+            "notice.approval_visual_ext": "Media Extension",
+            "notice.stale_call_apps": "Restart %@ once (⌘Q) so Little Set appears as a camera.",
+            "notice.restart_camera": "Restart Camera",
+            "notice.got_it": "Got it",
+            "notice.unlock": "Unlock…",
+            "notice.allow": "Allow…",
+            "notice.fix": "Fix…",
+
+            // System Video Effects notices
+            "effects.portrait": "Portrait",
+            "effects.studio_light": "Studio Light",
+            "effects.background": "Background",
+            "effects.reactions": "Reactions",
+            "effects.portrait_on": "Portrait is on. Turn it off for a cleaner edge.",
+            "effects.studio_light_on": "Studio Light is on. Turn it off so your light matches the room.",
+            "effects.background_on": "Background is on. Turn it off so the room can show.",
+            "effects.reactions_on": "Reactions are on. Turn them off to keep the picture clean.",
+            "effects.and": " and ",
+            "effects.many_on": "%@ are on. Turn them off for a cleaner picture.",
+            "effects.button": "Video Effects…",
+
+            // Settings
+            "settings.title": "Settings",
+            "settings.camera_for_calls": "Camera for Calls",
+            "settings.reason_buy": "Buy once below to use Little Set in your calls.",
+            "settings.reason_ready": "Works in any Mac video call app. Choose Little Set once and future calls remember it.",
+            "settings.reason_approval": "Open Settings, scroll to Extensions, click (i) next to Little Set (or Camera Extensions), turn it on, and click Done.",
+            "settings.reason_restart": "macOS stopped the call camera. Click Restart Camera, or toggle Little Set off and on in Camera Extensions.",
+            "settings.reason_applications": "Move Little Set to your Applications folder and open it again.",
+            "install.move_title": "Move Little Set to Applications?",
+            "install.move_body": "Little Set needs to be in your Applications folder so macOS can enable the call camera and install updates automatically.",
+            "install.move_button": "Move to Applications",
+            "install.not_now": "Not Now",
+            "install.move_failed_title": "Could not move Little Set",
+            "install.move_failed_body": "Drag Little Set into your Applications folder in Finder and open it from there.",
+            "settings.restart_camera": "Restart Camera",
+            "settings.restart_camera_short": "Restart",
+            "settings.status_not_included": "Not included in this copy",
+            "settings.status_locked": "Locked",
+            "settings.status_ready": "Ready",
+            "settings.status_needs_approval": "Needs Approval",
+            "settings.status_needs_restart": "Needs Restart",
+            "settings.status_installing": "Installing",
+            "settings.status_not_installed": "Not Installed",
+            "settings.show_in_menu_bar": "Show in menu bar",
+            "settings.show_in_menu_bar_help": "Switch the room and camera from the menu bar.",
+            "settings.open_at_login": "Open at login",
+            "settings.open_at_login_help": "Keep Little Set ready in the menu bar for your calls after restarting your Mac.",
+            "settings.mirror_preview": "Mirror preview",
+            "settings.mirror_preview_help": "Only flips your screen. People on your call always see you un-mirrored.",
+            "settings.share_usage": "Share anonymous usage",
+            "settings.share_usage_help": "Counts like app opened. Never video, audio or your name.",
+            "settings.auto_updates": "Automatic updates",
+            "settings.auto_updates_help": "Check automatically for new versions and rooms.",
+            "settings.check_updates": "Check Now",
+            "ui.update_available": "New update",
+            "ui.update_available_help": "Install Little Set %@",
+            "settings.language": "Language",
+            "settings.camera_access": "Camera access",
+            "settings.camera_not_asked": "Not asked yet",
+            "settings.camera_not_allowed": "Not allowed",
+            "settings.feedback_label": "Feedback and issues",
+            "settings.feedback_help": "Report a bug or suggest an improvement.",
+            "settings.feedback_button": "Send Feedback…",
+            "settings.custom_rooms_label": "Custom rooms",
+            "settings.custom_rooms_help": "Drop a room folder into Application Support, then click Reload.",
+            "settings.open_rooms_folder": "Open Folder…",
+            "settings.reload_rooms": "Reload",
+            "menu.edit": "Edit",
+            "menu.cut": "Cut",
+            "menu.copy": "Copy",
+            "menu.paste": "Paste",
+            "menu.select_all": "Select All",
+            "menu.send_feedback": "Send Feedback or Report a Problem…",
+            "feedback.title": "Send Feedback",
+            "feedback.subtitle": "Tell us what happened or what could look better. Reports go straight to the Little Set team.",
+            "feedback.message_label": "What happened?",
+            "feedback.contact_label": "Email or handle (optional)",
+            "feedback.contact_placeholder": "you@example.com or @handle",
+            "feedback.include_logs": "Include recent diagnostic log",
+            "feedback.include_logs_help": "Last 100 sanitized lines only. Never video, audio, or personal tokens.",
+            "feedback.cancel": "Cancel",
+            "feedback.send": "Send",
+            "feedback.sending": "Sending…",
+            "feedback.sent": "Sent. Thank you!",
+            "feedback.failed": "Could not send right now. Try again.",
+
+            // Account section
+            "account.sign_in": "Sign In…",
+            "account.finish_in_browser": "Finish signing in in the browser.",
+            "account.sign_in_prompt": "Sign in to buy or restore Little Set.",
+            "account.sign_out": "Sign Out",
+            "account.signed_in": "Signed in",
+            "account.purchased": "Purchased. Yours for good.",
+            "account.check_again": "Check Again",
+            "account.buy": "Buy for $29.95…",
+
+            // Brand / Rooms
+            "brand.dev_build": "Development build",
+            "brand.version": "Version %@",
+            "room.installed_on_mac": "Installed on this Mac",
+            "room.oak.name": "Oak Study",
+            "room.oak.detail": "Warm wood and soft daylight",
+            "room.reading.name": "Reading Room",
+            "room.reading.detail": "Walnut shelves and morning sun",
+            "room.den.name": "Green Den",
+            "room.den.detail": "Deep green walls and lamplight",
+            "room.loft.name": "Loft",
+            "room.loft.detail": "Brick, steel and tall windows",
+            "room.garden.name": "Garden",
+            "room.garden.detail": "Green and open air",
+            "help.url": "https://littleset.com/#questions",
+        ],
+        .es: [
+            // Menus
+            "menu.about": "Acerca de %@",
+            "menu.check_updates": "Buscar actualizaciones…",
+            "menu.settings": "Configuración…",
+            "menu.services": "Servicios",
+            "menu.hide_app": "Ocultar %@",
+            "menu.hide_others": "Ocultar otros",
+            "menu.show_all": "Mostrar todo",
+            "menu.quit": "Salir de %@",
+            "menu.file": "Archivo",
+            "menu.close_window": "Cerrar ventana",
+            "menu.view": "Visualización",
+            "menu.hide_controls": "Ocultar controles",
+            "menu.show_controls": "Mostrar controles",
+            "menu.zoom_in": "Acercar",
+            "menu.zoom_out": "Alejar",
+            "menu.reset_zoom": "Restablecer zoom",
+            "menu.enter_full_screen": "Pantalla completa",
+            "menu.camera": "Cámara",
+            "menu.room": "Fondo",
+            "menu.window": "Ventana",
+            "menu.minimize": "Minimizar",
+            "menu.zoom": "Zoom",
+            "menu.bring_all_front": "Traer todo al frente",
+            "menu.help": "Ayuda",
+            "menu.app_help": "Ayuda de %@",
+            "menu.turn_room_off": "Desactivar fondo",
+            "menu.turn_room_on": "Activar fondo",
+            "menu.show_only_me": "Mostrar solo a mí",
+            "menu.recalibrate": "Recalibrar",
+            "menu.camera_colon": "Cámara: %@",
+            "menu.none": "Ninguna",
+            "menu.no_camera": "Sin cámara",
+            "menu.stop_recording_clip": "Detener grabación de prueba",
+            "menu.open_app": "Abrir %@",
+            "menu.coming_soon_paren": "%@ (Próximamente)",
+
+            // Main window controls & tips
+            "ui.off": "Sin fondo",
+            "ui.off_tip": "Muestra tu fondo real.",
+            "ui.room_on": "Fondo activo",
+            "ui.room_off": "Fondo apagado",
+            "ui.only_me": "Solo yo",
+            "ui.everyone": "Todos",
+            "ui.people_accessibility": "Personas en la imagen",
+            "ui.people_tip_only_me": "Otras personas están ocultas. Haz clic para mostrar a todos.",
+            "ui.people_tip_everyone": "Se muestra a todos. Haz clic para mostrarte solo a ti.",
+            "ui.recalibrate": "Recalibrar",
+            "ui.recalibrate_needs_camera": "Recalibrar necesita una cámara",
+            "ui.recalibrate_tip": "Vuelve a ajustar el fondo a tu luz real. Úsalo si te moviste.",
+            "ui.camera": "Cámara",
+            "ui.no_camera": "Sin cámara",
+            "ui.zoom_in": "Acercar",
+            "ui.zoom_out": "Alejar",
+            "ui.reset_zoom": "Restablecer zoom",
+            "ui.zoom_needs_camera": "El zoom necesita una cámara",
+            "ui.zoom_accessibility": "Zoom al %@×",
+            "ui.coming_soon": "Próximamente",
+            "ui.coming_soon_label": "%@, próximamente",
+            "ui.recording": "Grabando",
+            "ui.recording_accessibility": "Grabando clip de prueba, %d segundos",
+            "ui.stop_recording": "Detener grabación",
+
+            // Notices
+            "notice.nocam": "No se encontró ninguna cámara. Abre la tapa o conecta una.",
+            "notice.dark": "Está muy oscuro. Enciende una luz frente a ti.",
+            "notice.back": "La luz está detrás de ti. Gira para quedar de frente.",
+            "notice.side": "Mira hacia la cámara. Las vistas de perfil aún no son compatibles.",
+            "notice.stop_clip_for_room": "Detén el clip de prueba para cambiar de fondo.",
+            "notice.room_load_failed": "No se pudo cargar %@. Intenta de nuevo.",
+            "notice.recalibrated": "Ajustado a tu entorno y luz real.",
+            "notice.recalibrating": "Ajustando a tu entorno y luz real…",
+            "notice.camera_access_off": "El acceso a la cámara está desactivado para Little Set.",
+            "notice.open_system_settings": "Abrir Configuración del Sistema…",
+            "notice.calls_locked": "Aún no está activo en tus llamadas. Compra una vez para usar Little Set en llamadas.",
+            "notice.calls_needs_approval": "Permite la cámara de Little Set para usarla en llamadas.",
+            "notice.calls_needs_restart": "La cámara de Little Set no aparece en las apps de llamadas.",
+            "notice.calls_not_installed": "La cámara para llamadas no está instalada.",
+            "notice.calls_restarting": "Reiniciando la cámara de Little Set…",
+            "notice.calls_pick_once": "Elige Little Set como tu cámara en cualquier app de videollamadas.",
+            "notice.calls_ready_pill": "Lista para cualquier videollamada",
+            "notice.calls_live_pill": "En vivo en tu llamada",
+            "notice.login_offer": "¿Abrir Little Set automáticamente al encender tu Mac?",
+            "notice.login_enable": "Activar",
+            "notice.login_enabled_done": "Little Set se abrirá automáticamente al iniciar sesión.",
+            "notice.approval_step_1": "1. Pulsa Abrir Configuración del Sistema abajo.",
+            "notice.approval_step_2": "2. Baja hasta Extensiones y toca (i) junto a Little Set o Extensiones de cámara.",
+            "notice.approval_step_3": "3. Activa el interruptor y pulsa Aceptar.",
+            "notice.approval_skip_bg": "Ignora \"Permitir en segundo plano\" arriba.",
+            "notice.approval_visual_ext": "Extensión multimedia",
+            "notice.stale_call_apps": "Reinicia %@ una vez (⌘Q) para que Little Set aparezca como cámara.",
+            "notice.restart_camera": "Reiniciar cámara",
+            "notice.got_it": "Entendido",
+            "notice.unlock": "Desbloquear…",
+            "notice.allow": "Permitir…",
+            "notice.fix": "Solucionar…",
+
+            // System Video Effects notices
+            "effects.portrait": "Retrato",
+            "effects.studio_light": "Luz de estudio",
+            "effects.background": "Fondo",
+            "effects.reactions": "Reacciones",
+            "effects.portrait_on": "Retrato está activado. Desactívalo para un recorte más limpio.",
+            "effects.studio_light_on": "Luz de estudio está activada. Desactívala para que tu luz coincida con el fondo.",
+            "effects.background_on": "El efecto de fondo de macOS está activado. Desactívalo para ver Little Set.",
+            "effects.reactions_on": "Las reacciones están activadas. Desactívalas para mantener la imagen limpia.",
+            "effects.and": " y ",
+            "effects.many_on": "%@ están activados. Desactívalos para una imagen más limpia.",
+            "effects.button": "Efectos de video…",
+
+            // Settings
+            "settings.title": "Configuración",
+            "settings.camera_for_calls": "Cámara para llamadas",
+            "settings.reason_buy": "Compra una vez abajo para usar Little Set en tus llamadas.",
+            "settings.reason_ready": "Funciona en cualquier app de videollamadas en Mac. Elige Little Set una vez y las próximas llamadas la recuerdan.",
+            "settings.reason_approval": "Abre Ajustes, baja a Extensiones, toca (i) junto a Little Set (o Extensiones de cámara), actívala y pulsa Aceptar.",
+            "settings.reason_restart": "macOS detuvo la cámara virtual. Pulsa Reiniciar cámara o desactiva y activa Little Set en Extensiones de cámara.",
+            "settings.reason_applications": "Mueve Little Set a tu carpeta Aplicaciones y vuelve a abrirla.",
+            "install.move_title": "¿Mover Little Set a Aplicaciones?",
+            "install.move_body": "Little Set necesita estar en tu carpeta Aplicaciones para que macOS active la cámara virtual en llamadas y pueda actualizarse automáticamente.",
+            "install.move_button": "Mover a Aplicaciones",
+            "install.not_now": "Ahora no",
+            "install.move_failed_title": "No se pudo mover Little Set",
+            "install.move_failed_body": "Arrastra Little Set a tu carpeta Aplicaciones en Finder y vuelve a abrirla desde ahí.",
+            "settings.restart_camera": "Reiniciar cámara",
+            "settings.restart_camera_short": "Reiniciar",
+            "settings.status_not_included": "No incluida en esta copia",
+            "settings.status_locked": "Bloqueada",
+            "settings.status_ready": "Lista",
+            "settings.status_needs_approval": "Requiere permiso",
+            "settings.status_needs_restart": "Requiere reinicio",
+            "settings.status_installing": "Instalando",
+            "settings.status_not_installed": "No instalada",
+            "settings.show_in_menu_bar": "Mostrar en la barra de menús",
+            "settings.show_in_menu_bar_help": "Cambia el fondo y la cámara desde la barra de menús.",
+            "settings.open_at_login": "Abrir al iniciar sesión",
+            "settings.open_at_login_help": "Mantén Little Set listo en la barra de menús para tus llamadas al encender tu Mac.",
+            "settings.mirror_preview": "Espejar vista previa",
+            "settings.mirror_preview_help": "Solo invierte tu pantalla. En la llamada siempre te ven derecho.",
+            "settings.share_usage": "Compartir uso anónimo",
+            "settings.share_usage_help": "Estadísticas básicas de uso. Nunca video, audio ni tu nombre.",
+            "settings.auto_updates": "Actualizaciones automáticas",
+            "settings.auto_updates_help": "Buscar automáticamente nuevas versiones y fondos.",
+            "settings.check_updates": "Buscar ahora",
+            "ui.update_available": "Nueva versión",
+            "ui.update_available_help": "Instalar Little Set %@",
+            "settings.language": "Idioma",
+            "settings.camera_access": "Acceso a la cámara",
+            "settings.camera_not_asked": "Aún no solicitado",
+            "settings.camera_not_allowed": "Sin permiso",
+            "settings.feedback_label": "Feedback y problemas",
+            "settings.feedback_help": "Reporta un error o sugiere una mejora.",
+            "settings.feedback_button": "Enviar feedback…",
+            "settings.custom_rooms_label": "Fondos propios",
+            "settings.custom_rooms_help": "Copia una carpeta de fondo en Application Support y pulsa Recargar.",
+            "settings.open_rooms_folder": "Abrir carpeta…",
+            "settings.reload_rooms": "Recargar",
+            "menu.edit": "Edición",
+            "menu.cut": "Cortar",
+            "menu.copy": "Copiar",
+            "menu.paste": "Pegar",
+            "menu.select_all": "Seleccionar todo",
+            "menu.send_feedback": "Enviar feedback o reportar un problema…",
+            "feedback.title": "Enviar feedback",
+            "feedback.subtitle": "Cuéntanos qué pasó o qué podemos mejorar. Llega directo al equipo de Little Set.",
+            "feedback.message_label": "¿Qué pasó?",
+            "feedback.contact_label": "Email o contacto (opcional)",
+            "feedback.contact_placeholder": "tu@email.com o @usuario",
+            "feedback.include_logs": "Incluir registro técnico reciente",
+            "feedback.include_logs_help": "Solo las últimas 100 líneas sanitizadas. Nunca video, audio ni credenciales.",
+            "feedback.cancel": "Cancelar",
+            "feedback.send": "Enviar",
+            "feedback.sending": "Enviando…",
+            "feedback.sent": "Enviado. ¡Gracias!",
+            "feedback.failed": "No se pudo enviar ahora. Intenta de nuevo.",
+
+            // Account section
+            "account.sign_in": "Iniciar sesión…",
+            "account.finish_in_browser": "Termina de iniciar sesión en el navegador.",
+            "account.sign_in_prompt": "Inicia sesión para comprar o restaurar Little Set.",
+            "account.sign_out": "Cerrar sesión",
+            "account.signed_in": "Sesión iniciada",
+            "account.purchased": "Activa. Tuya para siempre.",
+            "account.check_again": "Verificar de nuevo",
+            "account.buy": "Comprar por $29.95…",
+
+            // Brand / Rooms
+            "brand.dev_build": "Compilación de desarrollo",
+            "brand.version": "Versión %@",
+            "room.installed_on_mac": "Instalada en esta Mac",
+            "room.oak.name": "Estudio de Roble",
+            "room.oak.detail": "Madera cálida y luz natural suave",
+            "room.reading.name": "Sala de Lectura",
+            "room.reading.detail": "Estantería de nogal y sol de mañana",
+            "room.den.name": "Estudio Verde",
+            "room.den.detail": "Paredes verde profundo y luz de lámpara",
+            "room.loft.name": "Loft",
+            "room.loft.detail": "Ladrillo, acero y ventanales altos",
+            "room.garden.name": "Jardín",
+            "room.garden.detail": "Verde y aire libre",
+            "help.url": "https://littleset.com/es/#questions",
+        ],
+    ]
+
+    static func t(_ key: String, language: AppLanguage = AppLanguage.current) -> String {
+        tables[language]?[key] ?? tables[.en]?[key] ?? key
+    }
+
+    static func f(_ key: String, _ args: CVarArg...) -> String {
+        String(format: t(key), arguments: args)
+    }
+
+    static func roomName(id: String, fallback: String) -> String {
+        switch id {
+        case "b12_it20", "b12_it23": t("room.oak.name")
+        case "b13_08_r8", "b13_08_r13": t("room.reading.name")
+        case "b14_10_r8", "b14_10_r12": t("room.den.name")
+        case "loft": t("room.loft.name")
+        case "garden": t("room.garden.name")
+        default: fallback
+        }
+    }
+
+    static func roomDetail(id: String, fallback: String) -> String {
+        switch id {
+        case "b12_it20", "b12_it23": t("room.oak.detail")
+        case "b13_08_r8", "b13_08_r13": t("room.reading.detail")
+        case "b14_10_r8", "b14_10_r12": t("room.den.detail")
+        case "loft": t("room.loft.detail")
+        case "garden": t("room.garden.detail")
+        default: fallback
+        }
+    }
+}
