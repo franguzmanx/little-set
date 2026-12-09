@@ -279,6 +279,20 @@ enum RoomBandwidth {
         }
     }
 
+    // A lens fit can outlive the camera exposure used to authorize sharpening.
+    // Withdraw only recovered fine detail during AE/AWB, leaving the Gaussian
+    // radius and noise atlas on their normal acquisition and slew paths.
+    struct DetailConfidence {
+        private(set) var value = 1.0
+
+        mutating func observe(stable: Bool, adjusting: Bool, seconds: Double) {
+            guard stable || adjusting else { return }
+            let target = stable ? 1.0 : 0.0
+            let tau = stable ? 1.2 : 0.3
+            value += (target - value) * -expm1(-min(0.5, max(0, seconds)) / tau)
+        }
+    }
+
     struct Fit {
         var camera = CameraHistory()
         private(set) var blur: Double?
@@ -289,12 +303,13 @@ enum RoomBandwidth {
         private var admittedSeconds = 0.0
         private var lastTime: Double?
         private var captureAge = 0.0
+        private var grainAnchor: (sensor: Double, applied: Double)?
 
         mutating func observe(_ reading: Reading) {
             camera.add(reading, acquiring: captureAge < 1.35)
         }
 
-        mutating func aim(reference: Reference, applied: Double, appliedGrain: Double, roomChanged: Bool = false) {
+        mutating func aim(reference: Reference, applied: Double, appliedGrain: Double, roomChanged: Bool = false, carryGrain: Bool = false) {
             guard let median = camera.median, var target = reference.target(camera: median) else { return }
             if target.detail > 0, let range = camera.sharpRange,
                let confirmed = reference.target(camera: .init(sharp: max(0.90*median.sharp, range.lowerBound), noise: median.noise, midEdgeEnergy: median.midEdgeEnergy)) {
@@ -317,7 +332,7 @@ enum RoomBandwidth {
                 goal = target
                 blur = target.blur
                 detail = target.detail
-                amplitude = target.amplitude
+                amplitude = carryGrain ? amplitude ?? appliedGrain : target.amplitude
                 return
             }
             if abs(applied-target.blur) > 0.04, let plate = reference.neutral(at: applied, noise: median.noise) {
@@ -332,7 +347,7 @@ enum RoomBandwidth {
 
         mutating func interrupt() { goal = nil }
 
-        mutating func advance(seconds: Double, at time: Double, valid: Bool, settled: Bool = true) {
+        mutating func advance(seconds: Double, at time: Double, valid: Bool, settled: Bool = true, cameraGrain: Double? = nil) {
             if let lastTime { captureAge += max(0, time - lastTime) }
             lastTime = time
             guard valid, let goal, let current = blur else { return }
@@ -346,7 +361,14 @@ enum RoomBandwidth {
             // The settled slew contract also applies when evidence arrives late.
             blur = step(current, to: goal.blur, rate: acquiring ? 3 : 0.05, tau: acquiring ? 0.12 : 1.5)
             detail = step(detail, to: goal.detail, rate: acquiring ? 4 : 0.035, tau: acquiring ? 0.16 : 3)
-            amplitude = step(amplitude ?? goal.amplitude, to: goal.amplitude, rate: acquiring ? 6 : 0.025, tau: acquiring ? 0.18 : 4)
+            var wantedGrain = goal.amplitude
+            if let sensor = cameraGrain, sensor > 0, captureAge >= 3, let amplitude {
+                // After acquisition only an independent sensor noise change can
+                // modulate injected grain. Pose or a new wall changes plate cleanup.
+                if grainAnchor == nil { grainAnchor = (sensor, amplitude) }
+                if let locked = grainAnchor { wantedGrain = locked.applied * sensor / locked.sensor }
+            }
+            amplitude = step(amplitude ?? goal.amplitude, to: wantedGrain, rate: acquiring ? 6 : 0.025, tau: acquiring ? 0.18 : 4)
         }
     }
 }

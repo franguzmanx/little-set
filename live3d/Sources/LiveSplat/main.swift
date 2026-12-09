@@ -592,7 +592,8 @@ final class Stage {
     private lazy var fallbackDepth = RoomRealism.wallDepth(wallMetres)
     private var bandwidth = RoomBandwidth.Fit()
     private var plateCleanup = 0.0
-    private var outputDetail: Double { bandwidth.detail }
+    private var detailConfidence = RoomBandwidth.DetailConfidence()
+    private var outputDetail: Double { bandwidth.detail * detailConfidence.value }
     var bandwidthTrace: [String: Double] {
         var values = ["detail": outputDetail, "plateCleanup": plateCleanup, "sensorEV": sensorFit.ev,
                       "sensorRed": sensorFit.white.x, "sensorBlue": sensorFit.white.z, "daylight": exteriorDaylight]
@@ -802,6 +803,7 @@ final class Stage {
         lastCaptureTime = previous.lastCaptureTime
         faceLum = previous.faceLum
         recentPeople = previous.recentPeople
+        detailConfidence = previous.detailConfidence
         bandwidth = previous.bandwidth
         bandwidth.interrupt()
         protectedWallBlur = previous.protectedWallBlur
@@ -846,7 +848,7 @@ final class Stage {
         guard sameCamera else { clearPlateReference(); return }
         guard protectedWallBlur == nil, let reference = plateReference else { return }
         bandwidth.aim(reference: reference, applied: effectiveLensSoftness,
-                      appliedGrain: Double(grainCalibration.appliedRMS), roomChanged: true)
+                      appliedGrain: Double(grainCalibration.appliedRMS), roomChanged: true, carryGrain: realism.softness)
         matchPlateResidual()
     }
 
@@ -880,6 +882,7 @@ final class Stage {
         refitLens()
         clearPlateReference()
         recentPeople = nil
+        detailConfidence = RoomBandwidth.DetailConfidence()
         sensorFit = RoomRealism.Sensor()
         shadowSide = 0
         bandwidth = RoomBandwidth.Fit()
@@ -960,6 +963,10 @@ final class Stage {
         let wasValid = toneOpening.validFrame
         let acceptedOptics = admitsBandwidth
         toneOpening.observe(sample, metadata: metadata, at: time)
+        if realism.softness, toneOpening.hasHardwareCCT {
+            let adjusting = toneOpening.reason == "AWB" || toneOpening.reason == "AE" || toneOpening.reason == "exposure"
+            detailConfidence.observe(stable: toneOpening.validFrame, adjusting: adjusting, seconds: captureInterval)
+        }
         if realism.exposure {
             sensorFit.observe(seconds: metadata["exposureSeconds"] ?? capturePhoto.seconds,
                               iso: metadata["iso"] ?? capturePhoto.iso, kelvin: toneOpening.cameraCCT,
@@ -1618,7 +1625,8 @@ final class Stage {
 
     func compose(frame: CIImage, mask: CIImage, people: CIImage, exposure: CVPixelBuffer? = nil, nativeCamera: CVPixelBuffer? = nil, handSupport: CIImage? = nil, rejected: CIImage? = nil, hasOwnership: Bool = false, directMatte: CVPixelBuffer? = nil, directMatteFlipped: Bool = false) -> CIImage {
         calls += 1
-        bandwidth.advance(seconds: captureInterval, at: lastCaptureTime ?? 0, valid: admitsBandwidth, settled: toneOpening.validFrame)
+        bandwidth.advance(seconds: captureInterval, at: lastCaptureTime ?? 0, valid: admitsBandwidth, settled: toneOpening.validFrame,
+                          cameraGrain: realism.softness ? Double(grainCalibration.rms) : nil)
         matchPlateResidual()
         if toneOpening.validFrame {
             let dim = CameraLensFit.lowLightSigma(grainRMS: Double(grainCalibration.rms), lux: sx.lux, iso: capturePhoto.iso)

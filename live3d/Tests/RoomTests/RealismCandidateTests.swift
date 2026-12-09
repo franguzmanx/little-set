@@ -53,6 +53,36 @@ final class RealismCandidateTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(fit.blur), floor + 0.005, accuracy: 1e-9)
     }
 
+    func testSensorTransitionWithdrawsStaleFineDetailWithoutReset() {
+        var confidence = RoomBandwidth.DetailConfidence()
+        for _ in 0..<30 { confidence.observe(stable: false, adjusting: true, seconds: 1.0/30) }
+        XCTAssertLessThan(confidence.value, 0.05)
+        let held = confidence.value
+        confidence.observe(stable: false, adjusting: false, seconds: 1)
+        XCTAssertEqual(confidence.value, held)
+        confidence.observe(stable: true, adjusting: false, seconds: 1.0/30)
+        XCTAssertGreaterThan(confidence.value, held)
+        XCTAssertLessThan(confidence.value, held + 0.03)
+    }
+
+    func testSettledGrainCarriesToNoisyPlateAndRespondsOnlyToSensor() throws {
+        func reference(noise: Double) -> RoomBandwidth.Reference {
+            let bare = RoomBandwidth.Reading(sharp: 0.4, noise: noise)
+            let probe = RoomBandwidth.Reading(sharp: 0.45, noise: hypot(noise, 2))
+            return .init(points: [.init(blur: 0.8, detail: 0, bare: bare, grained: probe)])
+        }
+        var fit = RoomBandwidth.Fit()
+        for _ in 0..<3 { fit.observe(.init(sharp: 0.4, noise: 1.2)) }
+        fit.aim(reference: reference(noise: 0.2), applied: 0.8, appliedGrain: 1)
+        for i in 0..<120 { fit.advance(seconds: 1.0/30, at: Double(i)/30, valid: true, cameraGrain: 1) }
+        let held = try XCTUnwrap(fit.amplitude)
+        fit.aim(reference: reference(noise: 2), applied: 0.8, appliedGrain: held, roomChanged: true, carryGrain: true)
+        for i in 120..<180 { fit.advance(seconds: 1.0/30, at: Double(i)/30, valid: true, cameraGrain: 1) }
+        XCTAssertEqual(fit.amplitude, held)
+        fit.advance(seconds: 0.1, at: 6.1, valid: true, cameraGrain: 2)
+        XCTAssertGreaterThan(try XCTUnwrap(fit.amplitude), held)
+    }
+
     private func shade(_ room: CIImage, depth: CIImage, matte: CIImage, side: Double, subject: Double) -> CIImage {
         let shadow = RoomRealism.shadowField(depth: depth, matte: matte, side: side, subject: subject)
         XCTAssertNotNil(shadow)
