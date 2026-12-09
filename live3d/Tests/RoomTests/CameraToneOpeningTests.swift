@@ -31,6 +31,19 @@ final class CameraToneOpeningTests: XCTestCase {
         XCTAssertFalse(opening.validFrame)
     }
 
+    func testFlatPairsCanStartBeforeSilhouetteSettlesButNeverDuringHardwareRamps() {
+        var opening = CameraToneOpening()
+        let steady = ["AEAverage": 200.0, "AETarget": 200, "AGC": 256]
+        opening.observe(camera(), metadata: steady, at: 0)
+        opening.observe(camera(), metadata: steady, at: 0.04)
+        XCTAssertTrue(opening.admitsStartupPair)
+        XCTAssertFalse(opening.validFrame)
+        opening.observe(camera(), metadata: steady.merging(["AWBStable":0]) { _,new in new }, at: 0.08)
+        XCTAssertFalse(opening.admitsStartupPair)
+        opening.observe(camera(), metadata: ["AEAverage": 40,"AETarget": 200], at: 0.12)
+        XCTAssertFalse(opening.admitsStartupPair)
+    }
+
     func testOurOwnStopKeepsWhatWasSettledThroughTheExposureRamp() {
         var opening = CameraToneOpening()
         let steady = ["AEAverage": 200.0, "AETarget": 200, "AGC": 2048]
@@ -181,6 +194,15 @@ final class CameraToneOpeningTests: XCTestCase {
         XCTAssertGreaterThan(grain.rms,0.3)
         XCTAssertLessThan(grain.rms,3)
         let accepted = grain.rms
+        // A new stage starts counting frames at zero on the same capture.
+        var replacement = grain
+        replacement.rebaseFrame()
+        XCTAssertEqual(replacement.rms, accepted)
+        for i in 0..<12 {
+            _ = replacement.apply(to: room, camera: frames[i%2], people: mask, frame: i, vignette: 0,
+                                  protectToe: true, valid: false, reportedGain: 3200, context: context)
+            XCTAssertEqual(replacement.rms, accepted)
+        }
         for i in 65..<80 { feed(i,false,800) }
         XCTAssertEqual(grain.rms,accepted)
         // Minor AE breathing (~10% gain nudge) and larger AE steps must not flash grain to zero.

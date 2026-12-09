@@ -404,6 +404,7 @@ final class Stage {
             if zoom.scale == zoom.target {
                 nextLensTime = -.infinity
                 lens.discardSamples()
+                clearPlateReference()
                 grainCalibration.recalibrate(at: calls)
             }
         }
@@ -565,8 +566,9 @@ final class Stage {
         CameraLensFit.upscaleSigma(cameraSize: lastCameraSize, zoomScale: Double(zoom.scale))
     }
     /// ISP denoising softness in dim, high-ISO, or noisy scenes.
+    private var acceptedLowLight: Double?
     var lowLightBlur: Double {
-        CameraLensFit.lowLightSigma(grainRMS: Double(grainCalibration.cameraRMS), lux: sx.lux, iso: capturePhoto.iso)
+        acceptedLowLight ?? CameraLensFit.lowLightSigma(grainRMS: 0, lux: sx.lux, iso: nil)
     }
     /// Deterministic optical floor before edge measurement: wall depth-of-field in
     /// quadrature with camera resolution upscaling and low-light ISP denoising.
@@ -577,61 +579,182 @@ final class Stage {
     }
     /// Actual Gaussian blur sigma applied to the room background (never 0 px).
     var effectiveLensSoftness: Double {
-        CameraLensFit.outputBlur(baseline: baselineLensSoftness, lens: lens.softness, matched: outputBlur, wall: protectedWallBlur)
+        CameraLensFit.outputBlur(baseline: baselineLensSoftness, lens: lens.softness, matched: bandwidth.blur, wall: protectedWallBlur)
     }
     private var lastFitBaseline: Double?
     private var protectedWallBlur: Double?
-    private var outputBlur: Double?
-    private var outputDetail = 0.0
-    private var detailEvidence = RoomBandwidth.DetailEvidence()
+    private var bandwidth = RoomBandwidth.Fit()
+    private var plateCleanup = 0.0
+    private var outputDetail: Double { bandwidth.detail }
+    var bandwidthTrace: [String: Double] {
+        var values = ["detail": outputDetail, "plateCleanup": plateCleanup]
+        if let camera = bandwidth.camera.median {
+            values["cameraSharp"] = camera.sharp
+            values["cameraResidual"] = camera.noise
+            if let target = bandwidth.targetBlur { values["goalBlur"] = target }
+            if let point = plateReference?.neutral(at: effectiveLensSoftness, noise: camera.noise) {
+                values["plateResidual"] = point.noise
+                values["plateSharp"] = point.sharp
+            }
+        }
+        return values
+    }
     private var nextOutputMeasure = -Double.infinity
+    private var recentPeople: CIImage?
     private var meterGeneration = 0
     private var meterBusy = false
 
-    /// Capture the coverage and settings from the frame that produced this
-    /// surface. Only the scalar corrections return to the render queue.
-    func outputMeasurement(mask: CIImage, time: Double, renderQueue: DispatchQueue) -> ((CVPixelBuffer) -> Void)? {
-        guard finish, !meterBusy, time >= nextOutputMeasure else { return nil }
-        nextOutputMeasure = time + 0.15
-        let reduced = mask.clampedToExtent().transformed(by: personTransform).cropped(to: ext)
-            .transformed(by: CGAffineTransform(scaleX:0.25, y:0.25))
-        let width = Int(reduced.extent.width), height = Int(reduced.extent.height)
-        var matte = [UInt8](repeating:0, count:width * height)
-        ciContext.render(reduced, toBitmap:&matte, rowBytes:width, bounds:reduced.extent, format:.L8, colorSpace:nil)
-        let coverage = matte
-        let sigma = effectiveLensSoftness, detail = outputDetail, generation = meterGeneration
-        return { [weak self] surface in
-            guard let self, generation == self.meterGeneration, !self.meterBusy else { return }
-            self.meterBusy = true
-            DispatchQueue.global(qos: .utility).async {
-                let pair = RoomBandwidth.measure(surface, coverage: coverage, columns: width, rows: height)
-                renderQueue.async {
-                    guard self.meterGeneration == generation else { return }
-                    self.meterBusy = false
-                    guard let pair else { return }
-                    let floor = self.baselineLensSoftness
-                    let ratio = pair.room.sharpness / pair.person.sharpness
-                    let sustained = self.detailEvidence.observe(ratio:ratio, at:time, atFloor:sigma <= floor + 0.02)
-                    if sustained || detail > 0 {
-                        // Reproduce camera ISP sharpening only at the optical floor.
-                        // A measured defocus disk takes precedence over scene texture.
-                        self.outputDetail = self.protectedWallBlur != nil ? 0 : min(3, max(0, detail - 1.7 * log(ratio)))
-                    }
-                    let desired = RoomBandwidth.nextBlur(applied: sigma, pair: pair, floor: floor)
-                    self.outputBlur = self.outputDetail > 0 ? floor : desired
-                    self.grainCalibration.matchOutput(pair)
-                    if clipReplay != nil {
-                        logLine(String(format:"output match %.3fs: sharp %.3f/%.3f noise %.2f/%.2f color %.2f/%.2f, blur %.2f, detail %.2f",
-                                       time, pair.room.sharpness, pair.person.sharpness, pair.room.noise ?? .nan, pair.person.noise ?? .nan,
-                                       pair.room.chroma ?? .nan, pair.person.chroma ?? .nan, sigma, detail))
-                    }
-                    if let rn = pair.room.noise, let pn = pair.person.noise, abs(log(ratio)) < 0.035 && abs(rn - pn) < 0.04 {
-                        self.nextOutputMeasure = time + 0.30
-                    }
+    private var referenceGlare: CIImage?
+    private var referenceShift = CGAffineTransform.identity
+    private var plateReference: RoomBandwidth.Reference?
+    private var plateMeterBusy = false
+    private var plateVersion = 0
+    private var referenceAtlas: ObjectIdentifier?
+    private var referenceGain: Double?
+    private var referenceFloor = 0.0
+    private var referenceLights = [CGFloat]()
+    private var referenceTilt: CGFloat = 0
+    private var firstPlateTime: Double?
+    private var confirmedRoomReference = false
+    private var admitsBandwidth: Bool {
+        toneOpening.validFrame || toneOpening.admitsStartupPair
+    }
+
+    private func clearPlateReference() {
+        plateReference = nil
+        firstPlateTime = nil
+        confirmedRoomReference = false
+        plateMeterBusy = false
+        plateVersion += 1
+        plateCleanup = 0
+    }
+
+    /// Characterize a plate independently of the displayed correction. The two
+    /// noise levels measure the transfer from peak atlas codes to flat residual.
+    private func measurePlate(_ sharp: CIImage, mask: ([UInt8], Int, Int), renderQueue: DispatchQueue, completion: (() -> Void)? = nil) {
+        let floor = baselineLensSoftness
+        let gain = Double(setGain) * exp2(captureLuma.exposureEV)
+        let settledAtlas = grainCalibration.settledAtlasID
+        guard let atlasID = settledAtlas ?? (completion == nil ? nil : grainCalibration.activeAtlasID) else {
+            completion?()
+            return
+        }
+        let lights = w, angle = tiltNow, time = lastCaptureTime ?? 0
+        let confirmed = firstPlateTime.map { time-$0 >= 1.5 } ?? false
+        let lightDelta = zip(lights, referenceLights).reduce(CGFloat(0)) { $0 + abs($1.0-$1.1) }
+        let sameMix = lights.count == referenceLights.count && lightDelta < 0.15*max(1,lights.reduce(0,+))
+        if plateReference != nil, referenceAtlas == atlasID, let referenceGain, abs(log2(gain / referenceGain)) < 0.5,
+           sameMix, abs(angle-referenceTilt) < 2, abs(floor-referenceFloor) < 0.10,
+           confirmedRoomReference || !confirmed { completion?(); return }
+        guard !plateMeterBusy, grainCalibration.rms > 0 else { completion?(); return }
+        plateMeterBusy = true
+        if firstPlateTime == nil { firstPlateTime = time }
+        let version = plateVersion, bounds = ext
+        let padded = roomDetail(sharp, amount: lens.detail, sigma: lens.sigma).clampedToExtent()
+        let levels = [(floor, 3.0), (floor, 1.0), (floor, 0.5), (floor, 0.0), (floor+0.45, 0.0),
+                      (floor+0.9, 0.0), (floor+1.7, 0.0), (floor+3, 0.0)]
+        var probe = grainCalibration
+        let probeRMS = probe.referencePeak
+        probe.amplitudeScale = Float(probeRMS) / probe.rms
+        let camOn = camCurve || referenceGlare != nil || !roomView.usesCameraCurve
+        let vignette: CGFloat = camOn ? 0 : 0.14
+        let protect = !roomView.usesCameraCurve || tone.value.source != .zero
+        let trials = levels.map { radius, detail in
+            var plate = padded.applyingGaussianBlur(sigma: radius)
+            if detail > 0 {
+                plate = plate.applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: 1.6, kCIInputIntensityKey: detail])
+            }
+            func grade(_ source: CIImage) -> CIImage {
+                let placed = source.transformed(by: referenceShift).cropped(to: bounds)
+                var shown = lensReference(placed, gain: gain, glare: referenceGlare)
+                if tonePlate != nil { shown = tone.apply(shown) }
+                return matchDisplayResponse(shown)
+            }
+            var bare = probe
+            bare.amplitudeScale = 0
+            let shown = grade(plate)
+            let cleaned = grade(roomFlatResidual(plate.cropped(to: bounds), strength: 1))
+            return (radius, detail, bare.applyOnly(to: shown, vignette: vignette, protectToe: protect).cropped(to: bounds),
+                    probe.applyOnly(to: shown, vignette: vignette, protectToe: protect).cropped(to: bounds),
+                    bare.applyOnly(to: cleaned, vignette: vignette, protectToe: protect).cropped(to: bounds))
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let points = trials.compactMap { radius, detail, bare, grained, cleaned -> RoomBandwidth.Point? in
+                func read(_ image: CIImage, save: Bool = false, flat: [Int]? = nil) -> RoomBandwidth.Reading? {
+                    RoomBandwidth.read(image, coverage: mask.0, columns: mask.1, rows: mask.2, person: false,
+                                       saveFlatPixels: save, flatPixels: flat)
+                }
+                // Differencing variances from different materials is not a
+                // transfer measurement. Keep the bare plate's flat coordinates.
+                guard var a = read(bare, save: true), let b = read(grained, flat: a.flatPixels) else { return nil }
+                let filtered = read(cleaned, flat: a.flatPixels)
+                a.flatPixels.removeAll()
+                return .init(blur: radius, detail: detail, bare: a, grained: b, cleaned: filtered, probeRMS: probeRMS)
+            }
+            renderQueue.async {
+                defer { completion?() }
+                guard version == self.plateVersion else { return }
+                self.plateMeterBusy = false
+                guard points.count == trials.count else { return }
+                let reference = RoomBandwidth.Reference(points: points)
+                self.plateReference = reference
+                self.referenceLights = lights
+                self.referenceTilt = angle
+                self.confirmedRoomReference = confirmed
+                self.referenceAtlas = settledAtlas
+                self.referenceFloor = floor
+                self.referenceGain = gain
+                self.bandwidth.aim(reference: reference, applied: self.effectiveLensSoftness,
+                                   appliedGrain: Double(self.grainCalibration.appliedRMS))
+            }
+        }
+    }
+
+    private func meterCoverage(_ people: CIImage) -> ([UInt8], Int, Int) {
+        let mask = people.clampedToExtent().transformed(by: personTransform).cropped(to: ext)
+            .transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
+        let width = Int(mask.extent.width), height = Int(mask.extent.height)
+        var cells = [UInt8](repeating: 0, count: width * height)
+        ciContext.render(mask, toBitmap: &cells, rowBytes: width, bounds: mask.extent, format: .L8, colorSpace: nil)
+        return (cells, width, height)
+    }
+
+    func measureBandwidth(camera: CIImage, people: CIImage, time: Double, renderQueue: DispatchQueue) {
+        recentPeople = people
+        guard finish, !meterBusy, time >= nextOutputMeasure, protectedWallBlur == nil,
+              let sharp = lastSharp, admitsBandwidth || (plateReference == nil && !plateMeterBusy) else { return }
+        nextOutputMeasure = time + (toneOpening.validFrame ? 0.12 : 0.18)
+        let t = personTransform
+        let input = camera.clampedToExtent().transformed(by: CaptureLens.frameTransform(from: camera.extent.size)
+            .concatenating(t)).cropped(to: ext)
+        let (coverage, width, height) = meterCoverage(people)
+        let generation = meterGeneration
+        measurePlate(sharp, mask: (coverage, width, height), renderQueue: renderQueue)
+        guard admitsBandwidth, grainCalibration.rms > 0 else { return }
+        let peak = Double(grainCalibration.rms), bands = grainCalibration.sensorBands
+        meterBusy = true
+        DispatchQueue.global(qos: .utility).async {
+            let reading = RoomBandwidth.read(input, coverage: coverage, columns: width, rows: height, person: true)
+            renderQueue.async {
+                guard self.meterGeneration == generation else { return }
+                self.meterBusy = false
+                guard self.admitsBandwidth, let reading else { return }
+                // Static fabric also registers in a spatial meter. Limit its
+                // contribution using the independent, motion-screened exposure pairs.
+                let camera = bands.map { reading.cameraReading(sensor: $0) } ?? reading
+                self.bandwidth.observe(.init(sharp: camera.sharp, noise: min(2*peak, camera.noise)))
+                if let reference = self.plateReference {
+                    self.bandwidth.aim(reference: reference, applied: self.effectiveLensSoftness,
+                                   appliedGrain: Double(self.grainCalibration.appliedRMS))
                 }
             }
         }
     }
+    private func matchPlateResidual() {
+        guard let camera = bandwidth.camera.median, let reference = plateReference else { return }
+        plateCleanup = protectedWallBlur == nil ? reference.cleanup(at: effectiveLensSoftness, detail: outputDetail, noise: camera.noise) : 0
+    }
+
     var distCal: CGFloat = 0.85, headCal: CGFloat = 0, headBand: CGFloat = 0     // distance and head width (pixels) at the last face measure: between measures the head width gives the distance every frame
     // what the set bounces back on you: the colour of the set to your right minus to your left (a warm wood wall warms the cheek next to it)
     var bounce: [CGFloat] = [0, 0, 0]
@@ -667,9 +790,14 @@ final class Stage {
         nextMetadataTime = previous.nextMetadataTime
         lastCaptureTime = previous.lastCaptureTime
         faceLum = previous.faceLum
+        recentPeople = previous.recentPeople
+        bandwidth = previous.bandwidth
+        bandwidth.interrupt()
+        protectedWallBlur = previous.protectedWallBlur
         lens = previous.lens
         lens.clearGoal()
         lensFace = previous.lensFace
+        acceptedLowLight = previous.acceptedLowLight
         lastCameraSize = previous.lastCameraSize
         dist = previous.dist; distCal = previous.distCal
         headCal = previous.headCal; headBand = previous.headBand
@@ -687,16 +815,40 @@ final class Stage {
         finish = previous.finish; sway = previous.sway
     }
 
+    // Prepare the incoming plate while the old room is still on screen. Both
+    // rendering and metering use the same authored lights, framing and optics.
+    func prepareRoomReference(on queue: DispatchQueue, completion: @escaping () -> Void) {
+        guard finish, protectedWallBlur == nil, bandwidth.camera.median != nil, grainCalibration.activeAtlasID != nil else { completion(); return }
+        if sx.on { stateStep() }
+        let meanLight = max(zip(w, mean).map { $0 * $1 }.reduce(0,+), 1e-4)
+        let expo = sx.driven ? (sx.seatOn ? m0 / meanLight : 1) : m0 / (0.6 * meanLight + 0.4 * m0)
+        if sx.driven {
+            roomBalance = meteredLight(levels: w, colors: sx.room, mired: sx.mNow, camera: sx.camNow,
+                                       exposure: expo, daylight: sx.daylightShare).balance
+        }
+        let plate = sharpRoom(exposure: expo)
+        let mask = recentPeople.map(meterCoverage) ?? ([0], 1, 1)
+        measurePlate(plate.image.cropped(to: ext), mask: mask, renderQueue: queue, completion: completion)
+    }
+
+    func applyRoomReference(sameCamera: Bool) {
+        guard sameCamera else { clearPlateReference(); return }
+        guard protectedWallBlur == nil, let reference = plateReference else { return }
+        bandwidth.aim(reference: reference, applied: effectiveLensSoftness,
+                      appliedGrain: Double(grainCalibration.appliedRMS), roomChanged: true)
+        matchPlateResidual()
+    }
+
     private var toneStateDescription: String {
         let anchor = (tone.anchor ?? presenterBlack?.tail.y).map { String(format: "%.1f", 255 * $0) } ?? "none"
         let source = !toneOpening.settled ? "awaiting-camera" : tone.anchor == nil ? (presenterBlack == nil ? "none" : "torso-unmatched")
             : (presenterBlack == nil ? "held-torso" : "masked-torso")
         let room = URL(fileURLWithPath: directory).lastPathComponent
         let cctText = toneOpening.cameraCCT.map { String(format: "%.0fK", $0) } ?? "none"
-        return String(format: "tone: set %@ blackOffset=%.1f followGain=%.3f seatGain=%.3f trimEV=%.2f anchor=%@ source=%@ materialP1=%@ toeShift=%.1f grainRMS=%.2f grainChroma=%.2f/%.2f grainSource=%@ wbCast=%+.1fm camCCT=%@ frame=%@",
+        return String(format: "tone: set %@ blackOffset=%.1f followGain=%.3f seatGain=%.3f trimEV=%.2f anchor=%@ source=%@ materialP1=%@ toeShift=%.1f grainRMS=%.2f addedGrainRMS=%.2f grainChroma=%.2f/%.2f grainSource=%@ wbCast=%+.1fm camCCT=%@ frame=%@",
                       room, tone.blackOffset, exp2(captureLuma.exposureEV),
                       roomExposure.seatGain, roomExposure.appliedEV, anchor, source, roomMaterial.map { String(format: "%.1f", 255 * $0.tail.y) } ?? "none",
-                      255 * (tone.value.destination.y - tone.value.source.y), grainCalibration.rms,
+                      255 * (tone.value.destination.y - tone.value.source.y), grainCalibration.rms, grainCalibration.appliedRMS,
                       grainCalibration.chromaRMS.x, grainCalibration.chromaRMS.y, grainCalibration.source,
                       cameraLight.residual, cctText, toneOpening.reason)
     }
@@ -706,10 +858,7 @@ final class Stage {
         meterGeneration += 1
         meterBusy = false
         nextOutputMeasure = -.infinity
-        outputBlur = nil
-        outputDetail = 0
-        detailEvidence = RoomBandwidth.DetailEvidence()
-        protectedWallBlur = nil
+        bandwidth.interrupt()
         lastFitBaseline = nil
         lens.discardSamples()
         lensFace = nil
@@ -718,6 +867,14 @@ final class Stage {
 
     func discardCaptureReadings() {
         refitLens()
+        clearPlateReference()
+        recentPeople = nil
+        bandwidth = RoomBandwidth.Fit()
+        protectedWallBlur = nil
+        lens = CameraLensFit()
+        acceptedLowLight = nil
+        lastCameraSize = nil
+        grainCalibration = CameraGrain()
         toneOpening = CameraToneOpening()
         resetCameraTone()
         sx.resetCamera()
@@ -766,10 +923,8 @@ final class Stage {
         faceLum = nil
         garment = DarkMaterial.Opening()
         nextWhiteTime = -.infinity
-        lens = CameraLensFit()
-        lastCameraSize = nil
         heldKey = ""
-        grainCalibration = CameraGrain()
+        grainCalibration.recalibrate(at: calls)
         localWant = 0; localNow = 0; satWant = 1; satNow = 1
         cameraLight = CameraLight()
         roomBalance = SIMD3(repeating: 1)
@@ -790,10 +945,16 @@ final class Stage {
     func observeToneOpening(_ sample: CaptureLuma.Sample?, metadata: [String: Double], at time: Double) {
         let wasReady = toneOpening.settled
         let wasValid = toneOpening.validFrame
+        let acceptedOptics = admitsBandwidth
         toneOpening.observe(sample, metadata: metadata, at: time)
         if wasReady && !toneOpening.settled {
             resetCameraTone()
             sx.resetCamera()
+        }
+        if acceptedOptics && !admitsBandwidth {
+            meterGeneration += 1
+            meterBusy = false
+            nextOutputMeasure = -.infinity
         }
         if wasValid && !toneOpening.validFrame {
             interruptOpenMeasurements(preserveFaceWindow: toneOpening.reason == "mask")
@@ -1155,7 +1316,29 @@ final class Stage {
     var extraText: String { let on = extras.filter { w[$0.at] > 0.001 }; return sx.text + (on.isEmpty ? "" : " · luces extra: " + on.map { String(format: "%@ %.2f", $0.name, w[$0.at]) }.joined(separator: ", ")) }
     var clockText: String { sunHours.isEmpty ? "" : String(format: " · %02d:%02d%@", Int(hour), Int((hour - floor(hour)) * 60), timelapse ? " (día rápido)" : (auto ? "" : " (manual)")) }
 
-    /// Fit lens softness using isolated camera and room edges.
+    /// Develop a reference plate with the current room transfer curve and gain.
+    private func lensReference(_ image: CIImage, gain: Double? = nil, glare: CIImage? = nil) -> CIImage {
+        let center = CIVector(x:W/2, y:H/2)
+        let blank = CIImage(color:.black).cropped(to:ext)
+        let params = CIVector(x:camCurve ? CamLook.shoulderStart : 1e6, y:camCurve ? roomWhitePoint : 2e6,
+                              z:camCurve ? CamLook.whiteAt : 0, w:finish ? 0.14 : 0)
+        let balance = roomBalance
+        let balanced = scaled(image, [CGFloat(balance.x), CGFloat(balance.y), CGFloat(balance.z)])
+        let gain = CGFloat(gain ?? Double(setGain))
+        guard camCurve || glare != nil || !roomView.usesCameraCurve else { return scaled(balanced, [gain, gain, gain]) }
+        return roomView.render(balanced, glare: glare ?? blank, sensor: params, center: center, gain: gain, extent: ext)
+    }
+
+    private func matchDisplayResponse(_ image: CIImage) -> CIImage {
+        guard localNow != 0 || satNow != 1, let encKernel, let matchKernel,
+              let encoded = encKernel.apply(extent: ext, arguments: [image]) else { return image }
+        let quarter = CGAffineTransform(scaleX: 0.25,y: 0.25)
+        let wide = localNow == 0 ? encoded : encoded.clampedToExtent().applyingGaussianBlur(sigma: 2)
+            .transformed(by: quarter).applyingGaussianBlur(sigma: CamLook.localRadius/4)
+            .transformed(by: quarter.inverted()).cropped(to: ext)
+        return matchKernel.apply(extent: ext,arguments: [encoded,wide,CIVector(x: localNow,y: satNow)]) ?? image
+    }
+
     private func fitLens(_ sharp: CIImage, fittedCamera: CIImage, people: CIImage, sharpKey: String? = nil) {
         guard lensDue, let box = lensFace else { return }
         let started = CACurrentMediaTime()
@@ -1164,17 +1347,8 @@ final class Stage {
         let covered = grid(people.transformed(by: t).cropped(to: ext))
         let pixels = box.applying(CGAffineTransform(scaleX: W, y: H)).applying(t)
         let face = pixels.applying(CGAffineTransform(scaleX: 1/W, y: 1/H))
-        let noise = Double(grainCalibration.cameraRMS)
+        let noise = Double(grainCalibration.rms)
         let camera = LensEdges(fittedCamera, coverage: covered, region: .presenter(face), noiseRMS: noise)
-        let center = CIVector(x:W/2, y:H/2)
-        let blank = CIImage(color:.black).cropped(to:ext)
-        let params = CIVector(x:CamLook.shoulderStart,y:roomWhitePoint,z:CamLook.whiteAt,w:finish ? 0.14 : 0)
-        func sensor(_ image: CIImage) -> CIImage {
-            let balance = roomBalance
-            let balanced = scaled(image, [CGFloat(balance.x), CGFloat(balance.y), CGFloat(balance.z)])
-            guard camCurve || !roomView.usesCameraCurve else { return scaled(balanced, [setGain, setGain, setGain]) }
-            return roomView.render(balanced, glare: blank, sensor: params, center: center, gain: setGain, extent: ext)
-        }
         let plate: LensEdges
         if let sharpKey, !sharpKey.isEmpty {
             let cacheKey = BareRoomKey(heldKey: sharpKey, balance: roomBalance, setGain: setGain,
@@ -1182,12 +1356,12 @@ final class Stage {
             if let cached = bareRoomLuma, cached.key == cacheKey {
                 plate = LensEdges(luma: cached.luma, coverage: covered)
             } else {
-                let luma = LensEdges.lumaMap(sensor(sharp))
+                let luma = LensEdges.lumaMap(lensReference(sharp))
                 bareRoomLuma = (cacheKey, luma)
                 plate = LensEdges(luma: luma, coverage: covered)
             }
         } else {
-            let bare = sensor(sharp)
+            let bare = lensReference(sharp)
             plate = LensEdges(bare, coverage: covered, region: .renderedRoom)
         }
         let disk = capturePhoto.diskPixels(focalPixels: measuredFX.map { $0 * zoom.scale }, distance: wallMetres)
@@ -1252,14 +1426,14 @@ final class Stage {
         if desiredBlur > 0 {
             let trial = max(0.5, desiredBlur)
             let filtered = sharp.clampedToExtent().applyingGaussianBlur(sigma: trial).cropped(to: ext)
-            let sample = LensEdges(sensor(filtered), coverage: covered, region: .renderedRoom)
+            let sample = LensEdges(lensReference(filtered), coverage: covered, region: .renderedRoom)
             if let width = referenceEdges.match(sample)?.room, width > source + 0.15 {
                 desiredBlur = trial * sqrt((blurTarget*blurTarget-source*source)/(width*width-source*source))
             }
         }
         var desiredDetail: CGFloat = 0
         if source-target > 0.25 {
-            let restored = LensEdges(sensor(roomDetail(sharp,amount:1,sigma:sigma)),coverage:covered,region: .renderedRoom)
+            let restored = LensEdges(lensReference(roomDetail(sharp,amount:1,sigma:sigma)),coverage:covered,region: .renderedRoom)
             if let strong = referenceEdges.match(restored)?.room, strong < source-0.15 {
                 desiredDetail = min(1,CGFloat((source-target)/(source-strong)))
             }
@@ -1387,9 +1561,46 @@ final class Stage {
         subjectEdge.submitHistory(meter:meter)
     }
 
+    private func sharpRoom(exposure expo: CGFloat) -> (image: CIImage, cacheable: Bool) {
+        let big = bg[0].extent, n = w.count
+        let sensorPose = roomSensorTransform
+        let roomTransform = sensorPose.concatenating(zoom.transform(width: W))
+        let rwb = sx.on ? [1, 1, 1] : wb
+        let wv = CIVector(x: w[0]*expo, y: w[1]*expo, z: w[2]*expo, w: w[3]*expo)
+        let live = useSplat ? splat : nil
+        // The room for these lights. Splat: each light gets the factor its plate gets (gain x exposure), and the camera is already where it looks.
+        var sm: CIImage, keep = true, drawn = false
+        if let rm = live, let im = rm.render(gains: Dictionary(uniqueKeysWithValues: (0..<n).map { (lightNames[$0], w[$0] * expo) }), tilt: roomTiltNow, crop: roomTransform.concatenating(sensorPose.inverted())) { sm = im; drawn = true; keep = rm.settled && splatHold }
+        else {
+            keep = live == nil                    // the splat could not draw this frame: the plates show for it (counted in the status line), and it is tried again
+            if let d = stateSum(big, expo) ?? daySum(big, expo) { sm = d } else {          // DAY_KELVIN: the daylight passes in the picture's white, the lamp in its own
+            sm = sum4Kernel!.apply(extent: big, arguments: [bg[0], bg[1], bg[2], bg[3], wv])!
+            for i in 4..<n where w[i] > 0.001 { sm = addKernel!.apply(extent: big, arguments: [sm, bg[i], w[i] * expo])! }
+            }
+        }
+        sm = sm.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: rwb[0], y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: rwb[1], z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: rwb[2], w: 0)])
+        // the set is kept a little larger than the frame (setExt, Shake.swift): the camera shake moves it inside that pad, after the held room
+        // Keep a low-resolution graph in authored coordinates. Manual zoom,
+        // pan and the presenter mask must not change which materials set the range.
+        // The overscan can contain unlit geometry outside the normal field
+        // (the tall packages include several extra frame heights of ceiling).
+        let nominal = big.insetBy(dx: big.width * (1 - 1 / over.width) / 2,
+                                  dy: big.height * (1 - 1 / over.height) / 2)
+        tonePlate = drawn ? nil : sm.cropped(to: nominal)
+        let sharpWide = (drawn ? sm.transformed(by: sensorPose) : view(sm, sensor: roomTransform)).cropped(to: setExt)
+        return (sharpWide, keep)
+    }
+
     func compose(frame: CIImage, mask: CIImage, people: CIImage, exposure: CVPixelBuffer? = nil, nativeCamera: CVPixelBuffer? = nil, handSupport: CIImage? = nil, rejected: CIImage? = nil, hasOwnership: Bool = false, directMatte: CVPixelBuffer? = nil, directMatteFlipped: Bool = false) -> CIImage {
         calls += 1
-        if toneOpening.validFrame { lens.softness = lens.advance(lens.softness, seconds: captureInterval) }
+        bandwidth.advance(seconds: captureInterval, at: lastCaptureTime ?? 0, valid: admitsBandwidth, settled: toneOpening.validFrame)
+        matchPlateResidual()
+        if toneOpening.validFrame {
+            let dim = CameraLensFit.lowLightSigma(grainRMS: Double(grainCalibration.rms), lux: sx.lux, iso: capturePhoto.iso)
+            let current = lowLightBlur, limit = 0.05 * captureInterval
+            acceptedLowLight = current + min(limit, max(-limit, dim-current))
+            lens.softness = lens.advance(lens.softness, seconds: captureInterval)
+        }
 
         if toneOpening.validFrame {
             captureResponse.step(seconds: captureInterval)
@@ -1455,7 +1666,6 @@ final class Stage {
             seatY = light.seat
             roomBalance = light.balance
         }
-        let rwb: [CGFloat] = sx.on ? [1, 1, 1] : wb
         let big = bg[0].extent
         let sensorPose = roomSensorTransform
         let roomTransform = sensorPose.concatenating(zoom.transform(width: W))
@@ -1471,7 +1681,7 @@ final class Stage {
         let fittedCamera = source.clampedToExtent().transformed(by: placement).cropped(to: ext)
         let still = tiltNow == tiltWas && rollNow == rollWas && zip(w, target).allSatisfy { $0 == $1 } && (live == nil || roomTiltNow == roomWas) && sx.still
         func makeRoomKey(_ softness: Double) -> String {
-            still ? (w.map { String(format: "%.3f", $0) } + [String(format: "%.2f %.1f %.2f", tiltNow, viewHalf, rollNow), mirror ? "m" : "n", dayKey + sx.key, String(format: "%.2f %.2f %.2f", softness, lens.detail, outputDetail)]
+            still ? (w.map { String(format: "%.3f", $0) } + [String(format: "%.2f %.1f %.2f", tiltNow, viewHalf, rollNow), mirror ? "m" : "n", dayKey + sx.key, String(format: "%.2f %.2f %.2f %.2f", softness, lens.detail, outputDetail, plateCleanup)]
                        + (live == nil ? [] : [String(format: "splat %.2f", roomTiltNow)])).joined(separator: ",") : ""
         }
         var key = makeRoomKey(effectiveLensSoftness)
@@ -1486,26 +1696,7 @@ final class Stage {
         }
         if canHold, let hb = heldB, let hg = heldGlow { B = hb; glow = hg; P = heldPlant; SF = heldSunFree; SH = heldShade; OV = heldOver; heldFrames += 1 }
         else {
-            // The room for these lights. Splat: each light gets the factor its plate gets (gain x exposure), and the camera is already where it looks.
-            var sm: CIImage, keep = true, drawn = false
-            if let rm = live, let im = rm.render(gains: Dictionary(uniqueKeysWithValues: (0..<n).map { (lightNames[$0], w[$0] * expo) }), tilt: roomTiltNow, crop: roomTransform.concatenating(sensorPose.inverted())) { sm = im; drawn = true; keep = rm.settled && splatHold }
-            else {
-                keep = live == nil                    // the splat could not draw this frame: the plates show for it (counted in the status line), and it is tried again
-                if let d = stateSum(big, expo) ?? daySum(big, expo) { sm = d } else {          // DAY_KELVIN: the daylight passes in the picture's white, the lamp in its own
-                sm = sum4Kernel!.apply(extent: big, arguments: [bg[0], bg[1], bg[2], bg[3], wv])!
-                for i in 4..<n where w[i] > 0.001 { sm = addKernel!.apply(extent: big, arguments: [sm, bg[i], w[i] * expo])! }
-                }
-            }
-            sm = sm.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: rwb[0], y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: rwb[1], z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: rwb[2], w: 0)])
-            // the set is kept a little larger than the frame (setExt, Shake.swift): the camera shake moves it inside that pad, after the held room
-            // Keep a low-resolution graph in authored coordinates. Manual zoom,
-            // pan and the presenter mask must not change which materials set the range.
-            // The overscan can contain unlit geometry outside the normal field
-            // (the tall packages include several extra frame heights of ceiling).
-            let nominal = big.insetBy(dx: big.width * (1 - 1 / over.width) / 2,
-                                      dy: big.height * (1 - 1 / over.height) / 2)
-            tonePlate = drawn ? nil : sm.cropped(to: nominal)
-            let sharpWide = (drawn ? sm.transformed(by: sensorPose) : view(sm, sensor: roomTransform)).cropped(to: setExt)
+            let (sharpWide, keep) = sharpRoom(exposure: expo)
             lastSharp = sharpWide.cropped(to:ext)
             if toneOpening.validFrame { fitLens(sharpWide.cropped(to:ext), fittedCamera: fittedCamera, people: people, sharpKey: still ? key : nil) }
             let appliedBlur = effectiveLensSoftness
@@ -1516,6 +1707,7 @@ final class Stage {
                     kCIInputRadiusKey: 1.6, kCIInputIntensityKey: outputDetail
                 ]).cropped(to: setExt)
             }
+            B = roomFlatResidual(B, strength: plateCleanup)
             glow = relight > 0 && !camBloom ? B.clampedToExtent().applyingGaussianBlur(sigma: 12).cropped(to: setExt) : B
             // the leaf shadows alone, for the suns that are up now
             let up = sunsUp()
@@ -1598,6 +1790,8 @@ final class Stage {
         // white, the shoulder. With the curve off the two numbers sit far above any light and nothing bends.
         let knee: CGFloat = camCurve ? CamLook.shoulderStart : 1e6, white: CGFloat = camCurve ? CamLook.whitePoint : 2e6
         let camOn = camCurve || glare != nil || !roomView.usesCameraCurve, dark = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: ext), mid = CIVector(x: W / 2, y: H / 2)
+        referenceGlare = glare
+        referenceShift = sv
         let opticalRoom = B
         let balance = roomBalance
         let time = lastCaptureTime ?? 0
@@ -1750,11 +1944,7 @@ final class Stage {
                 localNow += (local2-localNow)*0.03; satNow += (sat2-satNow)*0.03
             }
             if abs(local2-localNow)<0.002 { localNow=local2 }; if abs(sat2-satNow)<0.002 { satNow=sat2 }
-            if localNow != 0 || satNow != 1, let ek=encKernel, let mk2=matchKernel, let e=ek.apply(extent:ext,arguments:[B]) {
-                let q4 = CGAffineTransform(scaleX:0.25,y:0.25)
-                let wideB = localNow != 0 ? e.clampedToExtent().applyingGaussianBlur(sigma:2).transformed(by:q4).applyingGaussianBlur(sigma:CamLook.localRadius/4).transformed(by:q4.inverted()).cropped(to:ext) : e
-                B = mk2.apply(extent:ext,arguments:[e,wideB,CIVector(x:localNow,y:satNow)]) ?? B
-            }
+            B = matchDisplayResponse(B)
             if canCacheGraded, let gradedKey, let cached = hold(B, ext) {
                 heldGradedB = cached
                 heldGradedKey = gradedKey
@@ -1767,8 +1957,9 @@ final class Stage {
             // smearing and manual zoom scaling never attenuate or bias noise estimates.
             B = grainCalibration.apply(to:B,camera:frame.cropped(to:ext),people:people.cropped(to:ext),frame:calls,vignette:camOn ? 0 : 0.14,
                                      protectToe: protectToe,
-                                     valid: toneOpening.validFrame && lensFace != nil, reportedGain: toneOpening.gain,
-                                     captureAtlas:sparseOutputAvailable)
+                                     valid: (toneOpening.validFrame && lensFace != nil) || (grainCalibration.needsFirstPair && toneOpening.admitsStartupPair), reportedGain: toneOpening.gain, seconds: captureInterval,
+                                     captureAtlas:sparseOutputAvailable, settled:toneOpening.validFrame && lensFace != nil,
+                                     targetAmplitude:bandwidth.amplitude)
             if !fgEmpty {
                 F = grainCalibration.applyOnly(to: F, vignette: 0, protectToe: protectToe)
             }
@@ -2228,8 +2419,8 @@ final class MapView: NSView {
         let sideTxt = abs(c.side) < 0.06 ? "de frente" : ((c.side > 0 ? "desde tu izquierda" : "desde tu derecha") + (abs(c.side) > 0.4 ? ", fuerte" : ", suave"))
         let rb = c.tone[0] / max(c.tone[2], 1e-3), toneTxt = rb > 1.18 ? "cálida" : (rb < 0.85 ? "fría" : "neutra")
         let rows: [(String, String, CGFloat)] = [
-            ("distancia", c.found ? num(c.dist, "%.2f m") : "—", s1),
-            ("cámara", c.lid != nil ? num(c.lid!, "tapa a %.0f°") + num(c.tilt, " · mira %.0f° arriba") : (c.found ? num(c.moves && c.progress >= 1 ? c.setTilt : c.tilt, "mira ~%.0f° hacia arriba") : "—"), s2),
+            ("distancia", c.found ? num(c.dist, "%.2f m") : "Sin datos", s1),
+            ("cámara", c.lid != nil ? num(c.lid!, "tapa a %.0f°") + num(c.tilt, " · mira %.0f° arriba") : (c.found ? num(c.moves && c.progress >= 1 ? c.setTilt : c.tilt, "mira ~%.0f° hacia arriba") : "Sin datos"), s2),
             ("tu luz", sideTxt + " · " + toneTxt, s3),
             ("set", c.moves ? "giró a tu cámara" + num(Double(c.w[1]), " · luz lateral %.1f") + (c.mirrored ? " · espejado" : "") : (c.mirrored ? "espejado" : "sin espejar"), stage(0.8, 0.2))]
         for (i, row) in rows.enumerated() {
@@ -2571,6 +2762,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var pool: CVPixelBufferPool?
     let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     // Test hooks (Synth.swift feeds made-up frames and reads these). All nil in the normal app.
+    var onReplayOptics: ((Stage, Double) -> Void)?
     var onPresent: ((CVPixelBuffer, CMTime) -> Void)?
     var onTiming: ((_ segMs: Double, _ processMs: Double, _ totalMs: Double) -> Void)?
     var onTaps: ((CMTime, [String: CIImage]) -> Void)?
@@ -2638,7 +2830,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var metalFailed = false
     private var announcedMetal = false
 
-    func present(_ image: CIImage, like source: CMSampleBuffer, measure: ((CVPixelBuffer) -> Void)? = nil) {
+    func present(_ image: CIImage, like source: CMSampleBuffer) {
         if pool == nil {
             let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey: Int(W),
                                           kCVPixelBufferHeightKey: Int(H), kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
@@ -2666,7 +2858,6 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                             logLine("Metal command failed; using the reference renderer")
                             ciContext.render(image, to: pb, bounds: CGRect(x:0,y:0,width:W,height:H), colorSpace:self.sRGB)
                         }
-                        measure?(pb)
                         self.publish(pb, source)
                     }
                 }
@@ -2681,7 +2872,6 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let startRender=frameMeter?.threadSystemTime()
         ciContext.render(image, to: pb, bounds: CGRect(x: 0, y: 0, width: W, height: H), colorSpace: sRGB)
         frameMeter?.finish("CI output",since:startRender)
-        measure?(pb)
         if MetalRoomOutput.requested {
             outputReady(index) { self.publish(pb, source) }
         } else {
@@ -3373,7 +3563,10 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             let directStageMatte = (selection == nil && presenter.handSupport == nil && !st.fine) ? lastMatteBuffer : nil
             let comp = st.compose(frame: frame, mask: mask, people: cameraPeople, exposure: pb, nativeCamera: nativeCamera, handSupport:presenter.handSupport, rejected:rejected, hasOwnership:selection?.ownership != nil, directMatte: directStageMatte, directMatteFlipped: !lastMatteBottomUp)
             frameMeter?.finish("room graph",since:startRoom)
-            present(comp, like: sampleBuffer, measure: st.outputMeasurement(mask: mask, time: pts, renderQueue: queue))
+            onReplayOptics?(st, pts)
+            st.measureBandwidth(camera: nativeCamera.map { CIImage(cvPixelBuffer: $0) } ?? frame,
+                                people: cameraPeople, time: pts, renderQueue: queue)
+            present(comp, like: sampleBuffer)
             st.submitEdgeHistory(meter:frameMeter)
             if st.tapOn { onTaps?(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), st.taps) }
             let t = CACurrentMediaTime()
@@ -3560,12 +3753,12 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    static var keysTitle = "AI Background — L lámpara · espacio fondo real · V cámara · U luz medida · N luz 3D (prueba) · C calibrar · M mapa"
+    static var keysTitle = "AI Background · L lámpara · espacio fondo real · V cámara · U luz medida · N luz 3D (prueba) · C calibrar · M mapa"
     private var sayN = 0
     /// A short answer to a key, in the window's title bar (nothing is drawn over the picture).
     func say(_ t: String) {
         if productUI { return }                      // the product window keeps its own title (AppUI.swift)
-        sayN += 1; let n = sayN; window.title = "AI Background — " + t
+        sayN += 1; let n = sayN; window.title = "AI Background · " + t
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in if let s = self, s.sayN == n { s.window.title = AppDelegate.keysTitle } }
     }
     let engine = Engine()
@@ -3574,7 +3767,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// With a splat room loaded the title always says which room is behind the person, and that G changes it.
     func showRoom(_ splat: Bool) {
         if productUI { return }
-        AppDelegate.keysTitle = "AI Background — ROOM: " + (splat ? "splat" : "plates") + " · G cambia el cuarto (placas / splat) · L lámpara · espacio fondo real · N luz 3D · C calibrar · M mapa"
+        AppDelegate.keysTitle = "AI Background · ROOM: " + (splat ? "splat" : "plates") + " · G cambia el cuarto (placas / splat) · L lámpara · espacio fondo real · N luz 3D · C calibrar · M mapa"
         sayN += 1; window.title = AppDelegate.keysTitle
     }
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -3588,7 +3781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 540), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Live match — 1-9 set · K luz · flechas cámara · M órbita · - = ángulo · I O entrar/salir · , . girar · D 3D/plano · L lente · espacio original · A ajuste · Q salir"
+        window.title = "Live match · 1-9 set · K luz · flechas cámara · M órbita · - = ángulo · I O entrar/salir · , . girar · D 3D/plano · L lente · espacio original · A ajuste · Q salir"
         window.contentAspectRatio = NSSize(width: 16, height: 9)
         let view = NSView(frame: window.contentLayoutRect); view.wantsLayer = true
         view.layer?.backgroundColor = NSColor.black.cgColor

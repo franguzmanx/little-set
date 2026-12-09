@@ -14,23 +14,29 @@ extension Engine {
                 let replacement = autoreleasepool { Stage(dir: directory.path) }
                 self.queue.async {
                     guard let replacement else { self.roomLoading = false; completion(false); return }
-                    if let willSwap { DispatchQueue.main.async(execute: willSwap) }
-                    self.queue.asyncAfter(deadline: .now() + max(0, swapDelay)) {
-                        self.roomLoading = false
-                        if let current = self.stage {
-                            replacement.keepCameraState(from: current)
-                            current.sx.recipeFileWatch?.cancel()
-                            current.sx.recipeDirectoryWatch?.cancel()
-                        } else {
-                            replacement.roomExposure.reset(trimEV: RoomBrightnessPreference.read(cameraID: self.cameraID))
+                    if let current = self.stage { replacement.keepCameraState(from: current) }
+                    let pitch = self.camOnLid && self.lidHeld != 0 ? CGFloat(self.lidHeld - 90) : 0
+                    replacement.tilt = min(max(pitch, replacement.tiltRange.lowerBound), replacement.tiltRange.upperBound)
+                    replacement.tiltNow = self.camOnLid && self.lidHeld != 0 ? replacement.roomPitch(pitch) : replacement.tilt
+                    let cameraID = self.cameraID
+                    replacement.prepareRoomReference(on: self.queue) {
+                        if let willSwap { DispatchQueue.main.async(execute: willSwap) }
+                        self.queue.asyncAfter(deadline: .now() + max(0, swapDelay)) {
+                            self.roomLoading = false
+                            if let current = self.stage {
+                                // Camera measurements can advance while the plate is being read.
+                                replacement.keepCameraState(from: current)
+                                replacement.applyRoomReference(sameCamera: cameraID == self.cameraID)
+                                current.sx.recipeFileWatch?.cancel()
+                                current.sx.recipeDirectoryWatch?.cancel()
+                            } else {
+                                replacement.roomExposure.reset(trimEV: RoomBrightnessPreference.read(cameraID: self.cameraID))
+                            }
+                            replacement.watchRecipes(in: replacement.directory, queue: self.queue)
+                            self.stage = replacement
+                            logLine("room: switched to \(directory.lastPathComponent)")
+                            completion(true)
                         }
-                        let pitch = self.camOnLid && self.lidHeld != 0 ? CGFloat(self.lidHeld - 90) : 0
-                        replacement.tilt = min(max(pitch, replacement.tiltRange.lowerBound), replacement.tiltRange.upperBound)
-                        replacement.tiltNow = self.camOnLid && self.lidHeld != 0 ? replacement.roomPitch(pitch) : replacement.tilt
-                        replacement.watchRecipes(in: replacement.directory, queue: self.queue)
-                        self.stage = replacement
-                        logLine("room: switched to \(directory.lastPathComponent)")
-                        completion(true)
                     }
                 }
             }

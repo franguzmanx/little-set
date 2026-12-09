@@ -31,6 +31,30 @@ func roomDetail(_ image: CIImage, amount: CGFloat, sigma: CGFloat) -> CIImage {
                    arguments:[padded,padded.applyingGaussianBlur(sigma:sigma),padded.applyingGaussianBlur(sigma:3*sigma),amount]) ?? image
 }
 
+// Suppress excess baked plate residual only on low-contrast surfaces. The
+// broad comparison protects structural edges. Both paths consume this plate.
+private let flatResidualKernel = CIKernel(source: """
+float roomLevel(sampler image, vec2 p) {
+    return sqrt(max(0.0,dot(sample(image,samplerTransform(image,p)).rgb,vec3(0.2126,0.7152,0.0722))));
+}
+kernel vec4 roomFlatResidual(sampler base, sampler surround, float strength) {
+    vec2 p=destCoord();
+    vec4 pixel=sample(base,samplerTransform(base,p));
+    vec3 broad=sample(surround,samplerTransform(surround,p)).rgb;
+    float dx=roomLevel(surround,p+vec2(1.0,0.0))-roomLevel(surround,p-vec2(1.0,0.0));
+    float dy=roomLevel(surround,p+vec2(0.0,1.0))-roomLevel(surround,p-vec2(0.0,1.0));
+    float weight=1.0-smoothstep(0.012,0.040,length(vec2(dx,dy)));
+    return vec4(mix(pixel.rgb,broad,strength*weight),pixel.a);
+}
+""")
+
+func roomFlatResidual(_ image: CIImage, strength: Double) -> CIImage {
+    guard strength > 0, let kernel = flatResidualKernel else { return image }
+    let wide = image.clampedToExtent().applyingGaussianBlur(sigma: 4.5)
+    return kernel.apply(extent: image.extent, roiCallback: { _,r in r.insetBy(dx: -1,dy: -1) },
+                        arguments: [image,wide,strength]) ?? image
+}
+
 /// Applied optics belong to the capture device. Samples awaiting confirmation
 /// belong to the current run of frames.
 struct CameraLensFit {
@@ -193,22 +217,23 @@ struct LensEdges {
     private var widths = [[Float]](repeating: [], count: 4)
     private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    static func lumaMap(_ image: CIImage) -> [Float] {
-        renderLuma(image, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullH: Int(H))
+    static func lumaMap(_ image: CIImage, displayWeights: Bool = false) -> [Float] {
+        renderLuma(image, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullH: Int(H), displayWeights: displayWeights)
     }
 
-    private static func renderLuma(_ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int) -> [Float] {
+    private static func renderLuma(_ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int, displayWeights: Bool = false) -> [Float] {
         var rgba = [UInt8](repeating: 0, count: 4 * rw * rh)
         ciContext.render(image, toBitmap: &rgba, rowBytes: 4 * rw,
                          bounds: CGRect(x: rx0, y: fullH - (ry0 + rh), width: rw, height: rh),
                          format: .RGBA8, colorSpace: Self.srgb)
         let count = rw * rh
         var lum = [Float](repeating: 0, count: count)
+        let weights = displayWeights ? (77, 150, 29) : (54, 183, 19)
         rgba.withUnsafeBufferPointer { src in
             lum.withUnsafeMutableBufferPointer { dst in
                 for i in 0..<count {
                     let o = 4 * i
-                    dst[i] = Float(54 * Int(src[o]) + 183 * Int(src[o + 1]) + 19 * Int(src[o + 2])) * (1.0 / 256.0)
+                    dst[i] = Float(weights.0 * Int(src[o]) + weights.1 * Int(src[o + 1]) + weights.2 * Int(src[o + 2])) * (1.0 / 256.0)
                 }
             }
         }

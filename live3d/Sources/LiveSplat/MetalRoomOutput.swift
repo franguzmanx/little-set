@@ -287,7 +287,7 @@ final class MetalRoomOutput {
                 SIMD4(f.balance, f.tone.shoulder),
                 SIMD4(f.tone.source, f.atlas.deepScales.x),
                 SIMD4(f.tone.destination, f.atlas.deepScales.y),
-                SIMD4(Float(f.view.code), 0, 0, 0),
+                SIMD4(Float(f.view.code), f.atlas.amplitudeScale, 0, 0),
             ]
             for (i, im) in [f.atlas.old, f.atlas.current].enumerated() where im !== cachedAtlases[i] {
                 context.render(im, to: atlases[i], commandBuffer: cb, bounds: im.extent, colorSpace: linearSpace)

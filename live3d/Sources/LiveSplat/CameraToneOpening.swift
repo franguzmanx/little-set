@@ -5,6 +5,10 @@ import Foundation
 struct CameraToneOpening {
     private(set) var settled = false
     private(set) var validFrame = false
+    private(set) var steadyPair = false
+    var admitsStartupPair: Bool {
+        steadyPair && (reason == "stable" || reason == "mask" || reason == "motion")
+    }
     private(set) var gain: Double?
     private(set) var cameraCCT: Double?
     private(set) var hasHardwareCCT = false
@@ -62,6 +66,7 @@ struct CameraToneOpening {
             aeExcursionCount = 0
         }
         validFrame = false
+        steadyPair = false
         let preceding = previous
         previous = sample
         gain = (metadata["AGC"] ?? metadata["iso"]).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -101,6 +106,7 @@ struct CameraToneOpening {
             }
         }
         let motion = clear < 32 || changed * 3 > clear
+        steadyPair = steadyLevels && !motion
         if count == 0 || metered != (ratio != nil) || !steadyLevels || !steadyMask || motion {
             reason = motion ? "motion" : !steadyMask ? "mask" : "exposure"
             count = 0

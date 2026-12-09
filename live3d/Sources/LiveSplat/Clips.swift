@@ -457,6 +457,18 @@ func runClip() -> Never {
     let clip = ClipPaths.real(args[4])
     var opt: [String: String] = [:]
     for a in args.dropFirst(5) { let kv = a.split(separator: "=", maxSplits: 1).map(String.init); if kv.count == 2 { opt[kv[0]] = kv[1] } }
+    // Schedule real Engine room switches at capture timestamps (seconds@directory).
+    var roomSwitches: [(time: Double, directory: URL)] = []
+    if let schedule = opt["roomSwitches"] {
+        for entry in schedule.split(separator: ",") {
+            let fields = entry.split(separator: "@", maxSplits: 1)
+            guard fields.count == 2, let time = Double(fields[0]), time.isFinite,
+                  time >= 0, time > (roomSwitches.last?.time ?? -1) else {
+                print("clip: roomSwitches requires increasing seconds@directory entries"); exit(2)
+            }
+            roomSwitches.append((time, URL(fileURLWithPath: String(fields[1]))))
+        }
+    }
     let every = max(Double(opt["every"] ?? "") ?? 2, 0.1), pre = max(Int(opt["pre"] ?? "") ?? 120, 0), limit = Double(opt["max"] ?? "") ?? .infinity
     // Continue feeding the same timeline through a labelled crossing. Keep the usual
     // short room movie and occupancy window, and save lossless crossing evidence only.
@@ -520,9 +532,9 @@ func runClip() -> Never {
     }
     // Select neutral materials under fixed white lights, independently of the tested room state.
     // This plate is diagnostic only. Its pixels never enter the composite.
-    let materialPlate: CIImage? = {
+    func materialReference(for st: Stage) -> CIImage? {
         guard opt["roomcheck"] == "1",
-              let fixtures = RoomCatalog.metadata(in: URL(fileURLWithPath: platesDir))?["fixtures"] as? [[String: Any]],
+              let fixtures = RoomCatalog.metadata(in: URL(fileURLWithPath: st.directory))?["fixtures"] as? [[String: Any]],
               let add = addKernel else { return nil }
         let whiteNames = Set(fixtures.compactMap { $0["plate"] as? String == "white" ? $0["name"] as? String : nil })
         let lights = st.sx.fixtures.filter { whiteNames.contains($0.name) }
@@ -543,7 +555,8 @@ func runClip() -> Never {
             ])
         }
         return reference
-    }()
+    }
+    var materialPlate = materialReference(for: st)
     engine.stage = st
     attachSplatRoom(st)
     var e2 = env; e2["MOGE_WAIT"] = "1"              // the model is loaded before the first frame, so every run is the same
@@ -634,6 +647,14 @@ func runClip() -> Never {
     var trimAtProbe = [String: Double]()
     var fixtureLevelsAtProbe = [String: [String: Double]]()
     var materialViews = [String: CIImage]()
+    var opticsTrace = [[String: Any]]()
+    if opt["opticsTrace"] == "1" {
+        engine.onReplayOptics = { stage, time in
+            opticsTrace.append(["t": time, "room": URL(fileURLWithPath: stage.directory).lastPathComponent,
+                                "blur": stage.effectiveLensSoftness, "grain": stage.grainCalibration.rms,
+                                "addedGrain": stage.grainCalibration.appliedRMS, "fit": stage.bandwidthTrace, "state": stage.toneOpening.reason])
+        }
+    }
     var lensBlur: [Double] = []
     var manualZoomScales: [Double] = []
     var viewFrames = [Int]()
@@ -667,7 +688,7 @@ func runClip() -> Never {
     }
     engine.onPresent = { pb, pts in                  // frames queue
         lock.lock(); let m = meta.removeValue(forKey: Int(pts.value)); lock.unlock()
-        guard let m else { return }
+        guard let m, let st = engine.stage else { return }
         let done = CIImage(cvPixelBuffer: pb, options: [.colorSpace: clipSRGB])
         func pair(_ raw: CVPixelBuffer) -> CIImage { done.transformed(by: CGAffineTransform(translationX: W, y: 0)).composited(over: rawImage(raw)).cropped(to: CGRect(x: 0, y: 0, width: 2 * W, height: H)) }
         if m.clip < 0 { if let raw = m.raw { save.async { jpeg(pair(raw), "side-preroll.jpg") } }; return }
@@ -740,7 +761,24 @@ func runClip() -> Never {
                 if remaining>0 { Thread.sleep(forTimeInterval:remaining) }
             }
             let secs = max(CMTimeGetSeconds(m.t), 0)
+            while m.clip >= 0, let change = roomSwitches.first, secs >= change.time {
+                engine.cameraInbox.flush()
+                engine.queue.sync {}
+                engine.awaitingOutput.wait()
+                let finished = DispatchSemaphore(value: 0)
+                engine.switchRoom(to: change.directory) { ok in
+                    guard ok else { print("clip: room switch failed at \(secs) s"); exit(2) }
+                    if let active = engine.stage {
+                        active.onReplayMatte = st.onReplayMatte
+                        materialPlate = materialReference(for: active)
+                    }
+                    finished.signal()
+                }
+                finished.wait()
+                roomSwitches.removeFirst()
+            }
             engine.queue.async {
+                guard let st = engine.stage else { return }
                 tl.now = secs
                 // Synthetic run-in must not consume a recorded in-flight manual adjustment.
                 if m.clip == 0 { st.roomExposure.restoreEV(firstEV, applied: firstAppliedEV) }
@@ -829,7 +867,7 @@ func runClip() -> Never {
             let t = pts - base, secs = CMTimeGetSeconds(t)
             if secs > limit && k > lastCrossing { break }
             if secs > limit && nextStill.isFinite {
-                engine.queue.sync { st.onReplayMatte = nil }
+                engine.queue.sync { engine.stage?.onReplayMatte = nil; st.onReplayMatte = nil }
                 nextStill = .infinity
             }
             let still = secs + 0.0005 >= nextStill; if still { nextStill = ((secs + 0.0005) / every).rounded(.down) * every + every }
@@ -863,6 +901,7 @@ func runClip() -> Never {
         }
         var res: [String: Any] = [:]
         engine.queue.sync {
+            guard let st = engine.stage else { return }
             let c = engine.calib
             res = ["fixture_levels_at_probe": fixtureLevelsAtProbe, "room_brightness_ev_at_probe": trimAtProbe, "photometry_check_version": 1, "clip": clip, "private": isPrivate, "sidecar": side != nil, "frames_in_clip": k, "frames_fed": fed, "frames": onlyShown ? "shown (only the frames the live app built)" : "all", "frames_shown": shown, "lost_at_compose": engine.dropped, "pre_roll_frames": pre, "camera_light":lightTrace, "sceneTrace":sceneTrace, "pool_refusals":surfacePool?.refusals ?? 0, "views": views, "follow": follow.map { $0.map { $0.isFinite ? $0 : -999 } }, "lens_blur_px": lensBlur, "manual_zoom": manualZoomScales, "view_frames": viewFrames,
                    "clip_seconds": jn(clipSecs), "wall_seconds": jn(wall), "wall_seconds_with_pre_roll": jn(wallAll), "times_real_time": jn(clipSecs / max(wall, 0.001)),
@@ -873,10 +912,14 @@ func runClip() -> Never {
                    "calibration_at_end": ["dist": jn(c.dist), "tilt": jn(c.tilt), "side": jn(c.side), "mirrored": c.mirrored, "setTilt": jn(st.tiltNow), "fw": jn(c.fw)] as [String: Any],
                    "calibration_live_at_start": side?["calibration"] ?? NSNull()]
         }
+        if !opticsTrace.isEmpty { res["opticsTrace"] = opticsTrace }
         let js = (try? JSONSerialization.data(withJSONObject: res, options: [.prettyPrinted, .sortedKeys])) ?? Data()
         try? js.write(to: outURL.appendingPathComponent("replay.json"))
         print(String(data: js, encoding: .utf8) ?? "")
         logLine(String(format: "---- replay done: %d of %d frames shown (%d in the clip), %.1f s of clip in %.1f s (%.2f x real time)", shown, fed, k, clipSecs, wall, clipSecs / max(wall, 0.001)))
+        if let missing = roomSwitches.first {
+            print("clip: replay ended before scheduled switch at \(missing.time) s"); exit(2)
+        }
         exit(shown > 0 ? 0 : 1)
     }
     dispatchMain()
