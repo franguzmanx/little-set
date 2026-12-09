@@ -18,6 +18,12 @@ struct CameraGrain {
     var needsFirstPair: Bool { !hasCalibration }
     private var oldRMS: Float = 0, targetRMS: Float = 0
     private var quietestBand: Float = 0
+    private var previousBands = SIMD3<Float>.zero
+    private var measuredBands = SIMD3<Float>.zero
+    var sensorBands: SIMD3<Double>? {
+        guard hasCalibration, calibrated, !confirmOnStable else { return nil }
+        return SIMD3<Double>(previousBands + blendStep * (measuredBands - previousBands))
+    }
 
     // Bracket the camera residual even when the room exposes mostly the
     // quietest band. Do not invert signals below one quantization noise RMS.
@@ -42,7 +48,8 @@ struct CameraGrain {
     private var calibrated = false
     private var hasCalibration = false
     private var confirmOnStable = false
-    var settledAtlasID: ObjectIdentifier? { hasCalibration && blendStep == 1 ? ObjectIdentifier(current) : nil }
+    var activeAtlasID: ObjectIdentifier? { hasCalibration ? ObjectIdentifier(current) : nil }
+    var settledAtlasID: ObjectIdentifier? { blendStep == 1 ? activeAtlasID : nil }
     private var current = quiet
     private var previousAtlas = quiet
     private var deepScale: Float = 0
@@ -314,6 +321,8 @@ struct CameraGrain {
         // the previous atlas until a non-deep band is independently confirmed.
         let peak = max(accepted.x, accepted.y, accepted.z)
         guard peak > 0 else { return }
+        previousBands += blendStep * (measuredBands - previousBands)
+        measuredBands = SIMD3(accepted.x, accepted.y, accepted.z)
         oldRMS = rms
         oldChroma = chromaRMS
         let nextAtlas = Self.noise(accepted, chroma: acceptedChroma)

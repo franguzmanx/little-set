@@ -53,6 +53,30 @@ enum RoomBandwidth {
         let sharp: Double
         let noise: Double
         var flatPixels: [Int] = []
+        var brightnessBands = SIMD3<Double>.zero
+        var midEdgeEnergy = 0.0
+
+        func cameraReading(sensor: SIMD3<Double>) -> Reading {
+            let support = brightnessBands.sum()
+            guard support > 0 else { return self }
+            let mix = brightnessBands / support
+            // A single material can dominate the spatial residual. When most
+            // samples come from one tone, trust independent flat exposure pairs.
+            let concentration = min(1, max(0, (mix.max() - 0.50)/0.25))
+            let paired = 0.872 * sqrt((mix * sensor * sensor).sum())
+            // A sub-code discrepancy can come from quantizing either input.
+            // Give the spatial estimate its full weight as the two agree.
+            let quantizationRMS = 1 / sqrt(12.0)
+            let discrepancy = min(1, abs(noise - paired) / quantizationRMS)
+            let excess = concentration * discrepancy * (noise*noise - paired*paired)
+            let residual = sqrt(max(0, noise*noise - excess))
+            // Remove the same excess from the fine edge measure. For Gaussian
+            // noise, mean(abs(x)) squared equals 2/pi times its variance.
+            let fine = sharp * midEdgeEnergy
+            let fineVariance = (2 / Double.pi) * pow(0.80 / 0.872, 2) * max(0, excess)
+            let edge = midEdgeEnergy > 0 ? sqrt(max(0, fine*fine - fineVariance))/midEdgeEnergy : sharp
+            return Reading(sharp: edge, noise: residual)
+        }
     }
 
     static func read(_ image: CIImage, coverage: [UInt8], columns: Int, rows: Int, person: Bool,
@@ -88,15 +112,19 @@ enum RoomBandwidth {
         let gradients = samples.map(\.gradient).sorted()
         let edge = gradients[gradients.count*9/10], flat = gradients[gradients.count*3/10]
         var high = 0.0, mid = 0.0, sum = 0.0, power = 0.0, count = 0
+        var edgeCount = 0
         var selected: [Int] = []
+        var bands = SIMD3<Double>.zero
         func addResidual(_ i: Int) {
             let residual = Double(luma[i]-noiseBase[i])
             sum += residual
             power += residual*residual
             count += 1
+            if person { bands[luma[i] < 96 ? 0 : luma[i] < 144 ? 1 : 2] += 1 }
         }
         for (gradient, i) in samples {
             if gradient > edge {
+                edgeCount += 1
                 high += Double(abs(luma[i]-fine[i]))
                 mid += Double(abs(middle[i]-broad[i]))
             } else if flatPixels == nil, gradient < flat, luma[i] > 30, luma[i] < 220 {
@@ -107,7 +135,7 @@ enum RoomBandwidth {
         if let flatPixels { for i in flatPixels { addResidual(i) } }
         guard mid > 80, high > 0, count > 30 else { return nil }
         let n = Double(count)
-        return Reading(sharp: high/mid, noise: sqrt(max(0, power/n - pow(sum/n, 2))), flatPixels: selected)
+        return Reading(sharp: high/mid, noise: sqrt(max(0, power/n - pow(sum/n, 2))), flatPixels: selected, brightnessBands: bands, midEdgeEnergy: mid/Double(edgeCount))
     }
 
     struct Point {
@@ -118,7 +146,10 @@ enum RoomBandwidth {
 
         func cleanup(noise: Double) -> Double {
             guard let cleaned, cleaned.noise < bare.noise, noise > 0 else { return 0 }
-            return min(1, max(0, (bare.noise/noise - 1)/0.12))
+            // Leave headroom for independently moving sensor grain where
+            // the authored plate already consumes most of the noise budget.
+            let budget = 0.70 * noise
+            return min(1, max(0, (bare.noise - budget)/(bare.noise - cleaned.noise)))
         }
 
         // Measure the transfer at a known peak atlas amplitude
@@ -162,12 +193,21 @@ enum RoomBandwidth {
             return values(previous)
         }
 
-        func recovery(at radius: Double, camera: Reading) -> Double {
-            guard let point = neutral(at: radius, noise: camera.noise),
-                  let crisp = points.first(where: { $0.detail == 1 }),
-                  let floor = points.first(where: { $0.detail == 0 }) else { return 0 }
-            let slope = crisp.match(noise: camera.noise).sharp/floor.match(noise: camera.noise).sharp-1
-            return slope > 0.05 ? min(3,max(0,(camera.sharp/point.sharp-1)/slope)) : 0
+        func cleanup(at radius: Double, detail: Double, noise: Double) -> Double {
+            guard let neutral = neutral(at: radius, noise: noise) else { return 0 }
+            guard detail > 0, let floor = neutralPoints.first else { return neutral.cleanup }
+            // Detail trials share a radius. Carry the measured increase in
+            // cleanup from that radius to any intermediate recovered edge.
+            var previous = floor
+            for point in points.reversed() where point.detail > 0 {
+                let share = min(1, max(0, (detail-previous.detail)/(point.detail-previous.detail)))
+                let value = previous.cleanup(noise: noise) + share*(point.cleanup(noise: noise)-previous.cleanup(noise: noise))
+                if detail <= point.detail {
+                    return min(1, max(0, neutral.cleanup + value-floor.cleanup(noise: noise)))
+                }
+                previous = point
+            }
+            return min(1, max(0, neutral.cleanup + previous.cleanup(noise: noise)-floor.cleanup(noise: noise)))
         }
 
         func target(camera: Reading) -> (blur: Double, detail: Double, amplitude: Double)? {
@@ -190,22 +230,35 @@ enum RoomBandwidth {
     }
 
     struct CameraHistory {
-        private var samples = [Reading]()
-        var median: Reading? {
-            guard samples.count >= 3 else { return nil }
-            let recent = samples.suffix(3)
-            return Reading(sharp: recent.map(\.sharp).sorted()[1], noise: recent.map(\.noise).sorted()[1])
-        }
+        private var sharpSamples = [Double]()
+        private var recentSamples = [Reading]()
+        private(set) var median: Reading?
         // Motion can erase a resolved edge. Require repeated evidence near the
         // sharp end of the recent window before adding optical blur to a plate.
-        var resolved: Double? {
-            guard samples.count >= 3 else { return nil }
-            let sorted = samples.map(\.sharp).sorted()
-            return sorted[(sorted.count-1)*3/4]
+        var sharpRange: ClosedRange<Double>? {
+            guard sharpSamples.count >= 3 else { return nil }
+            let sorted = sharpSamples.sorted()
+            return sorted[(sorted.count-1)/4]...sorted[(sorted.count-1)*3/4]
         }
-        mutating func add(_ reading: Reading) {
-            samples.append(reading)
-            if samples.count > 12 { samples.removeFirst() }
+        mutating func add(_ reading: Reading, acquiring: Bool = false) {
+            // Discard provisional opening poses before growing the settled window.
+            if acquiring && recentSamples.count >= 3 { recentSamples.removeFirst(recentSamples.count - 2) }
+            recentSamples.append(reading)
+            sharpSamples.append(reading.sharp)
+            // At the normal meter cadence this covers several seconds of
+            // admitted exposures. Transients contribute no samples.
+            if sharpSamples.count > 31 { sharpSamples.removeFirst() }
+            if recentSamples.count > 31 { recentSamples.removeFirst() }
+            guard recentSamples.count >= 3 else { return }
+            func center(_ values: [Double], held: Double?, tolerance: Double) -> Double {
+                let sorted = values.sorted(), n = sorted.count
+                let middle = (sorted[(n-1)/2] + sorted[n/2])/2
+                guard let held, n >= 9 else { return middle }
+                let band = tolerance * middle
+                return min(middle + band, max(middle - band, held))
+            }
+            median = Reading(sharp: center(recentSamples.map(\.sharp), held: median?.sharp, tolerance: 0.025),
+                             noise: center(recentSamples.map(\.noise), held: median?.noise, tolerance: 0.06))
         }
     }
 
@@ -217,17 +270,41 @@ enum RoomBandwidth {
         private var goal: (blur: Double, detail: Double, amplitude: Double)?
         var targetBlur: Double? { goal?.blur }
         private var admittedSeconds = 0.0
-        private var streamStart: Double?
+        private var lastTime: Double?
+        private var captureAge = 0.0
 
-        mutating func aim(reference: Reference, applied: Double, appliedGrain: Double) {
+        mutating func observe(_ reading: Reading) {
+            camera.add(reading, acquiring: captureAge < 1.35)
+        }
+
+        mutating func aim(reference: Reference, applied: Double, appliedGrain: Double, roomChanged: Bool = false) {
             guard let median = camera.median, var target = reference.target(camera: median) else { return }
-            if target.detail == 0, let resolved = camera.resolved,
-               let optical = reference.target(camera: .init(sharp: max(median.sharp,min(resolved,1.10*median.sharp)), noise: median.noise)) {
-                target.blur = optical.blur
+            if target.detail > 0, let range = camera.sharpRange,
+               let confirmed = reference.target(camera: .init(sharp: max(0.90*median.sharp, range.lowerBound), noise: median.noise)) {
+                target = confirmed
+            } else if target.detail == 0, let range = camera.sharpRange {
+                // During initial focus a narrow spread is measurement scatter.
+                // A broad spread is evidence of edges lost to movement.
+                let spread = (range.upperBound - range.lowerBound)/median.sharp
+                let certainty = roomChanged ? 1 : min(1, max(0,(spread - 0.05)/0.15))
+                let resolved = max(median.sharp, min(range.upperBound, 1.20*median.sharp))
+                let sharp = median.sharp + certainty*(resolved-median.sharp)
+                if let optical = reference.target(camera: .init(sharp: sharp, noise: median.noise)) {
+                    target.blur = optical.blur
+                    if let plate = reference.neutral(at: target.blur, noise: median.noise) {
+                        target.amplitude = plate.amplitude
+                    }
+                }
+            }
+            if roomChanged {
+                goal = target
+                blur = target.blur
+                detail = target.detail
+                amplitude = target.amplitude
+                return
             }
             if abs(applied-target.blur) > 0.04, let plate = reference.neutral(at: applied, noise: median.noise) {
                 target.amplitude = plate.amplitude
-                if applied > target.blur { target.detail = reference.recovery(at: applied, camera: median) }
             }
             if let goal, abs(goal.blur-target.blur) < 0.06, abs(goal.detail-target.detail) < 0.10,
                abs(goal.amplitude-target.amplitude) < 0.06 { return }
@@ -239,20 +316,20 @@ enum RoomBandwidth {
         mutating func interrupt() { goal = nil }
 
         mutating func advance(seconds: Double, at time: Double, valid: Bool, settled: Bool = true) {
-            if streamStart == nil { streamStart = time }
+            if let lastTime { captureAge += max(0, time - lastTime) }
+            lastTime = time
             guard valid, let goal, let current = blur else { return }
             let dt = min(0.15, max(0, seconds))
-            let acquiring = admittedSeconds < 1.5
+            let acquiring = admittedSeconds < 1.5 && captureAge < 3
             if settled { admittedSeconds += dt }
             func step(_ value: Double, to target: Double, rate: Double, tau: Double) -> Double {
                 let error = (target-value) * -expm1(-dt/tau)
                 return value + min(rate*dt, max(-rate*dt, error))
             }
             // The settled slew contract also applies when evidence arrives late.
-            let fastBlur = acquiring && time - (streamStart ?? time) < 3
-            blur = step(current, to: goal.blur, rate: fastBlur ? 3 : 0.05, tau: fastBlur ? 0.12 : 1.5)
-            detail = step(detail, to: goal.detail, rate: acquiring ? 4 : 0.6, tau: acquiring ? 0.16 : 0.5)
-            amplitude = step(amplitude ?? goal.amplitude, to: goal.amplitude, rate: acquiring ? 2 : 0.85, tau: acquiring ? 0.18 : 0.40)
+            blur = step(current, to: goal.blur, rate: acquiring ? 3 : 0.05, tau: acquiring ? 0.12 : 1.5)
+            detail = step(detail, to: goal.detail, rate: acquiring ? 4 : 0.035, tau: acquiring ? 0.16 : 3)
+            amplitude = step(amplitude ?? goal.amplitude, to: goal.amplitude, rate: acquiring ? 6 : 0.025, tau: acquiring ? 0.18 : 4)
         }
     }
 }

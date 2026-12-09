@@ -50,7 +50,7 @@ kernel vec4 roomFlatResidual(sampler base, sampler surround, float strength) {
 
 func roomFlatResidual(_ image: CIImage, strength: Double) -> CIImage {
     guard strength > 0, let kernel = flatResidualKernel else { return image }
-    let wide = image.clampedToExtent().applyingGaussianBlur(sigma: 3)
+    let wide = image.clampedToExtent().applyingGaussianBlur(sigma: 4.5)
     return kernel.apply(extent: image.extent, roiCallback: { _,r in r.insetBy(dx: -1,dy: -1) },
                         arguments: [image,wide,strength]) ?? image
 }

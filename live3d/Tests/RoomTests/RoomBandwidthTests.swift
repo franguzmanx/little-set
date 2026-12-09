@@ -35,11 +35,47 @@ final class RoomBandwidthTests: XCTestCase {
         XCTAssertEqual(settled, 1.6, accuracy: 0.001)
         fit.interrupt()
         let next = RoomBandwidth.Reference(points: [point(0.8,0,0.6),point(2.8,0,0.25)])
-        fit.aim(reference: next, applied: settled, appliedGrain: 0.5)
+        let carried = try XCTUnwrap(fit.camera.median)
+        let expected = try XCTUnwrap(next.target(camera: carried))
+        fit.aim(reference: next, applied: settled, appliedGrain: 0.5, roomChanged: true)
+        XCTAssertEqual(try XCTUnwrap(fit.blur), expected.blur, accuracy: 1e-12)
+        XCTAssertEqual(fit.detail, expected.detail, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(fit.amplitude), expected.amplitude, accuracy: 1e-12)
+        XCTAssertEqual(fit.camera.median?.noise, carried.noise)
+
+        // Returning to capture in the same room only clears the pending goal.
+        fit.interrupt()
+        fit.aim(reference: first, applied: expected.blur, appliedGrain: expected.amplitude)
         fit.advance(seconds: 1.0/30, at: 8, valid: false)
-        XCTAssertEqual(fit.blur, settled)
+        XCTAssertEqual(fit.blur, expected.blur)
         fit.advance(seconds: 1.0/30, at: 8.1, valid: true)
-        XCTAssertEqual(try XCTUnwrap(fit.blur), settled + 0.05/30, accuracy: 1e-10)
+        XCTAssertEqual(try XCTUnwrap(fit.blur), expected.blur - 0.05/30, accuracy: 1e-10)
+    }
+
+    func testSettledAtlasRejectsOneSecondOfFabricAndBoundsSustainedChange() throws {
+        var fit = RoomBandwidth.Fit()
+        let plate = RoomBandwidth.Reference(points: [point(0.8, 0, 0.5), point(1.8, 0, 0.25)])
+        acquire(&fit, camera: 0.3, room: plate)
+        for i in 0..<55 {
+            fit.camera.add(.init(sharp: 0.30, noise: 1))
+            fit.aim(reference: plate, applied: fit.blur ?? 0.8, appliedGrain: 0.5)
+            fit.advance(seconds: 0.12, at: Double(i)*0.12, valid: true)
+        }
+        let held = try XCTUnwrap(fit.amplitude)
+        for i in 0..<8 {
+            fit.camera.add(.init(sharp: 0.6, noise: 2))
+            fit.aim(reference: plate, applied: fit.blur!, appliedGrain: held)
+            fit.advance(seconds: 0.12, at: 7 + Double(i)*0.12, valid: true)
+            XCTAssertEqual(try XCTUnwrap(fit.amplitude), held, accuracy: 0.0001)
+        }
+        for i in 0..<40 {
+            let previous = try XCTUnwrap(fit.amplitude)
+            fit.camera.add(.init(sharp: 0.6, noise: 2))
+            fit.aim(reference: plate, applied: fit.blur!, appliedGrain: held)
+            fit.advance(seconds: 0.12, at: 8 + Double(i)*0.12, valid: true)
+            XCTAssertLessThanOrEqual(abs(fit.amplitude! - previous), 0.025*0.12 + 1e-10)
+        }
+        XCTAssertGreaterThan(fit.amplitude!, held)
     }
 
     func testLateAcquisitionObeysSettledSlew() throws {
@@ -51,6 +87,13 @@ final class RoomBandwidthTests: XCTestCase {
         XCTAssertEqual(fit.blur, 0.8)
         fit.advance(seconds: 1.0/30, at: 6.1, valid: true)
         XCTAssertEqual(try XCTUnwrap(fit.blur), 0.8+0.05/30, accuracy: 1e-12)
+        // A resumed device can restart its presentation timestamp at zero.
+        let beforeResume = try XCTUnwrap(fit.blur)
+        fit.interrupt()
+        fit.aim(reference: plate, applied: beforeResume, appliedGrain: 0.5)
+        fit.advance(seconds: 0, at: 0, valid: false)
+        fit.advance(seconds: 1.0/30, at: 1.0/30, valid: true)
+        XCTAssertEqual(try XCTUnwrap(fit.blur), beforeResume+0.05/30, accuracy: 1e-12)
     }
 
     func testIsolatedCameraOutliersDoNotIntegrateIntoTheSettledFit() throws {
@@ -65,6 +108,32 @@ final class RoomBandwidthTests: XCTestCase {
             fit.advance(seconds: 1.0/30, at: 30+Double(i)/30, valid: true)
         }
         XCTAssertEqual(try XCTUnwrap(fit.blur), locked, accuracy: 1e-9)
+    }
+
+    func testSingleToneTextureUsesTheIndependentPairMeasurement() {
+        let sensor = SIMD3<Double>(1.2, 0.8, 0.7)
+        let concentrated = RoomBandwidth.Reading(sharp: 0.7, noise: 1.5,
+                                                  brightnessBands: SIMD3(1, 98, 1), midEdgeEnergy: 4)
+        let reading = concentrated.cameraReading(sensor: sensor)
+        XCTAssertLessThan(reading.noise, 0.75)
+        XCTAssertLessThan(reading.sharp, concentrated.sharp)
+        let close = RoomBandwidth.Reading(sharp: 0.7, noise: 0.72, brightnessBands: SIMD3(0, 100, 0))
+        XCTAssertEqual(close.cameraReading(sensor: sensor).noise, close.noise, accuracy: 0.003)
+        let mixed = RoomBandwidth.Reading(sharp: 0.7, noise: 1.5,
+                                           brightnessBands: SIMD3(30, 34, 36), midEdgeEnergy: 4)
+        XCTAssertEqual(mixed.cameraReading(sensor: sensor).noise, mixed.noise)
+        XCTAssertEqual(mixed.cameraReading(sensor: sensor).sharp, mixed.sharp)
+    }
+
+    func testCleanupFollowsTheIncomingDetailTrial() {
+        func trial(_ detail: Double, _ bare: Double) -> RoomBandwidth.Point {
+            .init(blur: 0.8, detail: detail, bare: .init(sharp: 0.3, noise: bare),
+                  grained: .init(sharp: 0.4, noise: 2), cleaned: .init(sharp: 0.3, noise: 0.2))
+        }
+        let neutral = trial(0, 0.5), recovered = trial(1, 1.2)
+        let plate = RoomBandwidth.Reference(points: [recovered, neutral])
+        XCTAssertEqual(plate.cleanup(at: 0.8, detail: 1, noise: 1), recovered.cleanup(noise: 1))
+        XCTAssertEqual(plate.cleanup(at: 0.8, detail: 0.5, noise: 1), recovered.cleanup(noise: 1)/2)
     }
 
     func testGrainAddsOnlyMissingDisplayVariance() {
@@ -90,7 +159,7 @@ final class RoomBandwidthTests: XCTestCase {
         context.render(roomFlatResidual(image, strength: 1), toBitmap: &result, rowBytes: w*16,
                          bounds: bounds, format: .RGBAf, colorSpace: linear)
         XCTAssertLessThan(abs(result[4*10]-result[4*11]), 0.001)
-        for x in [31,32] { XCTAssertEqual(result[4*x], pixels[4*x], accuracy: 0.001) }
+        for x in 30...33 { XCTAssertEqual(result[4*x], pixels[4*x], accuracy: 0.001) }
     }
 
     func testResidualTransferUsesTheSamePlatePixels() throws {
