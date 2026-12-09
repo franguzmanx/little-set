@@ -3608,6 +3608,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Product window: ⌘ shortcuts belong to the menus, and keys typed in Settings stay there. The bench keys act on the main window.
             if productUI, e.modifierFlags.contains(.command) || e.window !== self.window { return e }
             let code = e.keyCode
+            // Product window: ← → change rooms, round at the ends; Escape closes the `···` menu, then the room strip (RoomsUI.swift).
+            if productUI, let model = uiModel, e.modifierFlags.intersection([.option, .control, .shift]).isEmpty {
+                if code == 123 || code == 124 { if !e.isARepeat { model.stepRoom(code == 123 ? -1 : 1) }; return nil }
+                if code == 53 { return model.escapeKey() ? nil : e }
+            }
             if code == 15, !e.modifierFlags.contains(.command) { if !e.isARepeat { toggleClipRecording(self) }; return nil }      // R: record a test clip, or stop it (Clips.swift)
             if self.engine.stage != nil, !e.modifierFlags.contains(.command) {
                 if e.isARepeat { return nil }

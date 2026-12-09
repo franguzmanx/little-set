@@ -1,7 +1,7 @@
-// The product window, ported from the approved shell mock (experiments/app-ui/shell): the live picture fills the window under a hidden
-// title bar, and Liquid Glass controls float over it: room thumbnails on the left, adjustments, the camera menu and a green on/off button on the right,
-// a notice in a capsule at the top. The middle stays free for the person. Settings (ShellSettings.swift), the menus and the menu bar
-// extra (ShellMenus.swift) use the same model.
+// The product window: the live picture fills the window under a hidden title bar, and the picture is the interface. At rest only the
+// room's name floats at the bottom in a Liquid Glass capsule; the room strip, the arrows, the `···` menu and the live badge are in
+// RoomsUI.swift. Notices sit in a capsule at the top. Settings (ShellSettings.swift), the menus and the menu bar extra
+// (ShellMenus.swift) use the same model.
 //
 // BENCH=1 (or a set without a 3D stage) keeps the development window as it was: status line, calibration map, key hints in the title.
 // SHOT=<png> is the capture mode at the end of this file: no camera, a generated person, one picture of the window, exit.
@@ -73,7 +73,21 @@ extension RoomCatalog {
     var idle = false                          // the pointer has rested (or left the window): the controls fade until it moves
     var cameraAccess: AVAuthorizationStatus = .notDetermined
     var callCamera: VirtualCam.Setup = .notInstalled          // Settings: what the camera extension reports
-    var callCameraLive = false
+    var callCameraLive = false {
+        didSet {
+            guard callCameraLive != oldValue else { return }
+            if callCameraLive { liveAppName = LiveBadge.currentAppName() }
+            perform(ui.setCallLive(callCameraLive))            // a call never sees a preview (RoomsUI.swift)
+        }
+    }
+    var liveAppName: String?                                  // "Live in <app>": a known call app, or nil for "Live"
+    /// The rooms interface: strip, preview, menu (RoomsUI.swift).
+    private(set) var ui: RoomsUIState
+    /// The room the engine shows now: the kept room, or a preview.
+    private(set) var shownRoomID: String
+    /// The room change's focus pull is under way (RoomsUI.swift FocusPull).
+    private(set) var focusPulling = false
+    @ObservationIgnored private var pendingLoad: (room: RoomInfo, commit: Bool)?
     var callCameraUsedOnce = false
     var callHintDismissed = false
     var openAtLoginEnabled = false
@@ -89,8 +103,7 @@ extension RoomCatalog {
     var mirrorPreview: Bool { didSet { guard mirrorPreview != oldValue else { return }; defaults.set(mirrorPreview, forKey: Self.mirrorPreviewKey); onMirrorPreviewChange?(mirrorPreview) } }
     private(set) var roomID: String
     private(set) var loadingRoom = false
-    private(set) var loadingRoomID: String?   // the tile that shows progress
-    @ObservationIgnored private var queuedRoom: RoomInfo?     // picked while another room loads: it loads next
+    private(set) var loadingRoomID: String?   // the tile that shows progress (a kept room, not a preview)
     var room: RoomInfo? { rooms.first { $0.id == roomID } }
     private(set) var rooms: [RoomInfo]
     private(set) var roomPictures: [String: NSImage]
@@ -104,11 +117,13 @@ extension RoomCatalog {
 
     init(engine: Engine?, setDir: String, defaults: UserDefaults = .standard) {
         self.engine = engine; self.defaults = defaults
-        roomID = RoomCatalog.id(for: URL(fileURLWithPath: setDir))
+        let startID = RoomCatalog.id(for: URL(fileURLWithPath: setDir))
+        roomID = startID; shownRoomID = startID
         rooms = installedRooms + RoomCatalog.comingSoon(excluding: installedRooms)
         roomPictures = Dictionary(uniqueKeysWithValues: installedRooms.compactMap { room in
             RoomCatalog.picture(for: room).map { (room.id, $0) }
         })
+        ui = RoomsUIState(rooms: installedRooms.filter(\.available).map(\.id), committed: startID)
         showInMenuBar = defaults.object(forKey: "showInMenuBar") as? Bool ?? true
         mirrorPreview = defaults.object(forKey: Self.mirrorPreviewKey) as? Bool ?? true
         hidePeopleBehind = defaults.object(forKey: Engine.hideOthersKey) as? Bool ?? true
@@ -130,6 +145,7 @@ extension RoomCatalog {
         guard !UIShot.active else { return }
         let apps = VirtualCam.currentStaleCallApps(defaults: defaults)
         if apps != staleCallApps { staleCallApps = apps }
+        if callCameraLive { let name = LiveBadge.currentAppName(); if name != liveAppName { liveAppName = name } }
         let activatedAt = defaults.double(forKey: VirtualCam.extensionActivatedAtKey)
         let dismissedAt = defaults.double(forKey: Self.staleHintDismissedAtKey)
         staleHintDismissed = apps.isEmpty ? false : (activatedAt > 0 && dismissedAt >= activatedAt)
@@ -154,6 +170,17 @@ extension RoomCatalog {
         roomPictures = Dictionary(uniqueKeysWithValues: found.compactMap { room in
             RoomCatalog.picture(for: room).map { (room.id, $0) }
         })
+        perform(ui.setRooms(found.filter(\.available).map(\.id)))
+    }
+
+    /// Interface capture only (ShellShot.swift): rooms and pictures given by hand, the strip and menu open or closed, the focus pull held.
+    func setForShot(rooms list: [RoomInfo], pictures: [String: NSImage], committed: String, stripOpen: Bool, menuOpen: Bool, pulling: Bool = false) {
+        guard UIShot.active else { return }
+        focusPulling = pulling
+        rooms = list; roomPictures = pictures; roomID = committed; shownRoomID = committed
+        ui = RoomsUIState(rooms: list.filter(\.available).map(\.id), committed: committed)
+        if stripOpen { _ = ui.togglePill() }
+        if menuOpen { _ = ui.toggleMenu() }
     }
 
     func openUserRoomsFolder() {
@@ -163,29 +190,99 @@ extension RoomCatalog {
         NSWorkspace.shared.open(folder)
     }
 
+    /// The owner chose a room (strip, arrows, keys, Room menu, menu bar extra): load it and remember it.
     func pickRoom(_ room: RoomInfo) {
-        guard !readOnly, let engine, let directory = room.directory else { return }
+        guard !readOnly, engine != nil, room.directory != nil else { return }
         if !on { setOn(true) }
-        // A room is loading: keep the newest choice and load it next, so no click is lost and nothing is locked.
-        if loadingRoom { queuedRoom = room.id == loadingRoomID ? nil : room; return }
-        guard room.id != roomID else { return }
+        if loadingRoom { queue(room, commit: true); return }
+        guard room.id != roomID || shownRoomID != roomID else { syncCommitted(); return }
         // A test clip names one room in its header and is replayed with that room.
-        guard !ClipUI.shared.recording else { flash(Notice(id: "room-load", symbol: "record.circle", text: L10n.t("notice.stop_clip_for_room"))); return }
-        loadingRoom = true; loadingRoomID = room.id
-        engine.switchRoom(to: directory) { [weak self] loaded in
+        guard !ClipUI.shared.recording else {
+            flash(Notice(id: "room-load", symbol: "record.circle", text: L10n.t("notice.stop_clip_for_room")))
+            syncCommitted(); return
+        }
+        load(room, commit: true)
+    }
+
+    /// Show a room for now (a strip preview, or back to the kept room). Nothing is remembered.
+    private func showRoom(_ id: String) {
+        guard !readOnly, let room = rooms.first(where: { $0.id == id }), room.available else { return }
+        if loadingRoom { queue(room, commit: false); return }
+        guard id != shownRoomID else { return }
+        load(room, commit: false)
+    }
+
+    /// A room is loading: keep the newest request and load it next, so no click is lost and nothing is locked. A kept choice
+    /// is not replaced by a preview queued after it.
+    private func queue(_ room: RoomInfo, commit: Bool) {
+        if let p = pendingLoad, p.commit, !commit { return }
+        pendingLoad = (room, commit)
+    }
+
+    private func load(_ room: RoomInfo, commit: Bool) {
+        guard let engine, let directory = room.directory else { return }
+        loadingRoom = true; loadingRoomID = commit ? room.id : nil
+        let pull = !FocusPull.reduceMotion
+        engine.switchRoom(to: directory, swapDelay: pull ? FocusPull.rise : 0, willSwap: { [weak self] in
+            guard pull else { return }
+            withAnimation(.easeIn(duration: FocusPull.rise)) { self?.focusPulling = true }
+        }) { [weak self] loaded in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.loadingRoom = false; self.loadingRoomID = nil
-                defer { if let next = self.queuedRoom { self.queuedRoom = nil; self.pickRoom(next) } }
+                if self.focusPulling { withAnimation(.easeOut(duration: FocusPull.fall)) { self.focusPulling = false } }
                 if loaded {
-                    self.roomID = room.id
-                    RoomCatalog.remember(room, defaults: self.defaults)
-                    usage.record("room_picked", ["room": room.id])
-                } else {
+                    self.shownRoomID = room.id
+                    if commit {
+                        self.roomID = room.id
+                        RoomCatalog.remember(room, defaults: self.defaults)
+                        usage.record("room_picked", ["room": room.id])
+                    }
+                } else if commit {
                     self.flash(Notice(id: "room-load", symbol: "exclamationmark.circle", text: L10n.f("notice.room_load_failed", room.localizedName)))
+                }
+                if commit { self.syncCommitted() }
+                if let next = self.pendingLoad {
+                    self.pendingLoad = nil
+                    if next.commit { self.pickRoom(next.room) } else { self.showRoom(next.room.id) }
+                } else if self.shownRoomID != self.ui.shown {
+                    self.showRoom(self.ui.shown)      // the pointer left the strip while this room loaded
                 }
             }
         }
+    }
+
+    /// The strip's kept room follows the room really kept (a failed or refused load leaves the old one).
+    private func syncCommitted() {
+        if !loadingRoom, ui.committed != roomID, pendingLoad == nil { ui.committed = roomID }
+    }
+
+    /// Carry out what the rooms interface asks for.
+    private func perform(_ action: RoomsUIState.Action?) {
+        switch action {
+        case .show(let id)?: showRoom(id)
+        case .commit(let id)?: if let room = rooms.first(where: { $0.id == id }) { pickRoom(room) }
+        case nil: break
+        }
+    }
+
+    // Events from the rooms interface (RoomsUI.swift) and the keys (main.swift).
+    func togglePill() { perform(ui.togglePill()) }
+    func toggleMenu() { perform(ui.toggleMenu()) }
+    func closeMenu() { ui.closeMenu() }
+    func leaveStrip() { perform(ui.endPreview()) }
+    func selectRoom(_ id: String) { perform(ui.select(id)) }
+    func stepRoom(_ delta: Int) { perform(ui.step(delta)) }
+    func dismissFloating() { perform(ui.dismissAll()) }
+    /// A preview needs the room on, no test clip recording, and no call (RoomsUIState checks the call).
+    func hoverTile(_ id: String) {
+        perform(ui.hover(id, allowed: on && !ClipUI.shared.recording && !readOnly))
+    }
+    /// Escape: true when it closed something.
+    func escapeKey() -> Bool {
+        let r = ui.escape()
+        perform(r.action)
+        return r.handled
     }
 
     var currentCamera: CameraChoice? { cameras.first { $0.id == current } }
@@ -417,7 +514,9 @@ struct MainOverlay: View {
 
     var body: some View {
         ZStack {
-            if model.controlsVisible && !model.idle { MainControls().transition(.opacity) }
+            FocusPullSheet().padding(-16)              // the room change, over the picture and under every control
+            // Not padded: the strip, the arrows and `···` measure themselves from the window's edges (RoomsUI.swift).
+            RoomsChrome().padding(-16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The notices lie over the top of the picture and take no height from the controls.
@@ -444,9 +543,8 @@ struct MainOverlay: View {
             .padding(.horizontal, 68)
         }
         .animation(.easeOut(duration: 0.25), value: model.idle)
-        .overlay(alignment: .topTrailing) { RecordingPill(compact: model.notice != nil) }      // while a test clip is recorded (Clips.swift)
         .padding(16)
-        .background { PictureDrag() }                  // behind the controls: a drag on the picture itself moves it
+        .background { PictureDrag() }                  // behind the controls: a drag on the picture moves it, a click closes the strip and menu
         .ignoresSafeArea()                             // the picture and the controls run under the title bar
     }
 }
@@ -460,6 +558,7 @@ struct PictureDrag: View {
         GeometryReader { box in
             Color.clear.contentShape(.rect)
                 .pointerStyle(model.zoom > 1 ? .grabIdle : .default)
+                .onTapGesture { model.dismissFloating() }
                 .gesture(DragGesture(minimumDistance: 2)
                     .onChanged { drag in
                         move(drag.translation, in: box.size, ended: false)
@@ -617,14 +716,14 @@ struct CallsNotice: View {
                          button: L10n.t("notice.login_enable"),
                          action: { model.enableOpenAtLogin() },
                          onDismiss: { model.dismissLoginOffer() })
-        } else if model.callCamera == .ready, AppAccount.shared.mayUseCallCamera,
+        } else if model.callCamera == .ready, AppAccount.shared.mayUseCallCamera, !model.callCameraLive,
                   model.notice == nil, model.controlsVisible, !model.idle {
+            // Ready, on hover. While a call gets the picture the "Live in <app>" badge says so instead (RoomsUI.swift).
             HStack(spacing: 7) {
                 Circle()
-                    .fill(model.callCameraLive ? Color.green : Color.green.opacity(0.85))
+                    .fill(Color.green.opacity(0.85))
                     .frame(width: 7, height: 7)
-                    .shadow(color: model.callCameraLive ? Color.green.opacity(0.55) : .clear, radius: 4)
-                Text(L10n.t(model.callCameraLive ? "notice.calls_live_pill" : "notice.calls_ready_pill"))
+                Text(L10n.t("notice.calls_ready_pill"))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary.opacity(0.88))
             }
@@ -683,15 +782,17 @@ final class PointerWatch: NSView {
     override func mouseExited(with e: NSEvent) { model?.pointerLeft() }
     private func report(_ e: NSEvent) {
         let p = convert(e.locationInWindow, from: nil)
-        let bottom = p.y < 100
-        let leftZoom = p.x < 92 && abs(p.y - bounds.height / 2) < 110
-        let topRightSettings = p.x > bounds.width - 240 && p.y > bounds.height - 84
+        // Where the rooms interface sits (RoomsUI.swift): the capsule and strip at the bottom, the arrows at the sides, `···` top right.
+        let open = model?.ui.stripOpen == true
+        let bottom = p.y < (open ? RoomsChrome.stripHeight(for: bounds.size) + 64 : 60)
+        let arrows = (p.x < 64 || p.x > bounds.width - 64) && abs(p.y - bounds.height / 2) < 40
+        let topRight = p.x > bounds.width - 240 && p.y > bounds.height - 84
         let topCenterNotice = p.y > bounds.height - 96 && abs(p.x - bounds.width / 2) < 280
-        model?.pointerMoved(overControls: bottom || leftZoom || topRightSettings || topCenterNotice)
+        model?.pointerMoved(overControls: bottom || arrows || topRight || topCenterNotice)
     }
 }
 
-/// Sleek Liquid Glass badge shown next to Settings when Sparkle finds a verified newer version.
+/// Sleek Liquid Glass badge shown next to `···` when Sparkle finds a verified newer version.
 struct UpdateAvailablePill: View {
     @State private var hovered = false
 
@@ -721,312 +822,6 @@ struct UpdateAvailablePill: View {
             .help(L10n.f("ui.update_available_help", version))
             .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
-    }
-}
-
-/// Glass controls over the picture. One GlassEffectContainer, so the glass shapes sample and blend as one family.
-struct MainControls: View {
-    @Environment(AppUIModel.self) private var model
-    @ObservedObject private var clip = ClipUI.shared
-    @State private var hoveredTileLabel: String?
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        let tileCount = model.rooms.count + 1
-        let roomListWidth = CGFloat(max(0, tileCount * 80 - 8))
-        GeometryReader { box in
-            let compact = box.size.width < 760
-            GlassEffectContainer(spacing: 12) {
-                ZStack {
-                    // Top-right: Update pill (when available) + Settings gear (hidden while dev clip recording pill occupies top-right).
-                    if !clip.recording {
-                        HStack(spacing: 10) {
-                            UpdateAvailablePill()
-                            SettingsButton()
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    }
-
-                    // Left edge: slim vertical Zoom capsule.
-                    ZoomControl()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-
-                    // Bottom center: Off tile + installed rooms in one centered Liquid Glass tray.
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 8) {
-                            OffTile(selected: !model.on) {
-                                model.setOn(false)
-                            }
-                            .onHover { inside in
-                                let label = L10n.t("ui.off_tip")
-                                if inside { hoveredTileLabel = label } else if hoveredTileLabel == label { hoveredTileLabel = nil }
-                            }
-                            ForEach(model.rooms) { room in
-                                let label = room.available ? room.localizedName : L10n.f("ui.coming_soon_label", room.localizedName)
-                                RoomTile(room: room, picture: model.roomPictures[room.id], selected: model.on && room.id == model.roomID,
-                                         loading: room.id == model.loadingRoomID) {
-                                    model.pickRoom(room)
-                                }
-                                .onHover { inside in
-                                    if inside { hoveredTileLabel = label } else if hoveredTileLabel == label { hoveredTileLabel = nil }
-                                }
-                            }
-                        }
-                    }
-                    .scrollIndicators(.hidden)
-                    .frame(idealWidth: roomListWidth, maxWidth: min(roomListWidth, max(160, box.size.width - (compact ? 140 : 340))))
-                    .frame(height: 45)
-                    .padding(6)
-                    .glassEffect(.overPicture, in: .rect(cornerRadius: 11, style: .continuous))     // 11 = tile radius 5 + padding 6: concentric
-                    // The scroll view clips its tiles, so the hovered tile's name is drawn over the tray.
-                    .barTip(hoveredTileLabel ?? "", edge: .top, shown: hoveredTileLabel != nil)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .zIndex(hoveredTileLabel != nil ? 3 : 1)
-
-                    // Bottom corners: Camera left, Only Me / Everyone right (above tray so tooltips never clip behind it).
-                    HStack(alignment: .bottom, spacing: 12) {
-                        CameraPickerMenu(compact: compact)
-                        Spacer(minLength: 0)
-                        PeopleButton(compact: compact)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .zIndex(2)
-                }
-            }
-        }
-    }
-}
-
-/// Top-right circular Settings button using the same Liquid Glass family.
-struct SettingsButton: View {
-    @Environment(AppUIModel.self) private var model
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        Button { SettingsWindow.show(model: model) } label: {
-            Image(systemName: "gearshape")
-                .font(.body.weight(.medium))
-                .frame(width: 24, height: 24)
-        }
-        .buttonBorderShape(.circle)
-        .controlSize(.extraLarge)
-        .buttonStyle(.glass)
-        .accessibilityLabel(L10n.t("settings.title"))
-        .barTip(L10n.t("settings.title"), edge: .leading)
-    }
-}
-
-/// A name for a control, shown at once beside it while the pointer rests there. The system tooltip waits about two seconds and
-/// did not show over the live picture.
-struct BarTip: ViewModifier {
-    let text: String, edge: Alignment
-    var forced: Bool? = nil
-    @State private var hovering = false
-    @State private var shown = false
-
-    func body(content: Content) -> some View {
-        let visible = forced ?? (shown || UIShot.env["UI_TIPS"] == "1")
-        content
-            .onHover { hovering = $0; if !$0 { shown = false } }
-            .task(id: hovering) {
-                guard hovering else { return }
-                try? await Task.sleep(for: .milliseconds(350))
-                if !Task.isCancelled { shown = true }
-            }
-            // A point on the control's edge; the label hangs from it on the far side, 8 points away.
-            .overlay(alignment: edge) {
-                Color.clear.frame(width: 0, height: 0).overlay(alignment: away) {
-                    if visible, !text.isEmpty {
-                        Text(text).font(.callout.weight(.medium)).lineLimit(1).fixedSize()
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(.regularMaterial, in: .capsule)
-                            .padding(edge == .leading ? .trailing : (edge == .trailing ? .leading : .bottom),
-                                     (edge == .topLeading || edge == .topTrailing) ? 14 : 8)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-            }
-            .zIndex(visible ? 20 : 0)
-    }
-
-    private var away: Alignment {
-        switch edge {
-        case .leading: .trailing
-        case .trailing: .leading
-        case .topLeading: .bottomLeading
-        case .topTrailing: .bottomTrailing
-        default: .bottom
-        }
-    }
-}
-
-extension View {
-    /// edge: .top above the control, .topLeading and .topTrailing above it and flush with that side, .leading to its left.
-    func barTip(_ text: String, edge: Alignment = .top, shown: Bool? = nil) -> some View {
-        modifier(BarTip(text: text, edge: edge, forced: shown.map { $0 || UIShot.env["UI_TIPS"] == "1" && !text.isEmpty }))
-    }
-}
-
-/// Zoom, on the left edge: plus, the value, minus. A click on the value goes back to 1x.
-struct ZoomControl: View {
-    @Environment(AppUIModel.self) private var model
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        let value = model.zoom.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).precision(.fractionLength(1...2)))
-        let low = model.zoom <= ManualZoom.range.lowerBound, high = model.zoom >= ManualZoom.range.upperBound
-        let noCamera = model.engineCamera.isEmpty
-        VStack(spacing: 0) {
-            Button { model.setZoom(model.zoom + ManualZoom.step) } label: {
-                Image(systemName: "plus").frame(width: 44, height: 44).contentShape(.rect)
-            }
-            .disabled(high).accessibilityLabel(L10n.t("ui.zoom_in")).barTip(noCamera ? L10n.t("ui.zoom_needs_camera") : L10n.t("ui.zoom_in"), edge: .trailing)
-            Button { model.setZoom(1) } label: {
-                Text("\(value)×").font(.callout.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                    .frame(width: 44, height: 36).contentShape(.rect)
-            }
-            .accessibilityLabel(L10n.f("ui.zoom_accessibility", value)).barTip(noCamera ? L10n.t("ui.zoom_needs_camera") : L10n.t("ui.reset_zoom"), edge: .trailing)
-            Button { model.setZoom(model.zoom - ManualZoom.step) } label: {
-                Image(systemName: "minus").frame(width: 44, height: 44).contentShape(.rect)
-            }
-            .disabled(low).accessibilityLabel(L10n.t("ui.zoom_out")).barTip(noCamera ? L10n.t("ui.zoom_needs_camera") : L10n.t("ui.zoom_out"), edge: .trailing)
-        }
-        .font(.body.weight(.medium))
-        .buttonStyle(.plain)
-        .padding(.vertical, 4)
-        .glassEffect(.overPicture.interactive(), in: .capsule)
-        .disabled(model.engineCamera.isEmpty)
-    }
-}
-
-/// Who is in the picture: only the presenter, or everyone the camera sees. The button names the state it shows now.
-struct PeopleButton: View {
-    @Environment(AppUIModel.self) private var model
-    var compact = false
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        let onlyMe = model.hidePeopleBehind
-        let title = L10n.t(onlyMe ? "ui.only_me" : "ui.everyone")
-        let icon = onlyMe ? "person.fill" : "person.2.fill"
-        Button { model.hidePeopleBehind.toggle() } label: {
-            Group {
-                if compact {
-                    Image(systemName: icon).frame(width: 24, height: 24)
-                } else {
-                    Label(title, systemImage: icon).frame(height: 20)
-                }
-            }
-            .font(.body.weight(.medium))
-        }
-        .buttonBorderShape(compact ? .circle : .capsule)
-        .controlSize(.extraLarge)
-        .buttonStyle(.glass)
-        .accessibilityLabel(L10n.t("ui.people_accessibility"))
-        .accessibilityValue(title)
-        .barTip(L10n.t(onlyMe ? "ui.people_tip_only_me" : "ui.people_tip_everyone"), edge: .topTrailing)
-    }
-}
-
-/// The camera menu: the cameras connected now, the chosen one checked.
-struct CameraPickerMenu: View {
-    @Environment(AppUIModel.self) private var model
-    var compact = false
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        let cur = model.currentCamera
-        Menu {
-            Picker(L10n.t("ui.camera"), selection: Binding(get: { model.current }, set: { model.pick($0) })) {
-                ForEach(model.cameras) { Label($0.name, systemImage: $0.symbol).tag($0.id) }
-            }
-            .pickerStyle(.inline)
-        } label: {
-            HStack(spacing: compact ? 5 : 8) {
-                if compact {
-                    Image(systemName: cur?.symbol ?? "video.slash")
-                } else {
-                    Label(cur?.name ?? L10n.t("ui.no_camera"), systemImage: cur?.symbol ?? "video.slash")
-                        .lineLimit(1).truncationMode(.tail).frame(maxWidth: 185)
-                }
-                Image(systemName: "chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            .font(.body.weight(.medium))
-            .padding(.horizontal, compact ? 13 : 16).frame(height: 44)
-            .contentShape(.capsule)
-            .glassEffect(.overPicture.interactive(), in: .capsule)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(model.cameras.isEmpty)
-        .barTip(cur?.name ?? L10n.t("ui.camera"), edge: .topLeading)
-    }
-}
-
-/// First tile in the room tray: turns the virtual room off to show the real camera background.
-struct OffTile: View {
-    let selected: Bool
-    let pick: () -> Void
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
-        Button(action: pick) {
-            VStack(spacing: 2) {
-                Image(systemName: "nosign").font(.callout.weight(.medium))
-                Text(L10n.t("ui.off")).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-            }
-            .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.75))
-            .frame(width: 72, height: 45)
-            .background(Color.primary.opacity(selected ? 0.14 : 0.08))
-            .clipShape(shape)
-            .overlay { shape.strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.15), lineWidth: selected ? 2.5 : 0.5) }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L10n.t("menu.turn_room_off"))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-/// A room in the main window. Installed: its picture, a bright ring when chosen. Coming soon: its name and "Coming soon" on a plain
-/// tile, not clickable.
-struct RoomTile: View {
-    let room: RoomInfo, picture: NSImage?, selected: Bool
-    var loading = false
-    let pick: () -> Void
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
-        let title = room.localizedName
-        Button(action: pick) {
-            Group {
-                if room.available {
-                    if let picture { Image(nsImage: picture).resizable().aspectRatio(contentMode: .fill) }
-                    else { Rectangle().fill(.gray.gradient) }
-                } else {
-                    VStack(spacing: 0) {
-                        Text(title).font(.caption2.weight(.semibold))
-                        Text(L10n.t("ui.coming_soon")).font(.caption2)
-                    }
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .foregroundStyle(Color.helpText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.primary.opacity(0.07))
-                }
-            }
-            .frame(width: 72, height: 45)          // 45 high: a full-size target
-            .overlay { if loading { ZStack { Color.black.opacity(0.35); ProgressView().controlSize(.small).tint(.white) } } }
-            .clipShape(shape)
-            .overlay { shape.strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.15), lineWidth: selected ? 2.5 : 0.5) }
-        }
-        .buttonStyle(.plain)
-        .disabled(!room.available)
-        .accessibilityLabel(room.available ? title : L10n.f("ui.coming_soon_label", title))
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
