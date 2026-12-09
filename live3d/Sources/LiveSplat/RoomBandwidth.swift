@@ -212,13 +212,29 @@ enum RoomBandwidth {
 
         func target(camera: Reading) -> (blur: Double, detail: Double, amplitude: Double)? {
             guard var previous = points.first else { return nil }
-            var a = previous.match(noise: camera.noise)
+            // In a high-contrast room both bands may be strong but their ratio
+            // unremarkable. Also match the absolute fine-band energy on edges.
+            func response(_ point: Point) -> (sharp: Double, fine: Double, amplitude: Double) {
+                let fit = point.match(noise: camera.noise)
+                let fine = camera.midEdgeEnergy > 0 ? point.bare.sharp * point.bare.midEdgeEnergy / camera.midEdgeEnergy : 0
+                // Contrast differs between a face and a bookshelf. Absolute energy
+                // can resolve a tie inside the match band, but must never drive
+                // normalized bandwidth below the bottom of that band.
+                return (fit.sharp, min(fine, fit.sharp / 0.985), fit.amplitude)
+            }
+            var a = response(previous)
             var closest = (point: previous, response: a)
             for point in points.dropFirst() {
-                let b = point.match(noise: camera.noise)
-                if abs(b.sharp-camera.sharp) < abs(closest.response.sharp-camera.sharp) { closest = (point,b) }
-                if camera.sharp >= b.sharp && a.sharp > b.sharp {
-                    let share = min(1, max(0, (a.sharp-camera.sharp)/(a.sharp-b.sharp)))
+                let b = response(point)
+                let next = max(b.sharp, b.fine)
+                let best = max(closest.response.sharp, closest.response.fine)
+                if abs(next-camera.sharp) < abs(best-camera.sharp) { closest = (point,b) }
+                if camera.sharp >= next && max(a.sharp, a.fine) > next {
+                    func crossing(_ start: Double, _ end: Double) -> Double {
+                        guard start > camera.sharp, start > end else { return 0 }
+                        return min(1, (start-camera.sharp)/(start-end))
+                    }
+                    let share = max(crossing(a.sharp,b.sharp), crossing(a.fine,b.fine))
                     func mix(_ x: Double, _ y: Double) -> Double { x + share*(y-x) }
                     return (mix(previous.blur, point.blur), mix(previous.detail, point.detail), mix(a.amplitude,b.amplitude))
                 }
@@ -258,7 +274,8 @@ enum RoomBandwidth {
                 return min(middle + band, max(middle - band, held))
             }
             median = Reading(sharp: center(recentSamples.map(\.sharp), held: median?.sharp, tolerance: 0.025),
-                             noise: center(recentSamples.map(\.noise), held: median?.noise, tolerance: 0.06))
+                             noise: center(recentSamples.map(\.noise), held: median?.noise, tolerance: 0.06),
+                             midEdgeEnergy: center(recentSamples.map(\.midEdgeEnergy), held: median?.midEdgeEnergy, tolerance: 0.025))
         }
     }
 
@@ -280,16 +297,16 @@ enum RoomBandwidth {
         mutating func aim(reference: Reference, applied: Double, appliedGrain: Double, roomChanged: Bool = false) {
             guard let median = camera.median, var target = reference.target(camera: median) else { return }
             if target.detail > 0, let range = camera.sharpRange,
-               let confirmed = reference.target(camera: .init(sharp: max(0.90*median.sharp, range.lowerBound), noise: median.noise)) {
+               let confirmed = reference.target(camera: .init(sharp: max(0.90*median.sharp, range.lowerBound), noise: median.noise, midEdgeEnergy: median.midEdgeEnergy)) {
                 target = confirmed
-            } else if target.detail == 0, let range = camera.sharpRange {
+            } else if target.detail == 0, median.midEdgeEnergy == 0, let range = camera.sharpRange {
                 // During initial focus a narrow spread is measurement scatter.
                 // A broad spread is evidence of edges lost to movement.
                 let spread = (range.upperBound - range.lowerBound)/median.sharp
                 let certainty = roomChanged ? 1 : min(1, max(0,(spread - 0.05)/0.15))
                 let resolved = max(median.sharp, min(range.upperBound, 1.20*median.sharp))
                 let sharp = median.sharp + certainty*(resolved-median.sharp)
-                if let optical = reference.target(camera: .init(sharp: sharp, noise: median.noise)) {
+                if let optical = reference.target(camera: .init(sharp: sharp, noise: median.noise, midEdgeEnergy: median.midEdgeEnergy)) {
                     target.blur = optical.blur
                     if let plate = reference.neutral(at: target.blur, noise: median.noise) {
                         target.amplitude = plate.amplitude

@@ -6,6 +6,7 @@ struct RoomFinish {
     let image: CIImage
     let token: CIImage?
     let atlas: CameraGrain.Atlas
+    var shadow: RoomRealism.Shadow? = nil
     let curve: SIMD4<Float>
     let gain: Float
     let balance: SIMD3<Float>
@@ -62,6 +63,8 @@ final class MetalRoomOutput {
     private var viewCubeID: ObjectIdentifier?
     private var viewCubeTex: MTLTexture?
     private let dummyCube: MTLTexture
+    private let scalarSpace = CGColorSpace(name: CGColorSpace.extendedLinearGray)!
+    private let shadowField, receiverDepth: MTLTexture
     private let clearTex: MTLTexture
     private let atlases: [MTLTexture]
     private var cachedAtlases: [CIImage?] = [nil, nil]
@@ -125,9 +128,13 @@ final class MetalRoomOutput {
             return texture(.rgba16Float, display ? width : sensorWidth, display ? height : sensorHeight)
         }
         guard inputs.count == 5,
+              let field = texture(.r16Float, (width+7)/8, (height+7)/8),
+              let depth = texture(.r16Float, width, height),
               let graded = texture(.rgba16Float, width, height),
               let ridge = texture(.rg16Float, sensorWidth, sensorHeight),
               let subject = texture(.rgba16Float, sensorWidth, sensorHeight) else { return nil }
+        shadowField = field
+        receiverDepth = depth
         gradedRoom = graded
         lines = ridge
         self.subject = subject
@@ -210,6 +217,7 @@ final class MetalRoomOutput {
 
     func submit(_ inFrame: BoundaryInputs, into pb: CVPixelBuffer,
                 existingCommandBuffer: MTLCommandBuffer? = nil,
+                gpuTime: ((Double) -> Void)? = nil,
                 completed: @escaping (Bool, CIImage?) -> Void) -> Bool {
         var cv: CVMetalTexture?
         guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, width, height, 0, &cv) == kCVReturnSuccess,
@@ -293,12 +301,20 @@ final class MetalRoomOutput {
                 context.render(im, to: atlases[i], commandBuffer: cb, bounds: im.extent, colorSpace: linearSpace)
                 cachedAtlases[i] = im
             }
+            if let shadow = f.shadow {
+                context.render(shadow.field, to: shadowField, commandBuffer: cb, bounds: shadow.field.extent, colorSpace: scalarSpace)
+                roomArgs[6].z = 1
+                roomArgs[6].w = Float(shadow.subject)
+            }
             if f.token == nil || cachedRoom !== f.token {
+                if let shadow = f.shadow {
+                    context.render(shadow.depth, to: receiverDepth, commandBuffer: cb, bounds: display, colorSpace: scalarSpace)
+                }
                 context.render(f.image, to: inputs[0], commandBuffer: cb, bounds: display, colorSpace: linearSpace)
                 cachedRoom = f.token
                 cachedGradeKey = nil
             }
-            if let token = f.token {
+            if let token = f.token, f.shadow == nil {
                 let gKey = GradeKey(token: ObjectIdentifier(token), viewMode: f.view.code, cubeID: cubeID,
                                     curve: f.curve, gain: f.gain, balance: f.balance,
                                     tone: f.tone, vignette: f.atlas.vignette)
@@ -346,7 +362,7 @@ final class MetalRoomOutput {
 
         roomArgs.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 9) }
         if needsGrade {
-            e.setTextures([inputs[0], activeCube, gradedRoom], range: 0..<3)
+            e.setTextures([inputs[0], activeCube, gradedRoom, shadowField, receiverDepth], range: 0..<5)
             kernel("gradeRoom")
             e.dispatchThreads(MTLSize(width: width, height: height, depth: 1), threadsPerThreadgroup: block)
             e.memoryBarrier(resources: [gradedRoom])
@@ -459,6 +475,7 @@ final class MetalRoomOutput {
         cb.addCompletedHandler { buffer in
             withExtendedLifetime((cv, pb, maskKeep, camKeep, camPBKeep, inFrame, previousWall, updated)) {
                 let image = updated.map { CIImage(cvPixelBuffer: $0.0, options: [.colorSpace: linearSpace]).oriented(.downMirrored) }
+                if buffer.status == .completed { gpuTime?((buffer.gpuEndTime - buffer.gpuStartTime) * 1000) }
                 completed(buffer.status == .completed, image)
             }
         }

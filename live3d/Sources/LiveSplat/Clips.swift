@@ -647,6 +647,8 @@ func runClip() -> Never {
     var trimAtProbe = [String: Double]()
     var fixtureLevelsAtProbe = [String: [String: Double]]()
     var materialViews = [String: CIImage]()
+    var gpuTimes = [Double]()
+    if opt["gpuTrace"] == "1" { engine.onReplayGPU = { gpuTimes.append($0) } }
     var opticsTrace = [[String: Any]]()
     if opt["opticsTrace"] == "1" {
         engine.onReplayOptics = { stage, time in
@@ -912,6 +914,7 @@ func runClip() -> Never {
                    "calibration_at_end": ["dist": jn(c.dist), "tilt": jn(c.tilt), "side": jn(c.side), "mirrored": c.mirrored, "setTilt": jn(st.tiltNow), "fw": jn(c.fw)] as [String: Any],
                    "calibration_live_at_start": side?["calibration"] ?? NSNull()]
         }
+        if !gpuTimes.isEmpty { res["metal_gpu_ms"] = gpuTimes }
         if !opticsTrace.isEmpty { res["opticsTrace"] = opticsTrace }
         let js = (try? JSONSerialization.data(withJSONObject: res, options: [.prettyPrinted, .sortedKeys])) ?? Data()
         try? js.write(to: outURL.appendingPathComponent("replay.json"))

@@ -531,12 +531,21 @@ extension Stage {
             if s.dirty || decisionDue || s.targetRecipe == nil || openingKey {
                 let elapsed = s.lastDecision.map { time - $0 } ?? 0
                 let seen = decide(at: time)
+                exteriorDaylight = realism.clock && s.forced == nil ? RoomRealism.daylight(seen.sunAlt) : 0
                 s.updateDirection(seen: seen, elapsed: elapsed, mean: mean, col: col)
             }
             if let recipe = s.targetRecipe {
                 for f in s.fixtures {
                     target[f.at] = recipe.level[f.at]
                     if recipe.level[f.at] > 0 { s.mWant[f.at] = recipe.mired[f.at] }
+                }
+                if !s.lampOff, exteriorDaylight > 0, let k = s.test["STATE_K"] ?? s.roomK, (1800...10000).contains(k),
+                   let lux = s.test["STATE_LUX"] ?? s.lux,
+                   let lamp = s.fixtures.first(where: { $0.name == "lamp" }) {
+                    let indoor = exteriorDaylight * min(1, max(0, (180 - lux) / 150))
+                    let i = lamp.at
+                    target[i] = max(target[i], 0.32 * indoor * (s.states["night"]?.level[i] ?? 0))
+                    s.mWant[i] += indoor * (1e6 / k - s.mWant[i])
                 }
                 s.camWant = recipe.cam
             }
@@ -682,6 +691,11 @@ extension Stage {
                 else { ims.append(blank); ws.append(zero) }
             }
             sm = k.apply(extent: big, arguments: [sm] + ims + ws) ?? sm
+        }
+        if !front, exteriorDaylight > 0, let day = sx.states["day"],
+           let window = sx.fixtures.first(where: { $0.name == "window" }) {
+            let missing = max(0, 1.10 * day.level[window.at] * exteriorDaylight - w[window.at])
+            sm = RoomRealism.window(sm, plate: bg[window.at], missing: missing * expo)
         }
         return sm
     }

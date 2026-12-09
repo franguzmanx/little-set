@@ -38,9 +38,9 @@ struct CameraExposure {
                 ?? positive(d?["ISOSpeed"]) ?? positive(d?["ISO"])
         }
         values["iso"] = iso(exif) ?? iso(vendor)
-        guard diagnostics else { return }
         values["exposureSeconds"] = positive(exif?[kCGImagePropertyExifExposureTime])
             ?? positive(vendor?["ExposureTime"])
+        guard diagnostics else { return }
         values["fNumber"] = positive(exif?[kCGImagePropertyExifFNumber]) ?? positive(vendor?["FNumber"])
     }
 
