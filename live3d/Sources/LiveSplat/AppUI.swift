@@ -52,6 +52,12 @@ extension RoomCatalog {
 
 // MARK: Model
 
+protocol RoomSwitching {
+    func switchRoom(to directory: URL, swapDelay: TimeInterval, willSwap: (() -> Void)?, completion: @escaping (Bool) -> Void)
+}
+
+extension Engine: RoomSwitching {}
+
 /// What the window, Settings, the menus and the menu bar extra show. Lives on the main thread; the engine is asked and told on its
 /// own queue. engine is nil in the interface capture (ShellShot.swift), which sets its values by hand.
 @Observable final class AppUIModel {
@@ -115,7 +121,34 @@ extension RoomCatalog {
     @ObservationIgnored var recordClip: (() -> Void)?        // the stop button and the menu bar extra: the same action as the R key
     @ObservationIgnored private var idleTimer: Timer?
 
-    init(engine: Engine?, setDir: String, defaults: UserDefaults = .standard) {
+    enum Composer: Equatable {
+        case create, edit(RoomInfo)
+        var editing: Bool { if case .edit = self { return true }; return false }
+    }
+    enum CreationStatus: Equatable {
+        case idle, countdown(Int), working(editing: Bool, fraction: Double?), ready(String)
+    }
+    var composer: Composer?
+    var creationStatus: CreationStatus = .idle
+    var creationNotice: String?
+    let credits: RoomCreationStore
+    @ObservationIgnored let maker: any RoomMaker
+    @ObservationIgnored var takeRoomPhoto: (() async throws -> Data)?
+    @ObservationIgnored let ownedRoot: URL
+    @ObservationIgnored private let roomSwitcher: (any RoomSwitching)?
+    @ObservationIgnored private let readCatalog: () -> [RoomInfo]
+    @ObservationIgnored private var creationTask: Task<Void, Never>?
+
+    init(engine: Engine?, setDir: String, defaults: UserDefaults = .standard,
+         maker: any RoomMaker = defaultRoomMaker, ownedRoot: URL = userRooms,
+         readCatalog: @escaping () -> [RoomInfo] = discoverInstalledRooms, roomSwitcher: (any RoomSwitching)? = nil) {
+        self.roomSwitcher = roomSwitcher ?? engine
+        if let engine { takeRoomPhoto = { try await engine.roomCameraPhoto.take() } }
+        self.maker = maker
+        self.ownedRoot = ownedRoot
+        self.readCatalog = readCatalog
+        credits = RoomCreationStore(defaults: defaults)
+        let installedRooms = readCatalog()
         self.engine = engine; self.defaults = defaults
         let startID = RoomCatalog.id(for: URL(fileURLWithPath: setDir))
         roomID = startID; shownRoomID = startID
@@ -165,11 +198,15 @@ extension RoomCatalog {
 
     func reloadRooms() {
         guard !readOnly else { return }
-        let found = discoverInstalledRooms()
-        rooms = found + RoomCatalog.comingSoon(excluding: found)
-        roomPictures = Dictionary(uniqueKeysWithValues: found.compactMap { room in
+        let found = readCatalog()
+        applyCatalog(found, pictures: Dictionary(uniqueKeysWithValues: found.compactMap { room in
             RoomCatalog.picture(for: room).map { (room.id, $0) }
-        })
+        }))
+    }
+
+    private func applyCatalog(_ found: [RoomInfo], pictures: [String: NSImage]) {
+        rooms = found + RoomCatalog.comingSoon(excluding: found)
+        roomPictures = pictures
         perform(ui.setRooms(found.filter(\.available).map(\.id)))
     }
 
@@ -185,14 +222,14 @@ extension RoomCatalog {
 
     func openUserRoomsFolder() {
         guard !readOnly else { return }
-        let folder = RoomCatalog.userRoomsURL
+        let folder = ownedRoot
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(folder)
     }
 
     /// The owner chose a room (strip, arrows, keys, Room menu, menu bar extra): load it and remember it.
     func pickRoom(_ room: RoomInfo) {
-        guard !readOnly, engine != nil, room.directory != nil else { return }
+        guard !readOnly, roomSwitcher != nil, room.directory != nil else { return }
         if !on { setOn(true) }
         if loadingRoom { queue(room, commit: true); return }
         guard room.id != roomID || shownRoomID != roomID else { syncCommitted(); return }
@@ -219,11 +256,11 @@ extension RoomCatalog {
         pendingLoad = (room, commit)
     }
 
-    private func load(_ room: RoomInfo, commit: Bool) {
-        guard let engine, let directory = room.directory else { return }
+    private func load(_ room: RoomInfo, commit: Bool, completion: ((Bool) -> Void)? = nil) {
+        guard let roomSwitcher, let directory = room.directory else { return }
         loadingRoom = true; loadingRoomID = commit ? room.id : nil
         let pull = !FocusPull.reduceMotion
-        engine.switchRoom(to: directory, swapDelay: pull ? FocusPull.rise : 0, willSwap: { [weak self] in
+        roomSwitcher.switchRoom(to: directory, swapDelay: pull ? FocusPull.rise : 0, willSwap: { [weak self] in
             guard pull else { return }
             withAnimation(.easeIn(duration: FocusPull.rise)) { self?.focusPulling = true }
         }) { [weak self] loaded in
@@ -242,6 +279,7 @@ extension RoomCatalog {
                     self.flash(Notice(id: "room-load", symbol: "exclamationmark.circle", text: L10n.f("notice.room_load_failed", room.localizedName)))
                 }
                 if commit { self.syncCommitted() }
+                completion?(loaded)
                 if let next = self.pendingLoad {
                     self.pendingLoad = nil
                     if next.commit { self.pickRoom(next.room) } else { self.showRoom(next.room.id) }
@@ -273,16 +311,158 @@ extension RoomCatalog {
     func leaveStrip() { perform(ui.endPreview()) }
     func selectRoom(_ id: String) { perform(ui.select(id)) }
     func stepRoom(_ delta: Int) { perform(ui.step(delta)) }
-    func dismissFloating() { perform(ui.dismissAll()) }
+    func dismissFloating() {
+        if case .ready = creationStatus { creationStatus = .idle }
+        perform(ui.dismissAll())
+    }
     /// A preview needs the room on, no test clip recording, and no call (RoomsUIState checks the call).
     func hoverTile(_ id: String) {
         perform(ui.hover(id, allowed: on && !ClipUI.shared.recording && !readOnly))
     }
     /// Escape: true when it closed something.
     func escapeKey() -> Bool {
+        if composer != nil { composer = nil; return true }
+        if case .ready = creationStatus { creationStatus = .idle; return true }
         let r = ui.escape()
         perform(r.action)
         return r.handled
+    }
+
+    func openComposer(_ mode: Composer) {
+        guard credits.pending == nil else { return }
+        if case .edit(let room) = mode, !room.isUserOwned { return }
+        dismissFloating()
+        creationNotice = nil
+        creationStatus = .idle
+        composer = mode
+    }
+
+    @MainActor func submitRoom(prompt: String, photo: RoomPhotoInput? = nil) {
+        guard let mode = composer, credits.pending == nil else { return }
+        if maker is ComingSoonRoomMaker {
+            reportCreationError(RoomMakerError.comingSoon)
+            return
+        }
+        if photo == nil, prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reportCreationError(RoomMakerError.emptyPrompt)
+            return
+        }
+        let job: PendingRoomCreation
+        do { job = try credits.reserve(capture: photo?.needsTemporaryFile == true) }
+        catch { reportCreationError(error); return }
+        composer = nil
+        if case .camera = photo { creationStatus = .countdown(3) }
+        else { creationStatus = .working(editing: mode.editing, fraction: nil) }
+        creationTask = Task { @MainActor in
+            guard !Task.isCancelled, credits.pending?.id == job.id else { return }
+            do {
+                var input: URL?
+                switch photo {
+                case .file(let url): input = url
+                case .camera, .image:
+                    guard let captured = job.tempPhoto else { throw RoomMakerError.generationFailed("") }
+                    let bytes: Data
+                    if case .image(let data) = photo {
+                        bytes = try await RoomPhotoInput.jpeg(from: data)
+                    } else {
+                        for second in (1...3).reversed() {
+                            creationStatus = .countdown(second)
+                            try await Task.sleep(for: .seconds(1))
+                        }
+                        guard let takeRoomPhoto else { throw RoomMakerError.generationFailed("") }
+                        bytes = try await takeRoomPhoto()
+                    }
+                    try await RoomPhotoInput.save(bytes, to: captured)
+                    try Task.checkCancellation()
+                    input = captured
+                    creationStatus = .working(editing: false, fraction: nil)
+                case nil: break
+                }
+                let progress: RoomProgressHandler = { update in
+                    Task { @MainActor in
+                        guard self.credits.pending?.id == job.id else { return }
+                        self.creationStatus = .working(editing: mode.editing, fraction: update.fraction)
+                    }
+                }
+                let result: CreatedRoomResult
+                switch mode {
+                case .edit(let room):
+                    guard let source = room.directory else { throw RoomMakerError.generationFailed("") }
+                    result = try await maker.editRoom(sourceRoomURL: source, prompt: prompt, progress: progress)
+                case .create:
+                    if let input { result = try await maker.createRoom(photoURL: input, hint: prompt, progress: progress) }
+                    else { result = try await maker.createRoom(prompt: prompt, progress: progress) }
+                }
+                try Task.checkCancellation()
+                guard credits.pending?.id == job.id else { return }
+                let catalog = readCatalog
+                let knownPictures = roomPictures
+                let (found, pictures) = await Task.detached(priority: .utility) {
+                    let found = catalog()
+                    let pictures = Dictionary(uniqueKeysWithValues: found.compactMap { room in
+                        (knownPictures[room.id] ?? RoomCatalog.picture(for: room)).map { (room.id, $0) }
+                    })
+                    return (found, pictures)
+                }.value
+                guard credits.pending?.id == job.id else { return }
+                applyCatalog(found, pictures: pictures)
+                guard let created = rooms.first(where: { $0.directory?.standardizedFileURL.path == result.directory.standardizedFileURL.path }) else {
+                    throw RoomMakerError.generationFailed("")
+                }
+                credits.finish(job.id, charge: result.chargesCredit)
+                creationStatus = .ready(created.id)
+            } catch {
+                guard credits.pending?.id == job.id else { return }
+                credits.finish(job.id, charge: false)
+                creationStatus = .idle
+                reportCreationError(error)
+            }
+            creationTask = nil
+        }
+    }
+
+    func cancelRoomCreation() {
+        guard let job = credits.pending else { return }
+        creationTask?.cancel()
+        maker.cancelCurrentJob()
+        credits.finish(job.id, charge: false)
+        creationTask = nil
+        creationStatus = .idle
+    }
+
+    func tryCreatedRoom() {
+        guard case .ready(let id) = creationStatus else { return }
+        creationStatus = .idle
+        selectRoom(id)
+    }
+
+    private func reportCreationError(_ error: Error) {
+        let reason = error as? RoomMakerError ?? .generationFailed("")
+        guard reason != .cancelled else { return }
+        creationNotice = reason.localizedDescription + " " + L10n.t("maker.refund")
+    }
+
+    func renameRoom(_ room: RoomInfo, to name: String) {
+        do { try RoomCatalog.rename(room, to: name, under: ownedRoot); reloadRooms() }
+        catch { creationNotice = L10n.t("maker.renameFailed") }
+    }
+
+    func confirmDelete(_ room: RoomInfo) {
+        guard room.isUserOwned, let directory = room.directory, RoomCatalog.owns(directory, under: ownedRoot),
+              !loadingRoom, credits.pending == nil else { creationNotice = L10n.t("maker.deleteFailed"); return }
+        let remove = {
+            do { try RoomCatalog.delete(room, under: self.ownedRoot); self.reloadRooms() }
+            catch { self.creationNotice = L10n.t("maker.deleteFailed") }
+        }
+        if roomID == room.id || shownRoomID == room.id {
+            let fallback = rooms.first { $0.id == roomID && $0.id != room.id } ?? rooms.first { $0.available && $0.id != room.id }
+            guard let fallback, roomSwitcher != nil, !ClipUI.shared.recording else { creationNotice = L10n.t("maker.deleteFailed"); return }
+            _ = ui.select(fallback.id)
+            load(fallback, commit: true) { loaded in
+                if loaded { remove() }
+                else { self.creationNotice = L10n.t("maker.deleteFailed") }
+            }
+        } else { remove() }
     }
 
     var currentCamera: CameraChoice? { cameras.first { $0.id == current } }

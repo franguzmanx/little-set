@@ -29,9 +29,10 @@ let specifiedSet = args.count > 1 ? URL(fileURLWithPath: args[1]).standardizedFi
 // Finder and the command line can start with different working directories.
 let developmentRooms = [Bundle.main.bundleURL, URL(fileURLWithPath: FileManager.default.currentDirectoryPath)]
     .compactMap { RoomCatalog.developmentPlaces(from: $0) }.first
-let userRooms = RoomCatalog.userRoomsURL
+let defaultRoomMaker = RoomMakerFactory.makeDefault()
+let userRooms = (defaultRoomMaker as? LocalScriptRoomMaker)?.configuration.output ?? RoomCatalog.userRoomsURL
 func discoverInstalledRooms() -> [RoomInfo] {
-    RoomCatalog.discover(bundled: bundledRooms, user: userRooms, development: developmentRooms, explicit: specifiedSet, packaged: isPackagedApp)
+    RoomCatalog.discover(bundled: bundledRooms, user: UIShot.active ? nil : userRooms, development: developmentRooms, explicit: specifiedSet, packaged: isPackagedApp)
 }
 // The downloaded app lists its bundled rooms plus custom rooms in ~/Library/Application Support/Little Set/Rooms.
 // A checkout holds many experiments in places/: list the named ones, user rooms, and the one asked for.
@@ -2568,6 +2569,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         return kept
     }
     let camQueue = DispatchQueue(label: "camera")
+    let roomCameraPhoto: RoomCameraPhoto
+
+    override init() {
+        roomCameraPhoto = RoomCameraPhoto(queue: camQueue)
+        super.init()
+    }
+
     private let pendingLock = NSCondition()
     private var pending = 0
     lazy var segmentation: VNGeneratePersonSegmentationRequest = {
@@ -3118,6 +3126,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let device = (connection.inputPorts.first?.input as? AVCaptureDeviceInput)?.device
         if let device { framingReference.stamp(sampleBuffer,from:device) }
+        roomCameraPhoto.offer(sampleBuffer.imageBuffer)
         receiveCameraFrame(sampleBuffer, device:device)
     }
 
@@ -3872,6 +3881,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return e }
             // Product window: ⌘ shortcuts belong to the menus, and keys typed in Settings stay there. The bench keys act on the main window.
             if productUI, e.modifierFlags.contains(.command) || e.window !== self.window { return e }
+            if productUI, let model = uiModel, model.composer != nil || e.window?.firstResponder is NSTextView {
+                if e.keyCode == 53, model.escapeKey() { return nil }
+                return e
+            }
             let code = e.keyCode
             // Product window: ← → change rooms, round at the ends; Escape closes the `···` menu, then the room strip (RoomsUI.swift).
             if productUI, let model = uiModel, e.modifierFlags.intersection([.option, .control, .shift]).isEmpty {
@@ -3939,6 +3952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        uiModel?.cancelRoomCreation()
         CrashDiagnostics.shared.markCleanExit()
     }
     /// The product app stays alive when its window closes (the menu bar extra and the Dock icon bring it back), as in the approved mock.
