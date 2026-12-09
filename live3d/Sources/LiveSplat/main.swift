@@ -593,7 +593,12 @@ final class Stage {
     private var bandwidth = RoomBandwidth.Fit()
     private var plateCleanup = 0.0
     private var detailConfidence = RoomBandwidth.DetailConfidence()
-    private var outputDetail: Double { bandwidth.detail * detailConfidence.value }
+    private var outputDetail: Double {
+        guard detailConfidence.value < 1, let camera = bandwidth.camera.median, camera.sharp > 0,
+              let neutral = plateReference?.neutral(at: effectiveLensSoftness, noise: camera.noise)
+        else { return bandwidth.detail }
+        return bandwidth.detail * detailConfidence.recovery(neutralRatio: neutral.sharp / camera.sharp)
+    }
     var bandwidthTrace: [String: Double] {
         var values = ["detail": outputDetail, "plateCleanup": plateCleanup, "sensorEV": sensorFit.ev,
                       "sensorRed": sensorFit.white.x, "sensorBlue": sensorFit.white.z, "daylight": exteriorDaylight]
@@ -617,6 +622,8 @@ final class Stage {
     private var referenceShift = CGAffineTransform.identity
     private var plateReference: RoomBandwidth.Reference?
     private var plateMeterBusy = false
+    // Offline comparisons must apply the same observations at the same capture time.
+    let pendingBandwidthReadings = DispatchGroup()
     private var plateVersion = 0
     private var referenceAtlas: ObjectIdentifier?
     private var referenceGain: Double?
@@ -687,6 +694,7 @@ final class Stage {
                     probe.applyOnly(to: shown, vignette: vignette, protectToe: protect).cropped(to: bounds),
                     bare.applyOnly(to: cleaned, vignette: vignette, protectToe: protect).cropped(to: bounds))
         }
+        pendingBandwidthReadings.enter()
         DispatchQueue.global(qos: .utility).async {
             let points = trials.compactMap { radius, detail, bare, grained, cleaned -> RoomBandwidth.Point? in
                 func read(_ image: CIImage, save: Bool = false, flat: [Int]? = nil) -> RoomBandwidth.Reading? {
@@ -701,7 +709,7 @@ final class Stage {
                 return .init(blur: radius, detail: detail, bare: a, grained: b, cleaned: filtered, probeRMS: probeRMS)
             }
             renderQueue.async {
-                defer { completion?() }
+                defer { self.pendingBandwidthReadings.leave(); completion?() }
                 guard version == self.plateVersion else { return }
                 self.plateMeterBusy = false
                 guard points.count == trials.count else { return }
@@ -742,9 +750,11 @@ final class Stage {
         guard admitsBandwidth, grainCalibration.rms > 0 else { return }
         let peak = Double(grainCalibration.rms), bands = grainCalibration.sensorBands
         meterBusy = true
+        pendingBandwidthReadings.enter()
         DispatchQueue.global(qos: .utility).async {
             let reading = RoomBandwidth.read(input, coverage: coverage, columns: width, rows: height, person: true)
             renderQueue.async {
+                defer { self.pendingBandwidthReadings.leave() }
                 guard self.meterGeneration == generation else { return }
                 self.meterBusy = false
                 guard self.admitsBandwidth, let reading else { return }

@@ -57,6 +57,9 @@ final class RealismCandidateTests: XCTestCase {
         var confidence = RoomBandwidth.DetailConfidence()
         for _ in 0..<30 { confidence.observe(stable: false, adjusting: true, seconds: 1.0/30) }
         XCTAssertLessThan(confidence.value, 0.05)
+        XCTAssertEqual(confidence.recovery(neutralRatio: 0.72), 1)
+        XCTAssertEqual(confidence.recovery(neutralRatio: 0.93), confidence.value, accuracy: 1e-9)
+        XCTAssertGreaterThan(confidence.recovery(neutralRatio: 0.85), confidence.value)
         let held = confidence.value
         confidence.observe(stable: false, adjusting: false, seconds: 1)
         XCTAssertEqual(confidence.value, held)

@@ -835,6 +835,10 @@ func runClip() -> Never {
                     lock.lock(); meta.removeValue(forKey: Int(displaced.value)); lock.unlock()
                 }
                 if !realtimeInput { engine.cameraInbox.flush() }
+                if !realtimeInput, !clockedReplay, opt["opticsTrace"] == "1" {
+                    let readings = engine.queue.sync { engine.stage?.pendingBandwidthReadings }
+                    readings?.wait()
+                }
                 if MetalRoomOutput.requested && (m.dump || !probeFrames.isEmpty) {
                     engine.queue.sync {}
                     engine.awaitingOutput.wait()

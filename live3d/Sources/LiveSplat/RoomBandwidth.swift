@@ -222,17 +222,21 @@ enum RoomBandwidth {
                 // normalized bandwidth below the bottom of that band.
                 return (fit.sharp, min(fine, fit.sharp / 0.985), fit.amplitude)
             }
+            // Leave a small margin for quantization and spatial sampling when the
+            // neutral plate needs attenuation. Keep recovery for genuinely soft rooms.
+            let neutral = neutralPoints.first.map { $0.match(noise: camera.noise).sharp } ?? 0
+            let target = camera.midEdgeEnergy > 0 && neutral > camera.sharp ? 0.977 * camera.sharp : camera.sharp
             var a = response(previous)
             var closest = (point: previous, response: a)
             for point in points.dropFirst() {
                 let b = response(point)
                 let next = max(b.sharp, b.fine)
                 let best = max(closest.response.sharp, closest.response.fine)
-                if abs(next-camera.sharp) < abs(best-camera.sharp) { closest = (point,b) }
-                if camera.sharp >= next && max(a.sharp, a.fine) > next {
+                if abs(next-target) < abs(best-target) { closest = (point,b) }
+                if target >= next && max(a.sharp, a.fine) > next {
                     func crossing(_ start: Double, _ end: Double) -> Double {
-                        guard start > camera.sharp, start > end else { return 0 }
-                        return min(1, (start-camera.sharp)/(start-end))
+                        guard start > target, start > end else { return 0 }
+                        return min(1, (start-target)/(start-end))
                     }
                     let share = max(crossing(a.sharp,b.sharp), crossing(a.fine,b.fine))
                     func mix(_ x: Double, _ y: Double) -> Double { x + share*(y-x) }
@@ -284,6 +288,13 @@ enum RoomBandwidth {
     // radius and noise atlas on their normal acquisition and slew paths.
     struct DetailConfidence {
         private(set) var value = 1.0
+
+        func recovery(neutralRatio: Double) -> Double {
+            // Preserve recovered structure when the bare room lacks a full band
+            // of fine detail. Fade optional sharpening near the camera bandwidth.
+            let share = min(1, max(0, (neutralRatio - 0.80) / 0.10))
+            return 1 - (1 - value) * share * share * (3 - 2 * share)
+        }
 
         mutating func observe(stable: Bool, adjusting: Bool, seconds: Double) {
             guard stable || adjusting else { return }
