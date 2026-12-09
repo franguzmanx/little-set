@@ -1,0 +1,137 @@
+// Scene-linear operations on the room plate. Camera colour and alpha never enter these filters.
+import CoreImage
+
+struct RoomRealism {
+    let softness, shadow, veil, clock, exposure: Bool
+    init(_ environment: [String: String] = ProcessInfo.processInfo.environment) {
+        softness = environment["REALISM_SOFTNESS"] != "0"
+        shadow = environment["REALISM_SHADOW"] != "0"
+        veil = environment["REALISM_VEIL"] != "0"
+        clock = environment["REALISM_CLOCK"] != "0"
+        exposure = environment["REALISM_EXPOSURE"] != "0"
+    }
+
+    struct Sensor {
+        private var referenceEV: Double?
+        private var referenceWhite: SIMD3<Double>?
+        private(set) var ev = 0.0
+        private(set) var white = SIMD3<Double>(repeating: 1)
+
+        mutating func observe(seconds: Double?, iso: Double?, kelvin: Double?, lumaEV: Double, dt: Double) {
+            let step = -expm1(-min(0.5, max(0, dt)) / 0.38)
+            var target = lumaEV
+            if let seconds, let iso, seconds.isFinite, iso.isFinite, seconds > 0, iso > 0 {
+                let gain = log2(seconds) + log2(iso)
+                if referenceEV == nil { referenceEV = gain }
+                target = min(1.5, max(-1.5, gain - (referenceEV ?? gain)))
+            }
+            ev += step * (target - ev)
+            if let kelvin, (1800...20000).contains(kelvin) {
+                let illuminant = PersonLight.rgb(kelvin: kelvin)
+                let normalized = illuminant / illuminant.y
+                if referenceWhite == nil { referenceWhite = normalized }
+                // Inverse illuminant is the camera correction, relative to the opening frame.
+                let gain = (referenceWhite ?? normalized) / normalized
+                for i in 0..<3 { white[i] += step * (min(1.35, max(0.74, gain[i])) - white[i]) }
+            }
+        }
+    }
+
+    static func daylight(_ altitude: Double) -> Double {
+        let x = min(1, max(0, (altitude + 5) / 20))
+        return x * x * (3 - 2*x)
+    }
+
+    static func wallDepth(_ metres: Double?) -> CIImage {
+        // Bounded RGB clips a five-metre wall to one metre.
+        var scalar = Float(metres.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0)
+        return withUnsafeBytes(of: &scalar) {
+            CIImage(bitmapData: Data($0), bytesPerRow: 4, size: CGSize(width: 1, height: 1),
+                    format: .Rf, colorSpace: nil).clampedToExtent()
+        }
+    }
+
+    private static let exterior = CIColorKernel(source: """
+        kernel vec4 exterior(__sample base, __sample window, float missing) {
+            float radiance = max(max(window.r, window.g), window.b);
+            return vec4(base.rgb + missing * smoothstep(0.65, 1.35, radiance) * window.rgb, base.a);
+        }
+        """)
+
+    static func window(_ base: CIImage, plate: CIImage, missing: Double) -> CIImage {
+        guard missing > 0.001 else { return base }
+        return exterior?.apply(extent: base.extent, arguments: [base, plate, missing]) ?? base
+    }
+
+    private static let emit = CIColorKernel(source: """
+        kernel vec4 emit(__sample p) { return vec4(clamp(p.rgb - 1.0, 0.0, 6.0), 1.0); }
+        """)
+    private static let atmosphere = CIColorKernel(source: """
+        kernel vec4 atmosphere(__sample p, __sample air, __sample depth, __sample surround) {
+            float y = dot(p.rgb, vec3(0.2126, 0.7152, 0.0722));
+            float z = depth.r;
+            float far = (z > 0.0 && z <= 100.0) ? smoothstep(4.0, 22.0, z) : 0.0;
+            float toe = smoothstep(0.025, 0.12, min(min(p.r, p.g), p.b));
+            vec3 sky = clamp(air.rgb, 0.0, 1.0);
+            vec3 scatter = 0.016 * air.rgb + far * 0.018 * sky * (0.5 - min(y, 1.0))
+                         + far * 0.025 * (surround.rgb - p.rgb);
+            return vec4(p.rgb + toe * scatter, p.a);
+        }
+        """)
+
+    static func air(_ room: CIImage, depth: CIImage) -> CIImage {
+        let scale = CGAffineTransform(scaleX: 0.125, y: 0.125)
+        guard let light = emit?.apply(extent: room.extent, arguments: [room]) else { return room }
+        let field = light.transformed(by: scale).clampedToExtent().applyingGaussianBlur(sigma: 5)
+        let surround = room.transformed(by: scale).clampedToExtent().applyingGaussianBlur(sigma: 3)
+        return atmosphere?.apply(extent: room.extent, arguments: [room, field.transformed(by: scale.inverted()),
+                                                                 depth, surround.transformed(by: scale.inverted())]) ?? room
+    }
+
+    // Compute the penumbra on the silhouette grid. Receiver and emitter boundaries
+    // stay on the output grid in both renderers.
+    struct Shadow {
+        let field: CIImage
+        let depth: CIImage
+        let subject: Double
+    }
+
+    private static let penumbra = CIKernel(source: """
+        kernel vec4 roomPenumbra(sampler depth, sampler contact, sampler broad, float side, float subject) {
+            vec2 xy = destCoord();
+            float z = sample(depth, samplerCoord(depth)).r;
+            float dz = (z > subject && z < 100.0) ? z - subject : 0.0;
+            vec2 shift = vec2(side * min(75.0, 20.0 * dz), min(27.0, 8.0 * dz)) * 0.125;
+            float near = sample(contact, samplerCoord(contact)).r;
+            float mid = sample(contact, samplerTransform(contact, xy + shift)).r;
+            float far = sample(broad, samplerTransform(broad, xy + shift)).r;
+            float occ = 0.065 * near / (1.0 + dz) + 0.14 * mix(mid, far, smoothstep(0.5, 3.4, dz));
+            return vec4(vec3(occ), 1.0);
+        }
+        """)
+    private static let receiver = CIColorKernel(source: """
+        kernel vec4 roomReceiver(__sample p, __sample depth, __sample field, float subject) {
+            float z = depth.r;
+            if (!(z > subject && z < 6.0) || max(max(p.r, p.g), p.b) >= 1.0) return p;
+            float gate = smoothstep(0.02, 0.35, z - subject) * (1.0 - smoothstep(3.5, 6.0, z));
+            return vec4(p.rgb * (1.0 - gate * field.r), p.a);
+        }
+        """)
+
+    static func shadowField(depth: CIImage, matte: CIImage, side: Double, subject: Double) -> Shadow? {
+        let q = CGAffineTransform(scaleX: 0.125, y: 0.125)
+        let small = matte.transformed(by: q)
+        let mask = small.clampedToExtent()
+        let contact = mask.applyingGaussianBlur(sigma: 1.75)
+        let broad = mask.applyingGaussianBlur(sigma: 5.5)
+        guard let field = penumbra?.apply(extent: small.extent, roiCallback: { i, rect in
+            i == 0 ? rect : rect.insetBy(dx: -10, dy: -4)
+        }, arguments: [depth.transformed(by: q), contact, broad, side, subject]) else { return nil }
+        return Shadow(field: field, depth: depth, subject: subject)
+    }
+
+    static func shade(_ room: CIImage, shadow: Shadow) -> CIImage {
+        let field = shadow.field.clampedToExtent().transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        return receiver?.apply(extent: room.extent, arguments: [room, shadow.depth, field, shadow.subject]) ?? room
+    }
+}

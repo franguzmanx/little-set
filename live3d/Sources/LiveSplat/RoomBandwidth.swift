@@ -212,13 +212,33 @@ enum RoomBandwidth {
 
         func target(camera: Reading) -> (blur: Double, detail: Double, amplitude: Double)? {
             guard var previous = points.first else { return nil }
-            var a = previous.match(noise: camera.noise)
+            // In a high-contrast room both bands may be strong but their ratio
+            // unremarkable. Also match the absolute fine-band energy on edges.
+            func response(_ point: Point) -> (sharp: Double, fine: Double, amplitude: Double) {
+                let fit = point.match(noise: camera.noise)
+                let fine = camera.midEdgeEnergy > 0 ? point.bare.sharp * point.bare.midEdgeEnergy / camera.midEdgeEnergy : 0
+                // Contrast differs between a face and a bookshelf. Absolute energy
+                // can resolve a tie inside the match band, but must never drive
+                // normalized bandwidth below the bottom of that band.
+                return (fit.sharp, min(fine, fit.sharp / 0.985), fit.amplitude)
+            }
+            // Leave a small margin for quantization and spatial sampling when the
+            // neutral plate needs attenuation. Keep recovery for genuinely soft rooms.
+            let neutral = neutralPoints.first.map { $0.match(noise: camera.noise).sharp } ?? 0
+            let target = camera.midEdgeEnergy > 0 && neutral > camera.sharp ? 0.977 * camera.sharp : camera.sharp
+            var a = response(previous)
             var closest = (point: previous, response: a)
             for point in points.dropFirst() {
-                let b = point.match(noise: camera.noise)
-                if abs(b.sharp-camera.sharp) < abs(closest.response.sharp-camera.sharp) { closest = (point,b) }
-                if camera.sharp >= b.sharp && a.sharp > b.sharp {
-                    let share = min(1, max(0, (a.sharp-camera.sharp)/(a.sharp-b.sharp)))
+                let b = response(point)
+                let next = max(b.sharp, b.fine)
+                let best = max(closest.response.sharp, closest.response.fine)
+                if abs(next-target) < abs(best-target) { closest = (point,b) }
+                if target >= next && max(a.sharp, a.fine) > next {
+                    func crossing(_ start: Double, _ end: Double) -> Double {
+                        guard start > target, start > end else { return 0 }
+                        return min(1, (start-target)/(start-end))
+                    }
+                    let share = max(crossing(a.sharp,b.sharp), crossing(a.fine,b.fine))
                     func mix(_ x: Double, _ y: Double) -> Double { x + share*(y-x) }
                     return (mix(previous.blur, point.blur), mix(previous.detail, point.detail), mix(a.amplitude,b.amplitude))
                 }
@@ -258,7 +278,29 @@ enum RoomBandwidth {
                 return min(middle + band, max(middle - band, held))
             }
             median = Reading(sharp: center(recentSamples.map(\.sharp), held: median?.sharp, tolerance: 0.025),
-                             noise: center(recentSamples.map(\.noise), held: median?.noise, tolerance: 0.06))
+                             noise: center(recentSamples.map(\.noise), held: median?.noise, tolerance: 0.06),
+                             midEdgeEnergy: center(recentSamples.map(\.midEdgeEnergy), held: median?.midEdgeEnergy, tolerance: 0.025))
+        }
+    }
+
+    // A lens fit can outlive the camera exposure used to authorize sharpening.
+    // Withdraw only recovered fine detail during AE/AWB, leaving the Gaussian
+    // radius and noise atlas on their normal acquisition and slew paths.
+    struct DetailConfidence {
+        private(set) var value = 1.0
+
+        func recovery(neutralRatio: Double) -> Double {
+            // Preserve recovered structure when the bare room lacks a full band
+            // of fine detail. Fade optional sharpening near the camera bandwidth.
+            let share = min(1, max(0, (neutralRatio - 0.80) / 0.10))
+            return 1 - (1 - value) * share * share * (3 - 2 * share)
+        }
+
+        mutating func observe(stable: Bool, adjusting: Bool, seconds: Double) {
+            guard stable || adjusting else { return }
+            let target = stable ? 1.0 : 0.0
+            let tau = stable ? 1.2 : 0.3
+            value += (target - value) * -expm1(-min(0.5, max(0, seconds)) / tau)
         }
     }
 
@@ -272,24 +314,25 @@ enum RoomBandwidth {
         private var admittedSeconds = 0.0
         private var lastTime: Double?
         private var captureAge = 0.0
+        private var grainAnchor: (sensor: Double, applied: Double)?
 
         mutating func observe(_ reading: Reading) {
             camera.add(reading, acquiring: captureAge < 1.35)
         }
 
-        mutating func aim(reference: Reference, applied: Double, appliedGrain: Double, roomChanged: Bool = false) {
+        mutating func aim(reference: Reference, applied: Double, appliedGrain: Double, roomChanged: Bool = false, carryGrain: Bool = false) {
             guard let median = camera.median, var target = reference.target(camera: median) else { return }
             if target.detail > 0, let range = camera.sharpRange,
-               let confirmed = reference.target(camera: .init(sharp: max(0.90*median.sharp, range.lowerBound), noise: median.noise)) {
+               let confirmed = reference.target(camera: .init(sharp: max(0.90*median.sharp, range.lowerBound), noise: median.noise, midEdgeEnergy: median.midEdgeEnergy)) {
                 target = confirmed
-            } else if target.detail == 0, let range = camera.sharpRange {
+            } else if target.detail == 0, median.midEdgeEnergy == 0, let range = camera.sharpRange {
                 // During initial focus a narrow spread is measurement scatter.
                 // A broad spread is evidence of edges lost to movement.
                 let spread = (range.upperBound - range.lowerBound)/median.sharp
                 let certainty = roomChanged ? 1 : min(1, max(0,(spread - 0.05)/0.15))
                 let resolved = max(median.sharp, min(range.upperBound, 1.20*median.sharp))
                 let sharp = median.sharp + certainty*(resolved-median.sharp)
-                if let optical = reference.target(camera: .init(sharp: sharp, noise: median.noise)) {
+                if let optical = reference.target(camera: .init(sharp: sharp, noise: median.noise, midEdgeEnergy: median.midEdgeEnergy)) {
                     target.blur = optical.blur
                     if let plate = reference.neutral(at: target.blur, noise: median.noise) {
                         target.amplitude = plate.amplitude
@@ -300,7 +343,7 @@ enum RoomBandwidth {
                 goal = target
                 blur = target.blur
                 detail = target.detail
-                amplitude = target.amplitude
+                amplitude = carryGrain ? amplitude ?? appliedGrain : target.amplitude
                 return
             }
             if abs(applied-target.blur) > 0.04, let plate = reference.neutral(at: applied, noise: median.noise) {
@@ -315,7 +358,7 @@ enum RoomBandwidth {
 
         mutating func interrupt() { goal = nil }
 
-        mutating func advance(seconds: Double, at time: Double, valid: Bool, settled: Bool = true) {
+        mutating func advance(seconds: Double, at time: Double, valid: Bool, settled: Bool = true, cameraGrain: Double? = nil) {
             if let lastTime { captureAge += max(0, time - lastTime) }
             lastTime = time
             guard valid, let goal, let current = blur else { return }
@@ -329,7 +372,14 @@ enum RoomBandwidth {
             // The settled slew contract also applies when evidence arrives late.
             blur = step(current, to: goal.blur, rate: acquiring ? 3 : 0.05, tau: acquiring ? 0.12 : 1.5)
             detail = step(detail, to: goal.detail, rate: acquiring ? 4 : 0.035, tau: acquiring ? 0.16 : 3)
-            amplitude = step(amplitude ?? goal.amplitude, to: goal.amplitude, rate: acquiring ? 6 : 0.025, tau: acquiring ? 0.18 : 4)
+            var wantedGrain = goal.amplitude
+            if let sensor = cameraGrain, sensor > 0, captureAge >= 3, let amplitude {
+                // After acquisition only an independent sensor noise change can
+                // modulate injected grain. Pose or a new wall changes plate cleanup.
+                if grainAnchor == nil { grainAnchor = (sensor, amplitude) }
+                if let locked = grainAnchor { wantedGrain = locked.applied * sensor / locked.sensor }
+            }
+            amplitude = step(amplitude ?? goal.amplitude, to: wantedGrain, rate: acquiring ? 6 : 0.025, tau: acquiring ? 0.18 : 4)
         }
     }
 }

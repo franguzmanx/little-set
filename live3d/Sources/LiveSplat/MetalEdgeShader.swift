@@ -274,11 +274,18 @@ float3 preserveShadows(float3 light, float3 view) {
     return mix(view, light, (floorY - y) / (x - y));
 }
 kernel void gradeRoom(Tex base [[texture(0)]], texture3d<float> viewCube [[texture(1)]],
-                      texture2d<float, access::write> dst [[texture(2)]],
+                      texture2d<float, access::write> dst [[texture(2)]], Tex shadow [[texture(3)]], Tex depth [[texture(4)]],
                       constant float4 *u [[buffer(9)]], uint2 p [[thread_position_in_grid]]) {
     if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
     float2 q = float2(p) + 0.5f;
     float4 b = at(base, q);
+    if (u[6].z > 0.0f && high(b.rgb) < 1.0f) {
+        float z = at(depth, q).r, subject = u[6].w;
+        if (z > subject && z < 6.0f) {
+            float gate = smoothstep(0.02f, 0.35f, z - subject) * (1.0f - smoothstep(3.5f, 6.0f, z));
+            b.rgb *= 1.0f - gate * shadow.sample(border, q * 0.125f).r;
+        }
+    }
     float2 center = 0.5f * float2(base.get_width(), base.get_height()), d = (q - center) / center.x;
     float3 incident = max(b.rgb * u[3].rgb * u[1].x / max(b.a, 0.0005f) * (1.0f - u[0].w * dot(d, d)), 0.0f);
     float3 x;
