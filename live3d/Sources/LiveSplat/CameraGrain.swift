@@ -11,9 +11,22 @@ struct CameraGrain {
     private static let sampleKernel = CIWarpKernel(source: "kernel vec2 patches() {vec2 p=destCoord();return floor(p/8.0)*16.0+mod(p,8.0)+4.0;}")
     private static let quiet = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5, colorSpace: linear)!)
         .cropped(to: CGRect(x: 0, y: 0, width: side, height: side * 3))
-    struct Atlas { let old, current: CIImage; let phase: SIMD2<Float>; let blend, vignette: Float; let deepScales: SIMD2<Float> }
+    struct Atlas { let old, current: CIImage; let phase: SIMD2<Float>; let blend, vignette: Float; let deepScales: SIMD2<Float>; var amplitudeScale: Float = 1 }
     private(set) var atlas: Atlas?
+    var amplitudeScale: Float = 1
+    var appliedRMS: Float { rms * amplitudeScale }
+    var needsFirstPair: Bool { !hasCalibration }
     private var oldRMS: Float = 0, targetRMS: Float = 0
+    private var quietestBand: Float = 0
+
+    // Bracket the camera residual even when the room exposes mostly the
+    // quietest band. Do not invert signals below one quantization noise RMS.
+    var referencePeak: Double {
+        let quantization = 1/sqrt(12.0)
+        let quiet = max(quantization, Double(quietestBand))
+        let highPassGain = 0.872 // RMS gain of identity minus a unit-sigma Gaussian.
+        return max(2, 2*Double(rms)*Double(rms)/(quiet*highPassGain))
+    }
     private var oldChroma = SIMD2<Float>.zero, targetChroma = SIMD2<Float>.zero
     var rms: Float { oldRMS + (targetRMS - oldRMS) * blendStep }
     var chromaRMS: SIMD2<Float> { oldChroma + (targetChroma - oldChroma) * blendStep }
@@ -28,6 +41,8 @@ struct CameraGrain {
     private var estimates: [Estimate] = []
     private var calibrated = false
     private var hasCalibration = false
+    private var confirmOnStable = false
+    var settledAtlasID: ObjectIdentifier? { hasCalibration && blendStep == 1 ? ObjectIdentifier(current) : nil }
     private var current = quiet
     private var previousAtlas = quiet
     private var deepScale: Float = 0
@@ -313,6 +328,7 @@ struct CameraGrain {
             blendStep = 1
         }
         current = nextAtlas
+        quietestBand = min(accepted.x, accepted.y, accepted.z)
         targetRMS = peak
         targetChroma = acceptedChroma
         deepScale = nextDeep
@@ -321,14 +337,24 @@ struct CameraGrain {
     }
 
     mutating func apply(to room: CIImage, camera: CIImage, people: CIImage, frame: Int, vignette: CGFloat,
-                        protectToe: Bool, valid: Bool, reportedGain: Double?, seconds: Double = 1.0 / 30, captureAtlas: Bool = false, context: CIContext = ciContext) -> CIImage {
+                        protectToe: Bool, valid: Bool, reportedGain: Double?, seconds: Double = 1.0 / 30, captureAtlas: Bool = false, context: CIContext = ciContext,
+                        settled: Bool = true, targetAmplitude: Double? = nil) -> CIImage {
+        // A local opening pair is already usable. Confirm it against fully
+        // settled exposures while continuing to show the calibrated atlas.
+        if valid && settled && confirmOnStable {
+            recalibrate(at: frame)
+            confirmOnStable = false
+        }
+        let first = !hasCalibration
         measure(camera: camera, people: people, frame: frame, valid: valid, reportedGain: reportedGain, context:context)
         if valid, blendStep < 1 { blendStep = min(1, blendStep + Float(min(0.15, max(0, seconds)))) }
+        if first && hasCalibration { confirmOnStable = !settled }
+        if let targetAmplitude, rms > 0 { amplitudeScale = Float(targetAmplitude) / rms }
         let phase = CIVector(x: CGFloat(Self.pick(0..<Self.side)), y: CGFloat(Self.pick(0..<Self.side)))
         lastPhase = phase
         let mix = CGFloat(blendStep)
         let scales = protectToe ? SIMD2<Float>(previousDeepScale, deepScale) : SIMD2<Float>(repeating: 1)
-        if captureAtlas { atlas = Atlas(old: previousAtlas, current: current, phase: SIMD2(Float(phase.x), Float(phase.y)), blend: Float(mix), vignette: Float(vignette), deepScales: scales) }
+        if captureAtlas { atlas = Atlas(old: previousAtlas, current: current, phase: SIMD2(Float(phase.x), Float(phase.y)), blend: Float(mix), vignette: Float(vignette), deepScales: scales, amplitudeScale: amplitudeScale) }
         return applyOnly(to: room, vignette: vignette, protectToe: protectToe)
     }
 
@@ -340,7 +366,7 @@ struct CameraGrain {
         return Self.finish?.apply(extent: image.extent, roiCallback: { i, r in i == 0 ? r : bounds },
                                   arguments: [image, previousAtlas, current, lastPhase, mix, vignette,
                                               CIVector(x: image.extent.midX, y: image.extent.midY),
-                                              CIVector(x: CGFloat(scales.x), y: CGFloat(scales.y))]) ?? image
+                                              CIVector(x: CGFloat(scales.x), y: CGFloat(scales.y)), amplitudeScale]) ?? image
     }
 
 
@@ -361,7 +387,7 @@ struct CameraGrain {
         float f=fract(band);
         return mix(a,b,f)*inversesqrt((1.0-f)*(1.0-f)+f*f);
     }
-    kernel vec4 cameraGrain(sampler base,sampler old,sampler current,vec2 phase,float blend,float vignette,vec2 center,vec2 deepScales) {
+    kernel vec4 cameraGrain(sampler base,sampler old,sampler current,vec2 phase,float blend,float vignette,vec2 center,vec2 deepScales,float amplitudeScale) {
         vec4 pixel=sample(base,samplerCoord(base)); vec2 d=(destCoord()-center)/center.x;
         vec3 o=max(pixel.rgb*(1.0-vignette*dot(d,d)),0.0);
         float y=dot(o,vec3(0.2126,0.7152,0.0722));
@@ -371,7 +397,9 @@ struct CameraGrain {
         vec3 n=grain(current,at,level) * mix(deepScales.y,1.0,supported);
         if(blend<1.0) { n=mix(grain(old,at,level)*mix(deepScales.x,1.0,supported),n,blend); }
         vec3 slope=max(vec3(1.0/12.92),(2.4/1.055)*pow(o,vec3(1.0-1.0/2.4)));
-        return vec4(o+n*(32.0/255.0)*slope,pixel.a);
+        float lumaNoise=dot(n,vec3(0.2126,0.7152,0.0722));
+        vec3 scaledNoise=amplitudeScale*lumaNoise+min(1.0,amplitudeScale)*(n-lumaNoise);
+        return vec4(o+scaledNoise*(32.0/255.0)*slope,pixel.a);
     }
     """)
 }

@@ -31,6 +31,19 @@ final class CameraToneOpeningTests: XCTestCase {
         XCTAssertFalse(opening.validFrame)
     }
 
+    func testFlatPairsCanStartBeforeSilhouetteSettlesButNeverDuringHardwareRamps() {
+        var opening = CameraToneOpening()
+        let steady = ["AEAverage": 200.0, "AETarget": 200, "AGC": 256]
+        opening.observe(camera(), metadata: steady, at: 0)
+        opening.observe(camera(), metadata: steady, at: 0.04)
+        XCTAssertTrue(opening.admitsStartupPair)
+        XCTAssertFalse(opening.validFrame)
+        opening.observe(camera(), metadata: steady.merging(["AWBStable":0]) { _,new in new }, at: 0.08)
+        XCTAssertFalse(opening.admitsStartupPair)
+        opening.observe(camera(), metadata: ["AEAverage": 40,"AETarget": 200], at: 0.12)
+        XCTAssertFalse(opening.admitsStartupPair)
+    }
+
     func testOurOwnStopKeepsWhatWasSettledThroughTheExposureRamp() {
         var opening = CameraToneOpening()
         let steady = ["AEAverage": 200.0, "AETarget": 200, "AGC": 2048]

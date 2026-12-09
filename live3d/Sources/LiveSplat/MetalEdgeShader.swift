@@ -328,7 +328,9 @@ float4 roomPixel(Tex base, Tex old, Tex grain, float2 q, constant float4 *u) {
     if (f < 1)
         n = mix(sensorNoise(old, p, y) * mix(u[4].w, 1.0f, supported), n, f);
     float3 slope = max(float3(1. / 12.92), (2.4 / 1.055) * pow(o, float3(1. - 1. / 2.4)));
-    return float4(o + n * (32. / 255.) * slope, b.a);
+    float lumaNoise = dot(n, float3(.2126, .7152, .0722));
+    float3 scaledNoise = u[6].y * lumaNoise + min(1.0f,u[6].y) * (n-lumaNoise);
+    return float4(o + scaledNoise * (32. / 255.) * slope, b.a);
 }
 kernel void mark(Tex alpha [[texture(2)]],
                  device uint *flags [[buffer(3)]], constant float4 &maskParams [[buffer(11)]],

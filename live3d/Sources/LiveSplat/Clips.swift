@@ -652,7 +652,7 @@ func runClip() -> Never {
         engine.onReplayOptics = { stage, time in
             opticsTrace.append(["t": time, "room": URL(fileURLWithPath: stage.directory).lastPathComponent,
                                 "blur": stage.effectiveLensSoftness, "grain": stage.grainCalibration.rms,
-                                "state": stage.toneOpening.reason])
+                                "addedGrain": stage.grainCalibration.appliedRMS, "fit": stage.bandwidthTrace, "state": stage.toneOpening.reason])
         }
     }
     var lensBlur: [Double] = []
