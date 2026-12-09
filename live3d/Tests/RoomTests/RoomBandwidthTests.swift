@@ -1,5 +1,4 @@
 import XCTest
-import CoreVideo
 @testable import LiveSplat
 
 final class RoomBandwidthTests: XCTestCase {
@@ -16,69 +15,79 @@ final class RoomBandwidthTests: XCTestCase {
                                                 measuredBlur:3.2, measuredIncludesWallDoF:true), 3.2)
     }
 
-    func testOutputFeedbackStopsAtTheOpticalFloorAndHoldsAMatch() {
-        let target = RoomBandwidth.Reading(sharpness:0.32, noise:0.5, chroma:0.5)
-        func next(_ sharp: Double, floor: Double) -> Double {
-            RoomBandwidth.nextBlur(applied:floor, pair:.init(person:target, room:.init(sharpness:sharp,noise:0.5,chroma:0.5)), floor:floor)
+    private let plate = RoomBandwidth.Reference(floor: 0.8, neutral: 0.45, trial: 0.24, sharpen: false)
+
+    private func observe(_ fit: inout RoomBandwidth.Fit, _ reading: Double) {
+        if let camera = fit.camera.median(adding: reading) { fit.aim(cameraMedian: camera, reference: plate, applied: fit.blur ?? 0.8) }
+    }
+
+    func testConfirmedCameraFitSurvivesRoomHandoffAndTransient() throws {
+        var fit = RoomBandwidth.Fit()
+        for reading in [0.26, 0.26, 0.26] { observe(&fit, reading) }
+        for i in 0..<900 { fit.advance(seconds: 1.0/30, at: Double(i)/30, valid: true) }
+        let settled = try XCTUnwrap(fit.blur)
+        XCTAssertGreaterThan(settled, 1.2)
+        var nextRoom = fit
+        nextRoom.interrupt()
+        for _ in 0..<60 { nextRoom.advance(seconds: 1.0/30, at: 40, valid: false) }
+        XCTAssertEqual(nextRoom.blur, settled)
+        observe(&nextRoom, 1.0)
+        nextRoom.advance(seconds: 1.0/30, at: 40, valid: false)
+        XCTAssertEqual(nextRoom.blur, settled)
+    }
+
+    func testNoisyInputCannotIntegrateOrOvershoot() throws {
+        var fit = RoomBandwidth.Fit()
+        for _ in 0..<5 { observe(&fit, 0.32) }
+        for i in 0..<900 { fit.advance(seconds: 1.0/30, at: Double(i)/30, valid: true) }
+        let initial = try XCTUnwrap(fit.blur)
+        for i in 0..<240 {
+            observe(&fit, i.isMultiple(of: 5) ? 0.12 : 0.32)
+            fit.advance(seconds: 1.0/30, at: 40, valid: true)
         }
-        XCTAssertGreaterThan(next(0.49, floor:0.9), 1.2)
-        XCTAssertEqual(next(0.22, floor:0.70), 0.70)
-        XCTAssertEqual(next(0.32, floor:2.8), 2.8)
-        XCTAssertEqual(CameraLensFit.outputBlur(baseline:0.7, lens:2.8, matched:4.1, wall:2.8), 2.8)
-        XCTAssertEqual(CameraLensFit.outputBlur(baseline:0.7, lens:2.8, matched:1.1, wall:2.8), 2.8)
-        XCTAssertEqual(CameraLensFit.outputBlur(baseline:0.7, lens:1.3, matched:0.2, wall:nil), 0.7)
-    }
-
-    func testDetailCorrectionNeedsPersistentEvidenceAtTheFloor() {
-        var fit = RoomBandwidth.DetailEvidence()
-        XCTAssertFalse(fit.observe(ratio:0.7, at:0, atFloor:true))
-        XCTAssertTrue(fit.observe(ratio:0.7, at:0.2, atFloor:true))
-        XCTAssertFalse(fit.observe(ratio:0.7, at:0.4, atFloor:false))
-        XCTAssertFalse(fit.observe(ratio:0.7, at:0.6, atFloor:true))
-        XCTAssertFalse(fit.observe(ratio:1.0, at:0.8, atFloor:true))
-        XCTAssertFalse(fit.observe(ratio:0.92, at:1.0, atFloor:true))
-        XCTAssertFalse(fit.observe(ratio:0.92, at:1.2, atFloor:true))
-        XCTAssertFalse(fit.observe(ratio:0.7, at:2.5, atFloor:true))
-    }
-
-    func testSyntheticGrainSuppliesOnlyMissingVariance() {
-        XCTAssertEqual(CameraGrain.matchedAmplitude(applied:0, desired:0.3, observed:0.4), 0)
-        XCTAssertEqual(CameraGrain.matchedAmplitude(applied:0.4, desired:0.4, observed:0.4), 0.4)
-        let missing = CameraGrain.matchedAmplitude(applied:0, desired:2, observed:0.5)
-        XCTAssertGreaterThan(missing, 1.5)
-        XCTAssertLessThan(CameraGrain.matchedAmplitude(applied:missing, desired:1, observed:2), missing)
-        XCTAssertEqual(CameraGrain.matchedAmplitude(applied:0.4, desired:.nan, observed:0.4), 0.4)
-    }
-
-    func testMeasuredCameraBandsSurviveOutputMatching() {
-        XCTAssertEqual(CameraGrain.outputBands(peak:3, measured:SIMD4(1,2,4,0.5)), SIMD4(0.75,1.5,3,0.5))
-        XCTAssertEqual(CameraGrain.outputBands(peak:0.5, measured:.zero), SIMD4(0.5,0.5,0.5,0))
-        XCTAssertEqual(CameraGrain.outputBands(peak:0, measured:.zero), .zero)
-    }
-
-    func testMeterReadsIdenticalRegionsAndRejectsAnEmptyMatte() throws {
-        let w = 640, h = 360
-        var surface: CVPixelBuffer?
-        XCTAssertEqual(CVPixelBufferCreate(nil,w,h,kCVPixelFormatType_32BGRA,nil,&surface),kCVReturnSuccess)
-        let pb = try XCTUnwrap(surface)
-        CVPixelBufferLockBaseAddress(pb, [])
-        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb))
-        for row in 0..<h {
-            let p = base.advanced(by:row*CVPixelBufferGetBytesPerRow(pb)).assumingMemoryBound(to:UInt8.self)
-            for x in 0..<w {
-                let bar = (x % 40 < 20 ? 70 : 150)
-                let value = UInt8(bar + (x + row) % 3)
-                for i in 0..<3 { p[4*x+i] = value }
-                p[4*x+3] = 255
-            }
+        XCTAssertEqual(try XCTUnwrap(fit.blur), initial, accuracy: 1e-8)
+        var previous = initial
+        let target = plate.target(camera: 0.25).blur
+        for _ in 0..<900 {
+            observe(&fit, 0.25)
+            fit.advance(seconds: 1.0/30, at: 40, valid: true)
+            let current = try XCTUnwrap(fit.blur)
+            XCTAssertGreaterThanOrEqual(current, previous)
+            XCTAssertLessThanOrEqual(current, target)
+            XCTAssertLessThanOrEqual((current-previous)*30, 0.05 + 1e-12)
+            previous = current
         }
-        CVPixelBufferUnlockBaseAddress(pb, [])
-        let gridWidth = 160, gridHeight = 90
-        let mask = (0..<gridWidth*gridHeight).map { UInt8($0%gridWidth < gridWidth/2 ? 255 : 0) }
-        let match = try XCTUnwrap(RoomBandwidth.measure(pb,coverage:mask,columns:gridWidth,rows:gridHeight))
-        XCTAssertEqual(match.room.sharpness / match.person.sharpness, 1, accuracy:0.08)
-        XCTAssertEqual(try XCTUnwrap(match.room.noise) / XCTUnwrap(match.person.noise), 1, accuracy:0.08)
-        XCTAssertEqual(match.room.chroma, 0)
-        XCTAssertNil(RoomBandwidth.measure(pb,coverage: [UInt8](repeating:0,count:mask.count),columns:gridWidth,rows:gridHeight))
+        XCTAssertEqual(previous, target, accuracy: 0.001)
+    }
+
+    func testLateFirstReadingStartsAtDisplayedBlur() throws {
+        var fit = RoomBandwidth.Fit()
+        fit.advance(seconds: 0, at: 0, valid: false)
+        for _ in 0..<3 { observe(&fit, 0.2) }
+        XCTAssertEqual(fit.blur, 0.8)
+        fit.advance(seconds: 1.0/30, at: 6, valid: false)
+        XCTAssertEqual(fit.blur, 0.8)
+        fit.advance(seconds: 1.0/30, at: 6.1, valid: true)
+        XCTAssertEqual(try XCTUnwrap(fit.blur), 0.8+0.05/30, accuracy: 1e-12)
+    }
+
+    func testIndependentInputRegionsAndEmptyMatte() throws {
+        let w = 640, h = 360, columns = 80, rows = 45
+        let y = (0..<w*h).map { Float(($0 % w) % 40 < 20 ? 70 : 150) + Float($0 % 3) }
+        let mask = (0..<columns*rows).map { UInt8($0%columns < columns/2 ? 255 : 0) }
+        func read(_ mask: [UInt8], _ person: Bool) -> Double? {
+            RoomBandwidth.sharpness(luma: y, width: w, height: h, coverage: mask, columns: columns, rows: rows, person: person)
+        }
+        let room = try XCTUnwrap(read(mask, false)), presenter = try XCTUnwrap(read(mask, true))
+        XCTAssertEqual(room/presenter, 1, accuracy: 0.08)
+        XCTAssertNil(read([UInt8](repeating: 0, count: mask.count), true))
+    }
+
+    func testSharpeningUsesTheMeasuredFloorAndNeverAddsWallDefocus() {
+        let sharpener = RoomBandwidth.Reference(floor: 0.7, neutral: 0.4, trial: 0.5, sharpen: true)
+        let target = sharpener.target(camera: 0.5)
+        XCTAssertEqual(target.blur, 0.7)
+        XCTAssertEqual(target.detail, 1, accuracy: 1e-12)
+        XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.7, lens: 2.8, matched: 4.1, wall: 2.8), 2.8)
     }
 }

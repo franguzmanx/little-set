@@ -13,12 +13,11 @@ struct CameraGrain {
         .cropped(to: CGRect(x: 0, y: 0, width: side, height: side * 3))
     struct Atlas { let old, current: CIImage; let phase: SIMD2<Float>; let blend, vignette: Float; let deepScales: SIMD2<Float> }
     private(set) var atlas: Atlas?
-    private(set) var rms: Float = 0
-    private(set) var cameraRMS: Float = 0
-    private var cameraBands = SIMD4<Float>.zero
-    private var outputMatched = false
-    private(set) var chromaRMS = SIMD2<Float>.zero
-    var source: String { outputMatched ? "presenter-output" : hasCalibration ? "settled-flat-pairs" : "neutral" }
+    private var oldRMS: Float = 0, targetRMS: Float = 0
+    private var oldChroma = SIMD2<Float>.zero, targetChroma = SIMD2<Float>.zero
+    var rms: Float { oldRMS + (targetRMS - oldRMS) * blendStep }
+    var chromaRMS: SIMD2<Float> { oldChroma + (targetChroma - oldChroma) * blendStep }
+    var source: String { hasCalibration ? "settled-flat-pairs" : "neutral" }
 
     private struct Sample { let rgb: [UInt8]; let coverage: [UInt8] }
     private struct Estimate { let luma: SIMD4<Float>; let chroma: SIMD2<Float> }
@@ -142,6 +141,7 @@ struct CameraGrain {
 
     private static func reading(_ a: Sample, _ b: Sample) -> Estimate? {
         var bands = [[Float]](repeating: [], count: 4)
+        var foregroundBands = bands
         var crReadings = [Float](), cbReadings = [Float]()
         var la = [Float](repeating: 0, count: 64), lb = [Float](repeating: 0, count: 64)
         var rga = [Float](repeating: 0, count: 64), rgb = [Float](repeating: 0, count: 64)
@@ -202,6 +202,9 @@ struct CameraGrain {
                 let effectiveY = min(max(rms, spatialY), 2.0 * rms)
                 let band = level <= 16 ? 3 : level < 96 ? 0 : level < 144 ? 1 : 2
                 bands[band].append(effectiveY)
+                if min(a.coverage[cell], b.coverage[cell]) > 250 {
+                    foregroundBands[band].append(effectiveY)
+                }
                 if band != 3 {
                     let rgMean = rgSum / 64, bgMean = bgSum / 64
                     let rgTemp = sqrt(max(0, rgSum2/64 - rgMean*rgMean)/2)
@@ -215,10 +218,15 @@ struct CameraGrain {
         }
         let nonDeepCount = bands[0].count + bands[1].count + bands[2].count
         guard nonDeepCount >= 18 else { return nil }
-        var raw = SIMD4(bands[0].count >= 8 ? median(bands[0]) : 0,
-                        bands[1].count >= 8 ? median(bands[1]) : 0,
-                        bands[2].count >= 8 ? median(bands[2]) : 0,
-                        bands[3].count >= 12 ? median(bands[3]) : 0)
+        // At the same displayed brightness, the ISP may denoise a face and a
+        // distant wall differently. Prefer stationary, independently verified
+        // presenter patches when they cover a band. Otherwise use the sensor field.
+        var raw = SIMD4<Float>.zero
+        for band in 0..<4 {
+            let minimum = band == 3 ? 12 : 8
+            let trusted = foregroundBands[band].count >= minimum ? foregroundBands[band] : bands[band]
+            if trusted.count >= minimum { raw[band] = median(trusted) }
+        }
         // Busy real rooms can split flat patches across brightness bands without
         // reaching 8 in any single band. Pool verified non-deep patches as fallback.
         if raw.x == 0 && raw.y == 0 && raw.z == 0 {
@@ -243,11 +251,11 @@ struct CameraGrain {
     /// Rebase frame counters when handing calibration over to a newly created Stage (calls = 0).
     mutating func rebaseFrame(to frame: Int = 0) {
         next = frame
-        lastEstimate = nil
-        previous = nil
+        interruptPair()
     }
 
     private mutating func measure(camera: CIImage, people: CIImage, frame: Int, valid: Bool, reportedGain: Double?, context: CIContext) {
+        guard valid else { interruptPair(); return }
         if let reportedGain, reportedGain.isFinite, reportedGain > 0 {
             if let gain {
                 let deltaEV = abs(log2(reportedGain / gain))
@@ -261,8 +269,7 @@ struct CameraGrain {
                 if hasCalibration { recalibrate(at: frame) }
             }
         }
-        guard valid else { interruptPair(); return }
-        guard !calibrated, frame >= next, let now = sample(camera, people, context:context) else { return }
+        guard !calibrated, blendStep == 1, frame >= next, let now = sample(camera, people, context:context) else { return }
         guard let first = previous else { previous = now; next = frame+1; return }
         previous = nil
         next = frame+1
@@ -288,16 +295,12 @@ struct CameraGrain {
             guard values[2]-values[0] <= max(0.25, 0.25*values[1]) else { continue }
             acceptedChroma[c] = values[1]
         }
-        cameraRMS = SIMD3(accepted.x,accepted.y,accepted.z).max()
-        cameraBands = accepted
-        // The final-surface meter includes tone mapping, quantization and noise
-        // already present in the room. Keep its fit when an exposure pair settles.
-        if outputMatched {
-            installOutputAtlas()
-            calibrated = true
-            hasCalibration = true
-            return
-        }
+        // An empty consensus means insufficient evidence. Keep sampling with
+        // the previous atlas until a non-deep band is independently confirmed.
+        let peak = max(accepted.x, accepted.y, accepted.z)
+        guard peak > 0 else { return }
+        oldRMS = rms
+        oldChroma = chromaRMS
         let nextAtlas = Self.noise(accepted, chroma: acceptedChroma)
         let nextDeep = accepted.x > 0 ? min(1, accepted.w / accepted.x) : 0
         if hasCalibration {
@@ -310,57 +313,17 @@ struct CameraGrain {
             blendStep = 1
         }
         current = nextAtlas
-        rms = SIMD3(accepted.x,accepted.y,accepted.z).max()
-        chromaRMS = acceptedChroma
+        targetRMS = peak
+        targetChroma = acceptedChroma
         deepScale = nextDeep
         calibrated = true
         hasCalibration = true
     }
 
-    /// Remove the variance already present in the graded plate before adding
-    /// synthetic grain. The sigma-one high pass retains 0.872 of white-noise RMS.
-    static func matchedAmplitude(applied: Float, desired: Double, observed: Double) -> Float {
-        guard desired.isFinite, observed.isFinite, desired >= 0, observed >= 0 else { return applied }
-        if abs(desired - observed) < max(0.015, desired * 0.025) { return applied }
-        let delta = (desired * desired - observed * observed) / (0.872 * 0.872)
-        return Float(sqrt(max(0, Double(applied * applied) + 0.78 * delta)))
-    }
-
-    mutating func matchOutput(_ pair: RoomBandwidth.Pair) {
-        guard let personNoise = pair.person.noise, let roomNoise = pair.room.noise,
-              let personChroma = pair.person.chroma, let roomChroma = pair.room.chroma else { return }
-        let luma = Self.matchedAmplitude(applied:rms, desired:personNoise, observed:roomNoise)
-        // Two independent colour-difference channels contribute to R minus B.
-        let color = Self.matchedAmplitude(applied:simd_length(chromaRMS),
-                                          desired:personChroma, observed:roomChroma)
-        let chroma = chromaRMS == .zero ? SIMD2<Float>(repeating:color / sqrt(2)) : simd_normalize(chromaRMS) * color
-        guard abs(luma - rms) > 0.015 || simd_length(chroma - chromaRMS) > 0.025 else { return }
-        outputMatched = true
-        rms = luma
-        chromaRMS = chroma
-        installOutputAtlas()
-    }
-
-    /// Retain the camera's shadow/midtone/highlight response while fitting its
-    /// overall amplitude to the delivered room. Keep the measured deep-black RMS.
-    static func outputBands(peak: Float, measured: SIMD4<Float>) -> SIMD4<Float> {
-        let high = max(measured.x, measured.y, measured.z)
-        guard high > 0 else { return SIMD4(peak, peak, peak, 0) }
-        return SIMD4(peak * measured.x / high, peak * measured.y / high,
-                     peak * measured.z / high, measured.w)
-    }
-
-    private mutating func installOutputAtlas() {
-        let bands = Self.outputBands(peak:rms, measured:cameraBands)
-        current = Self.noise(bands, chroma:chromaRMS)
-        deepScale = bands.x > 0 ? min(1, bands.w / bands.x) : 0
-        blendStep = 1
-    }
-
     mutating func apply(to room: CIImage, camera: CIImage, people: CIImage, frame: Int, vignette: CGFloat,
-                        protectToe: Bool, valid: Bool, reportedGain: Double?, captureAtlas: Bool = false, context: CIContext = ciContext) -> CIImage {
+                        protectToe: Bool, valid: Bool, reportedGain: Double?, seconds: Double = 1.0 / 30, captureAtlas: Bool = false, context: CIContext = ciContext) -> CIImage {
         measure(camera: camera, people: people, frame: frame, valid: valid, reportedGain: reportedGain, context:context)
-        if blendStep < 1 { blendStep = min(1, blendStep + 1.0 / 30.0) }
+        if valid, blendStep < 1 { blendStep = min(1, blendStep + Float(min(0.15, max(0, seconds)))) }
         let phase = CIVector(x: CGFloat(Self.pick(0..<Self.side)), y: CGFloat(Self.pick(0..<Self.side)))
         lastPhase = phase
         let mix = CGFloat(blendStep)
@@ -406,7 +369,7 @@ struct CameraGrain {
         vec2 at=mod(floor(destCoord())+phase,128.0)+0.5;
         float supported = smoothstep(16.0/255.0,32.0/255.0,level);
         vec3 n=grain(current,at,level) * mix(deepScales.y,1.0,supported);
-        if(blend<1.0) { n=mix(grain(old,at,level)*mix(deepScales.x,1.0,supported),n,blend)*inversesqrt((1.0-blend)*(1.0-blend)+blend*blend); }
+        if(blend<1.0) { n=mix(grain(old,at,level)*mix(deepScales.x,1.0,supported),n,blend); }
         vec3 slope=max(vec3(1.0/12.92),(2.4/1.055)*pow(o,vec3(1.0-1.0/2.4)));
         return vec4(o+n*(32.0/255.0)*slope,pixel.a);
     }

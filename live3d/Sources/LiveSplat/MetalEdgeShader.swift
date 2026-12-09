@@ -326,7 +326,7 @@ float4 roomPixel(Tex base, Tex old, Tex grain, float2 q, constant float4 *u) {
     float supported = smoothstep(16.0/255.0, 32.0/255.0, roomEncode(y));
     float3 n = sensorNoise(grain, p, y) * mix(u[5].w, 1.0f, supported);
     if (f < 1)
-        n = mix(sensorNoise(old, p, y) * mix(u[4].w, 1.0f, supported), n, f) * rsqrt((1 - f) * (1 - f) + f * f);
+        n = mix(sensorNoise(old, p, y) * mix(u[4].w, 1.0f, supported), n, f);
     float3 slope = max(float3(1. / 12.92), (2.4 / 1.055) * pow(o, float3(1. - 1. / 2.4)));
     return float4(o + n * (32. / 255.) * slope, b.a);
 }

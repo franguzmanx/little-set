@@ -181,6 +181,15 @@ final class CameraToneOpeningTests: XCTestCase {
         XCTAssertGreaterThan(grain.rms,0.3)
         XCTAssertLessThan(grain.rms,3)
         let accepted = grain.rms
+        // A new stage starts counting frames at zero on the same capture.
+        var replacement = grain
+        replacement.rebaseFrame()
+        XCTAssertEqual(replacement.rms, accepted)
+        for i in 0..<12 {
+            _ = replacement.apply(to: room, camera: frames[i%2], people: mask, frame: i, vignette: 0,
+                                  protectToe: true, valid: false, reportedGain: 3200, context: context)
+            XCTAssertEqual(replacement.rms, accepted)
+        }
         for i in 65..<80 { feed(i,false,800) }
         XCTAssertEqual(grain.rms,accepted)
         // Minor AE breathing (~10% gain nudge) and larger AE steps must not flash grain to zero.

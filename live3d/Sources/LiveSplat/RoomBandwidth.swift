@@ -1,41 +1,8 @@
 import Accelerate
-import CoreVideo
+import CoreImage
 
-/// Display-space measurements on the delivered BGRA surface. Pixels near a matte
-/// transition never enter either population. All distances are in output pixels.
+/// Estimate fine/mid edge energy on independent camera and reference-plate inputs.
 enum RoomBandwidth {
-    struct Reading {
-        let sharpness: Double
-        let noise, chroma: Double?
-    }
-    struct Pair {
-        let person, room: Reading
-    }
-
-    private struct Power {
-        var n = 0
-        var sum = 0.0, squares = 0.0
-        mutating func add(_ value: Float) {
-            let x = Double(value)
-            sum += x
-            squares += x*x
-            n += 1
-        }
-        var deviation: Double? {
-            guard n >= 128 else { return nil }
-            return sqrt(max(0, squares / Double(n) - pow(sum / Double(n), 2)))
-        }
-    }
-
-    private struct Bands {
-        var fine = 0.0, mid = 0.0
-        var residual = Power(), color = Power()
-        var reading: Reading? {
-            guard mid > 80, fine > 0 else { return nil }
-            return Reading(sharpness:fine/mid, noise:residual.deviation, chroma:color.deviation)
-        }
-    }
-
     /// Erode both regions by a display-space margin before measuring them.
     private static func regions(_ mask: [UInt8], columns: Int, rows: Int, width: Int, height: Int) -> [UInt8] {
         let rx = max(1, Int((12 * Double(columns) / Double(width)).rounded()))
@@ -78,104 +45,101 @@ enum RoomBandwidth {
         return code == kvImageNoError ? result : nil
     }
 
-    static func measure(_ surface: CVPixelBuffer, coverage: [UInt8], columns: Int, rows: Int) -> Pair? {
-        let w = CVPixelBufferGetWidth(surface), h = CVPixelBufferGetHeight(surface)
-        guard w >= 64, h >= 64, columns > 0, rows > 0, coverage.count == columns * rows,
-              CVPixelBufferGetPixelFormatType(surface) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(surface, .readOnly) == kCVReturnSuccess else { return nil }
-        var y = [Float](repeating: 0, count: w * h), color = y
-        do {
-            defer { CVPixelBufferUnlockBaseAddress(surface, .readOnly) }
-            guard let base = CVPixelBufferGetBaseAddress(surface) else { return nil }
-            for row in 0..<h {
-                let p = base.advanced(by: row * CVPixelBufferGetBytesPerRow(surface)).assumingMemoryBound(to: UInt8.self)
-                for x in 0..<w {
-                    let b = Float(p[4*x]), g = Float(p[4*x+1]), r = Float(p[4*x+2])
-                    y[row*w+x] = 0.114*b + 0.587*g + 0.299*r
-                    color[row*w+x] = r-b
-                }
-            }
-        }
-        guard let fine = blur(y, width:w, height:h, sigma:0.8),
-              let noise = blur(y, width:w, height:h, sigma:1),
-              let grad = blur(y, width:w, height:h, sigma:1.5),
-              let middle = blur(y, width:w, height:h, sigma:2),
-              let broad = blur(y, width:w, height:h, sigma:4),
-              let chroma = blur(color, width:w, height:h, sigma:1) else { return nil }
-        let region = regions(coverage, columns:columns, rows:rows, width:w, height:h)
-        let xCell = (0..<w).map { $0*columns/w }
-        var gradient = [Float](repeating:0, count:w*h)
-        var ranks = [[Float]](repeating:[], count:3)
-        for row in 1..<h-1 {
-            let cellRow = row*rows/h * columns
-            for x in 1..<w-1 {
-                let i = row*w+x
-                let dx = grad[i-w+1] + 2*grad[i+1] + grad[i+w+1] - grad[i-w-1] - 2*grad[i-1] - grad[i+w-1]
-                let dy = grad[i+w-1] + 2*grad[i+w] + grad[i+w+1] - grad[i-w-1] - 2*grad[i-w] - grad[i-w+1]
-                gradient[i] = dx*dx + dy*dy
-                if row % 4 == 0, x % 4 == (row/4)%4 {
-                    let r = Int(region[cellRow+xCell[x]])
-                    if r != 0 { ranks[r].append(gradient[i]) }
-                }
-            }
-        }
-        guard ranks[1].count >= 200, ranks[2].count >= 200 else { return nil }
-        var edge = [Float](repeating:0,count:3), flat = edge
-        for r in 1...2 {
-            ranks[r].sort()
-            edge[r] = ranks[r][ranks[r].count*9/10]
-            flat[r] = ranks[r][ranks[r].count*3/10]
-        }
-        // Sparse samples suffice for the percentiles. Noise variance in a dark
-        // garment can depend on a few hundred pixels, so integrate all of them.
-        var sums = [Bands](repeating:Bands(), count:3)
-        for row in 1..<h-1 {
-            let cellRow = row*rows/h * columns
-            for x in 1..<w-1 {
-                let r = Int(region[cellRow+xCell[x]])
-                guard r != 0 else { continue }
-                let i = row*w+x
-                if gradient[i] > edge[r] {
-                    sums[r].fine += Double(abs(y[i]-fine[i]))
-                    sums[r].mid += Double(abs(middle[i]-broad[i]))
-                } else if gradient[i] < flat[r], y[i] > 30, y[i] < 220 {
-                    sums[r].residual.add(y[i]-noise[i])
-                    sums[r].color.add(color[i]-chroma[i])
-                }
-            }
-        }
-        guard let p = sums[1].reading, let r = sums[2].reading else { return nil }
-        return Pair(person:p, room:r)
+    static func sharpness(_ image: CIImage, coverage: [UInt8], columns: Int, rows: Int, person: Bool) -> Double? {
+        let w = Int(image.extent.width), h = Int(image.extent.height)
+        guard w == Int(W), h == Int(H), columns > 0, rows > 0, coverage.count == columns * rows else { return nil }
+        let luma = LensEdges.lumaMap(image)
+        return sharpness(luma: luma, width: w, height: h, coverage: coverage,
+                         columns: columns, rows: rows, person: person)
     }
 
-    /// Integrate sustained loss of detail at the optical floor. A large
-    /// deficit settles faster than a marginal one, but a lone soft frame
-    /// cannot engage sharpening, even after a gap without the presenter.
-    struct DetailEvidence {
-        private var last: Double?
-        private var deficit = 0.0
+    static func sharpness(luma: [Float], width w: Int, height h: Int, coverage: [UInt8],
+                          columns: Int, rows: Int, person: Bool) -> Double? {
+        guard w >= 64, h >= 64, columns > 0, rows > 0, luma.count == w*h,
+              coverage.count == columns*rows else { return nil }
+        let region = regions(coverage, columns: columns, rows: rows, width: w, height: h)
+        guard let fine = blur(luma, width: w, height: h, sigma: 0.8),
+              let grad = blur(luma, width: w, height: h, sigma: 1.5),
+              let middle = blur(luma, width: w, height: h, sigma: 2),
+              let broad = blur(luma, width: w, height: h, sigma: 4) else { return nil }
+        var samples: [(gradient: Float, index: Int)] = []
+        for y in stride(from: 4, to: h-4, by: 4) {
+            let cell = (y * rows / h) * columns
+            for x in stride(from: 4 + (y/4)%4, to: w-4, by: 4) where region[cell + x*columns/w] == (person ? 1 : 2) {
+                let i = y*w+x
+                let dx = grad[i+1]-grad[i-1], dy = grad[i+w]-grad[i-w]
+                samples.append((dx*dx+dy*dy, i))
+            }
+        }
+        guard samples.count >= 200 else { return nil }
+        let threshold = samples.map(\.gradient).sorted()[samples.count*9/10]
+        var high = 0.0, mid = 0.0
+        for (gradient, i) in samples where gradient > threshold {
+            high += Double(abs(luma[i]-fine[i]))
+            mid += Double(abs(middle[i]-broad[i]))
+        }
+        return mid > 80 && high > 0 ? high/mid : nil
+    }
 
-        mutating func observe(ratio: Double, at time: Double, atFloor: Bool) -> Bool {
-            guard atFloor, ratio > 0, ratio < 0.96 else {
-                last = nil
-                deficit = 0
-                return false
-            }
-            defer { last = time }
-            guard let last, time > last, time-last <= 0.5 else {
-                deficit = 0
-                return false
-            }
-            deficit += -log(ratio) * min(time-last, 0.25)
-            return deficit >= 0.06
+    /// Both reference points are generated from the bare plate. Neither depends
+    /// on the currently applied blur, sharpener or synthetic grain.
+    struct Reference {
+        let floor: Double
+        let neutral: Double
+        let trial: Double
+        let sharpen: Bool
+
+        func target(camera: Double) -> (blur: Double, detail: Double) {
+            let slope = log(trial / neutral)
+            guard abs(slope) > 0.035, (slope > 0) == sharpen else { return (floor, 0) }
+            let steps = max(0, log(camera / neutral) / slope)
+            return sharpen ? (floor, min(3, steps)) : (floor + min(3, steps * 0.7), 0)
         }
     }
 
-    /// Fine/mid energy falls as the Gaussian variance increases. Limit each
-    /// correction so subject motion cannot produce a visible focus pull.
-    static func nextBlur(applied: Double, pair: Pair, floor: Double) -> Double {
-        let error = log(pair.room.sharpness / pair.person.sharpness)
-        if abs(error) < 0.035 { return max(floor, applied) }
-        return max(floor, applied + min(0.55, max(-0.55, 1.10 * error)))
+    struct CameraHistory {
+        private var samples = [Double]()
+
+        mutating func median(adding camera: Double) -> Double? {
+            guard camera.isFinite, camera > 0 else { return nil }
+            samples.append(camera)
+            if samples.count > 5 { samples.removeFirst() }
+            guard samples.count >= 3 else { return nil }
+            return samples.sorted()[samples.count/2]
+        }
+    }
+
+    struct Fit {
+        var camera = CameraHistory()
+        private(set) var blur: Double?
+        private(set) var detail = 0.0
+        private var goal: (blur: Double, detail: Double)?
+
+        private var streamStart: Double?
+
+        mutating func aim(cameraMedian: Double, reference: Reference, applied: Double) {
+            let target = reference.target(camera: cameraMedian)
+            if let goal, abs(goal.blur-target.blur) < 0.075, abs(goal.detail-target.detail) < 0.10 { return }
+            goal = target
+            if blur == nil { blur = applied }
+        }
+
+        // Only the target depends on the plate. The last five admitted camera
+        // readings remain valid across room changes and rejected frames.
+        mutating func interrupt() { goal = nil }
+
+        mutating func advance(seconds: Double, at time: Double, valid: Bool) {
+            if streamStart == nil { streamStart = time }
+            guard valid, let goal, let current = blur else { return }
+            let age = time - (streamStart ?? time)
+            let opening = (0..<2).contains(age)
+            let dt = min(0.15, max(0, seconds))
+            func step(_ value: Double, to target: Double, rate: Double) -> Double {
+                let error = (target-value) * -expm1(-dt/(opening ? 0.35 : 1.5))
+                return value + min(rate*dt, max(-rate*dt, error))
+            }
+            blur = step(current, to: goal.blur, rate: opening ? 0.65 : 0.05)
+            detail = step(detail, to: goal.detail, rate: opening ? 1.5 : 0.12)
+        }
     }
 }
