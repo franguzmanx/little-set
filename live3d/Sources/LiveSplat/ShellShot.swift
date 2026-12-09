@@ -7,9 +7,15 @@
 //   - preferences go to a private defaults suite, removed at the end.
 // UI_SHOT=<png> UI_SCREEN=main|settings|menubar APPEARANCE=light|dark [ACCOUNT=free|pro] [RECORDING=1] [UI_WIDTH=<pt>]  LiveSplat <set> <out>
 //   menubar: the menu bar glyph as macOS tints a template image, on a light and a dark bar (no window at all).
+// Rooms interface (RoomsUI.swift), main screen only:
+//   UI_STATE=resting|hover|strip|menu|pull   resting: the pointer has left (only the room's name); hover: arrows and `···`; strip, menu:
+//     open; pull: the picture in the same video layer the live window uses, under the FocusPull sheet held at its softest.
+//   UI_DEMO_ROOMS=<n>   n made-up rooms from the given set's own picture (tinted), so no room installed on this Mac is shown.
+//   UI_SILHOUETTE=1     a plain grey head and shoulders where the person would be.  LIVE_APP=<name>  the app in "Live in <app>".
 import SwiftUI
 import AppKit
 import AVFoundation
+import CoreImage
 
 enum UIShot {
     static let env = ProcessInfo.processInfo.environment
@@ -46,9 +52,12 @@ final class ShotWindow: NSWindow {
 /// The main window as the product shows it, with the set's still picture under the controls.
 private struct MainShot: View {
     let picture: NSImage?
+    var silhouette = false
     var body: some View {
         ZStack {
-            if let pic = picture { Image(nsImage: pic).resizable().aspectRatio(contentMode: .fill) } else { Color.gray }
+            if UIShot.env["UI_STATE"] == "pull", let pic = picture { VideoLayerPicture(picture: pic) }
+            else if let pic = picture { Image(nsImage: pic).resizable().aspectRatio(contentMode: .fill) } else { Color.gray }
+            if silhouette { Silhouette() }
             MainOverlay()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
@@ -80,13 +89,21 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         default: model.callCamera = .notIncluded
         }
         if let id = UIShot.env["NOTICE"] { model.notice = Notice.named(id) }
+        var stillPicture = model.room.flatMap { RoomCatalog.picture(for: $0, thumbnail: false) }
+        if let n = Int(UIShot.env["UI_DEMO_ROOMS"] ?? ""), n > 0, let demo = DemoRooms.make(count: n, from: URL(fileURLWithPath: platesDir)) {
+            let state = UIShot.env["UI_STATE"] ?? "hover"
+            model.setForShot(rooms: demo.rooms, pictures: demo.pictures, committed: demo.rooms[min(1, n - 1)].id,
+                             stripOpen: state == "strip", menuOpen: state == "menu", pulling: state == "pull")
+            stillPicture = demo.pictures[demo.rooms[min(1, n - 1)].id]
+        }
+        if UIShot.env["UI_STATE"] == "resting" { model.idle = true }
         if UIShot.env["UI_OFF"] == "1" { model.on = false }
         if UIShot.env["RECORDING"] == "1" { ClipUI.shared.recording = true; ClipUI.shared.seconds = 12; model.recordClip = { } }
         if screen == "menubar" { menuBarShot(); exit(0) }
 
         let w: NSWindow
         if screen == "main" {
-            let hc = NSHostingController(rootView: MainShot(picture: model.room.flatMap { RoomCatalog.picture(for: $0, thumbnail: false) }).environment(model).environment(\.controlActiveState, .key))
+            let hc = NSHostingController(rootView: MainShot(picture: stillPicture, silhouette: UIShot.env["UI_SILHOUETTE"] == "1").environment(model).environment(\.controlActiveState, .key))
             hc.sizingOptions = []
             w = ShotWindow(contentViewController: hc)
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -157,5 +174,93 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
 
     private func fail(_ message: String, _ code: Int32) -> Never {
         FileHandle.standardError.write(Data("ui shot: \(message)\n".utf8)); exit(code)
+    }
+}
+
+/// Made-up rooms for interface pictures: the set's own picture in a few tints, with plain names. Nothing installed on this Mac, so a
+/// picture of the interface can never show a private room.
+enum DemoRooms {
+    static let looks: [(name: String, hue: Double, saturation: Double, brightness: Double)] = [
+        ("Sample Room", 0, 1, 0), ("Warm Study", -0.25, 1.35, 0.02), ("Blue Hour", 0.9, 1.2, -0.12),
+        ("Sage Corner", 0.55, 1.3, 0), ("Evening", -0.1, 0.9, -0.22), ("Linen", 0.2, 0.55, 0.06),
+    ]
+
+    static func make(count: Int, from directory: URL) -> (rooms: [RoomInfo], pictures: [String: NSImage])? {
+        guard let url = RoomCatalog.beautyURL(in: directory), let base = CIImage(contentsOf: url) else { return nil }
+        let context = CIContext()
+        var rooms: [RoomInfo] = [], pictures: [String: NSImage] = [:]
+        for i in 0..<count {
+            let look = looks[i % looks.count]
+            let id = "demo-\(i)"
+            let tinted = base
+                .applyingFilter("CIHueAdjust", parameters: [kCIInputAngleKey: look.hue])
+                .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: look.saturation, kCIInputBrightnessKey: look.brightness])
+            guard let cg = context.createCGImage(tinted, from: base.extent) else { return nil }
+            pictures[id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            rooms.append(RoomInfo(id: id, name: i < looks.count ? look.name : "\(look.name) \(i / looks.count + 1)", detail: "",
+                                  symbol: "house", directory: directory))
+        }
+        return (rooms, pictures)
+    }
+}
+
+/// A plain grey head and shoulders, as in the approved mock: where the person would stand. Not a photo of anyone.
+private struct Silhouette: View {
+    var body: some View {
+        GeometryReader { box in
+            let w = box.size.width * 0.44, h = w * 0.75
+            Canvas { ctx, size in
+                let s = size.width / 200
+                ctx.fill(Path(ellipseIn: CGRect(x: 66 * s, y: 18 * s, width: 68 * s, height: 68 * s)), with: .color(Color(white: 0.23)))
+                var body = Path()
+                body.move(to: CGPoint(x: 22 * s, y: 150 * s))
+                body.addCurve(to: CGPoint(x: 100 * s, y: 92 * s), control1: CGPoint(x: 26 * s, y: 110 * s), control2: CGPoint(x: 56 * s, y: 92 * s))
+                body.addCurve(to: CGPoint(x: 178 * s, y: 150 * s), control1: CGPoint(x: 144 * s, y: 92 * s), control2: CGPoint(x: 174 * s, y: 110 * s))
+                body.closeSubpath()
+                ctx.fill(body, with: .color(Color(white: 0.23)))
+            }
+            .frame(width: w, height: h)
+            .position(x: box.size.width / 2, y: box.size.height - h / 2)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// UI_STATE=pull: the still picture in an AVSampleBufferDisplayLayer, as the live window shows the camera, so the picture checks
+/// the FocusPull sheet over the real layer type.
+private struct VideoLayerPicture: NSViewRepresentable {
+    let picture: NSImage
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(); view.wantsLayer = true
+        let display = AVSampleBufferDisplayLayer()
+        display.videoGravity = .resizeAspectFill
+        display.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        view.layer?.addSublayer(display)
+        if let cg = picture.cgImage(forProposedRect: nil, context: nil, hints: nil), let sample = Self.sample(cg) { display.enqueue(sample) }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        view.layer?.sublayers?.first?.frame = view.bounds
+    }
+
+    private static func sample(_ cg: CGImage) -> CMSampleBuffer? {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, cg.width, cg.height, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &buffer)
+        guard let buffer else { return nil }
+        CIContext().render(CIImage(cgImage: cg), to: buffer)
+        var format: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format)
+        guard let format else { return nil }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample)
+        if let sample, let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true), CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        return sample
     }
 }
