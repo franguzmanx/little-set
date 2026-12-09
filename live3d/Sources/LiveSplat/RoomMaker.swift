@@ -3,7 +3,30 @@ import Darwin
 import Foundation
 import Observation
 
-struct RoomCreationProgress: Sendable {
+/// The four stages the owner sees while a room is made. roomgen reports finer stages (README.md of tools/roomgen: validate, day,
+/// extend, night, glass, balls, pack, check); they fold into these, so the wait pill changes a few times, calmly.
+enum RoomCreationStage: String, Sendable, Equatable, CaseIterable, Comparable {
+    case checking, designing, lighting, finishing
+
+    static func < (a: Self, b: Self) -> Bool { allCases.firstIndex(of: a)! < allCases.firstIndex(of: b)! }
+
+    init?(roomgen stage: String) {
+        switch stage {
+        case "validate": self = .checking
+        case "day", "extend": self = .designing
+        case "night", "glass", "balls": self = .lighting
+        case "pack", "check": self = .finishing
+        default: return nil
+        }
+    }
+
+    func label(editing: Bool) -> String {
+        L10n.t(editing && self == .designing ? "maker.stage.changing" : "maker.stage.\(rawValue)")
+    }
+}
+
+struct RoomCreationProgress: Sendable, Equatable {
+    var stage: RoomCreationStage? = nil
     let fraction: Double?
 }
 
@@ -15,6 +38,7 @@ struct CreatedRoomResult: Sendable {
 enum RoomMakerError: Error, LocalizedError, Equatable {
     case personInPhoto(String), policyRefused(String), promptTooLong(maxCharacters: Int), emptyPrompt
     case networkUnavailable(String), cancelled, generationFailed(String), noCreditsRemaining, comingSoon
+    case photoUnusable(String)
 
     var chargesCredit: Bool { false }
     var errorDescription: String? {
@@ -28,6 +52,22 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .generationFailed: return L10n.t("maker.failed")
         case .noCreditsRemaining: return L10n.t("maker.exhausted")
         case .comingSoon: return L10n.t("maker.soon")
+        case .photoUnusable: return L10n.t("maker.photoBad")
+        }
+    }
+
+    /// roomgen's error codes (tools/roomgen README.md). gate_failed also covers a photo that cannot be used; its message says so.
+    static func roomgen(code: String?, message: String?) -> RoomMakerError {
+        switch code {
+        case "person_detected": return .personInPhoto("")
+        case "policy_refused": return .policyRefused("")
+        case "network_error": return .networkUnavailable("")
+        case "prompt_too_long": return .promptTooLong(maxCharacters: 500)
+        case "cancelled": return .cancelled
+        case "gate_failed":
+            let text = (message ?? "").lowercased()
+            return text.contains("photo") || text.contains("camera") ? .photoUnusable("") : .generationFailed("")
+        default: return .generationFailed("")
         }
     }
 }
@@ -47,6 +87,116 @@ struct ComingSoonRoomMaker: RoomMaker {
     func editRoom(sourceRoomURL: URL, prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult { throw RoomMakerError.comingSoon }
     func cancelCurrentJob() {}
 }
+
+// MARK: Diagnostics
+
+/// Where room making writes its diagnostics: live.log, unless a test listens instead. Every failure writes its cause (L019).
+enum RoomMakerLog {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var sink: (@Sendable (String) -> Void)?
+
+    static func write(_ line: String) {
+        let listener = lock.withLock { sink }
+        if let listener { listener(line) } else { logLine(line) }
+    }
+
+    /// Tests only: send lines here instead of live.log. nil goes back to live.log.
+    static func redirect(_ listener: (@Sendable (String) -> Void)?) { lock.withLock { sink = listener } }
+}
+
+/// Takes secrets out of text before it is written to a log: bearer headers, key=value secrets, known token shapes, long opaque
+/// strings, and the exact values given (the token file's contents, secret-looking environment values). The home folder becomes ~.
+enum SecretScrubber {
+    static let redacted = "[redacted]"
+    private static let rules: [(NSRegularExpression, String)] = [
+        (#"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+"#, "Bearer " + redacted),
+        (#"(?i)\b([A-Za-z0-9_\-]*(?:authorization|api[_\-]?key|apikey|access[_\-]?token|refresh[_\-]?token|token|secret|password|passwd|credential)s?)(["']?\s*[:=]\s*["']?)[^\s"',;}\]]+"#, "$1$2" + redacted),
+        (#"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"#, redacted),
+        (#"\b(?:sk|pk|rk)[-_](?:live[-_]|test[-_]|proj[-_]|ant[-_])?[A-Za-z0-9_\-]{12,}"#, redacted),
+        (#"\b(?:gh[pousr]_|github_pat_|xox[abprs]-|AKIA|AIza)[A-Za-z0-9_\-]{10,}"#, redacted),
+        (#"\b[A-Za-z0-9+_\-]{40,}={0,2}"#, redacted),
+    ].map { (try! NSRegularExpression(pattern: $0.0), $0.1) }
+
+    static func scrub(_ text: String, secrets: [String] = [], home: String = NSHomeDirectory()) -> String {
+        var out = text
+        for secret in secrets.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where secret.count >= 6 {
+            out = out.replacingOccurrences(of: secret, with: redacted)
+        }
+        for (rule, template) in rules {
+            out = rule.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: template)
+        }
+        if home.count > 1 { out = out.replacingOccurrences(of: home, with: "~") }
+        return out
+    }
+
+    /// Values of the process environment whose names look secret, so a script that prints its environment leaks nothing.
+    static func secretValues(in environment: [String: String]) -> [String] {
+        environment.compactMap { key, value in
+            key.range(of: "TOKEN|SECRET|PASSWORD|API_?KEY|_KEY$|CREDENTIAL|AUTH", options: [.regularExpression, .caseInsensitive]) != nil ? value : nil
+        }
+    }
+}
+
+/// The last lines a child process wrote to stderr, bounded by lines and bytes. Drained on its own queue so a chatty child can never
+/// block on a full pipe while stdout is read.
+final class StderrTail: @unchecked Sendable {
+    let maxLines: Int, maxBytes: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private let finished = DispatchSemaphore(value: 0)
+
+    init(maxLines: Int = 20, maxBytes: Int = 4096) { self.maxLines = maxLines; self.maxBytes = maxBytes }
+
+    func drain(_ handle: FileHandle) {
+        DispatchQueue.global(qos: .utility).async {
+            while true {
+                let bytes = handle.availableData
+                if bytes.isEmpty { break }
+                self.append(bytes)
+            }
+            self.finished.signal()
+        }
+    }
+
+    func append(_ bytes: Data) {
+        lock.withLock {
+            data.append(bytes)
+            if data.count > maxBytes * 2 { data = Data(data.suffix(maxBytes)) }
+        }
+    }
+
+    /// Wait for the end of the stream (the child exited), at most `timeout`.
+    func wait(timeout: TimeInterval = 2) { _ = finished.wait(timeout: .now() + timeout) }
+
+    var lines: [String] {
+        let text = lock.withLock { String(decoding: data.suffix(maxBytes), as: UTF8.self) }
+        return Array(text.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(maxLines))
+    }
+}
+
+/// One JSON line of `roomgen --json-progress` (tools/roomgen README.md).
+enum RoomgenEvent: Equatable {
+    case progress(stage: String?, fraction: Double?, message: String?)
+    case done(roomDir: String, chargeCredit: Bool, calls: Int?, seconds: Double?)
+    case error(code: String?, message: String?)
+
+    static func parse(_ line: Data) -> RoomgenEvent? {
+        guard let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
+        switch json["event"] as? String {
+        case "progress":
+            return .progress(stage: json["stage"] as? String, fraction: (json["fraction"] as? Double).map { min(1, max(0, $0)) },
+                             message: json["message"] as? String)
+        case "done":
+            guard let path = json["room_dir"] as? String, let charge = json["charge_credit"] as? Bool else { return nil }
+            return .done(roomDir: path, chargeCredit: charge, calls: json["calls"] as? Int, seconds: json["seconds"] as? Double)
+        case "error":
+            return .error(code: json["code"] as? String, message: json["message"] as? String)
+        default: return nil
+        }
+    }
+}
+
+// MARK: Local generator
 
 struct RoomGeneratorConfiguration: Decodable, Sendable {
     let executable: String
@@ -82,6 +232,7 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
     let configuration: RoomGeneratorConfiguration
     private let lock = NSLock()
     private var active: Process?
+    private var activeStart = Date()
 
     init(configuration: RoomGeneratorConfiguration) { self.configuration = configuration }
 
@@ -96,59 +247,116 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
     }
 
     func createRoom(prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
-        try await run(["new", "--prompt", checked(prompt), "--out", configuration.output.path], progress: progress)
+        let text = try checked(prompt)
+        return try await run(["new", "--prompt", text, "--out", configuration.output.path], kind: "new from words (\(text.count) chars)", progress: progress)
     }
 
     func createRoom(photoURL: URL, hint: String?, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
         var args = ["new", "--photo", photoURL.path, "--out", configuration.output.path]
         if let hint, !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { args += ["--prompt", try checked(hint)] }
-        return try await run(args, progress: progress)
+        return try await run(args, kind: "new from a photo", progress: progress)
     }
 
     func editRoom(sourceRoomURL: URL, prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
-        try await run(["edit", sourceRoomURL.path, "--prompt", checked(prompt), "--out", configuration.output.path], progress: progress)
+        let text = try checked(prompt)
+        return try await run(["edit", sourceRoomURL.path, "--prompt", text, "--out", configuration.output.path],
+                             kind: "edit \(sourceRoomURL.lastPathComponent) (\(text.count) chars)", progress: progress)
     }
 
     func cancelCurrentJob() {
         lock.withLock {
-            if let active, active.isRunning { active.terminate() }
+            if let active, active.isRunning {
+                RoomMakerLog.write(String(format: "room maker: cancel requested after %.1f s, stopping roomgen (pid %d)", Date().timeIntervalSince(activeStart), active.processIdentifier))
+                active.terminate()
+            }
             active = nil
         }
     }
 
-    private func run(_ args: [String], progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
+    /// The token file's contents and secret-looking environment values, so none of them can reach live.log.
+    private func secrets(_ environment: [String: String]) -> [String] {
+        var values = SecretScrubber.secretValues(in: environment)
+        if let file = configuration.token_file, let token = try? String(contentsOf: RoomGeneratorConfiguration.url(file), encoding: .utf8) {
+            values.append(token)
+        }
+        return values
+    }
+
+    private func run(_ args: [String], kind: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
         let process = Process()
-        let pipe = Pipe()
+        let pipe = Pipe(), errors = Pipe()
+        let tail = StderrTail()
         process.executableURL = RoomGeneratorConfiguration.url(configuration.python ?? configuration.executable)
         process.arguments = (configuration.python == nil ? [] : [RoomGeneratorConfiguration.url(configuration.executable).path]) + args + ["--json-progress"]
         var env = ProcessInfo.processInfo.environment
         env["NB3_TOKEN_FILE"] = configuration.token_file.map { RoomGeneratorConfiguration.url($0).path }
         process.environment = env
         process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
+        process.standardError = errors
         process.standardInput = FileHandle.nullDevice
+        let secrets = secrets(env)
+        let log: @Sendable (String) -> Void = { RoomMakerLog.write(SecretScrubber.scrub($0, secrets: secrets)) }
         try lock.withLock {
             guard !Task.isCancelled else { throw RoomMakerError.cancelled }
-            guard active == nil else { throw RoomMakerError.generationFailed("") }
+            guard active == nil else {
+                log("room maker: refused \(kind): another room is still being made")
+                throw RoomMakerError.generationFailed("")
+            }
             active = process
+            activeStart = Date()
         }
         defer { lock.withLock { if active === process { active = nil } } }
+        let started = Date()
+        log("room maker: start \(kind) with \(process.executableURL?.path ?? "?") \(configuration.python == nil ? "" : configuration.executable)")
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
+                    let elapsed = { String(format: "%.1f s", Date().timeIntervalSince(started)) }
+                    func fail(_ error: RoomMakerError, code: String, message: String?) -> RoomMakerError {
+                        let status = process.isRunning ? "still running" :
+                            (process.terminationReason == .uncaughtSignal ? "signal \(process.terminationStatus)" : "exit \(process.terminationStatus)")
+                        log("room maker: failed code=\(code) error=\(error) status=\(status) after \(elapsed())" + (message.map { ": \($0)" } ?? ""))
+                        tail.wait()
+                        let lines = tail.lines
+                        if lines.isEmpty { log("room maker: stderr was empty") }
+                        else {
+                            log("room maker: last \(lines.count) stderr lines:")
+                            for line in lines { log("room maker: | \(line)") }
+                        }
+                        return error
+                    }
                     do {
                         let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: self.configuration.output.path)) ?? [])
-                        try self.lock.withLock {
-                            guard self.active === process else { throw RoomMakerError.cancelled }
-                            try process.run()
+                        do {
+                            try self.lock.withLock {
+                                guard self.active === process else { throw RoomMakerError.cancelled }
+                                try process.run()
+                            }
+                        } catch let error as RoomMakerError {
+                            throw error
+                        } catch {
+                            log("room maker: failed code=launch_failed: roomgen could not start: \(error.localizedDescription)")
+                            throw RoomMakerError.generationFailed("")
                         }
+                        tail.drain(errors.fileHandleForReading)
                         defer { try? pipe.fileHandleForReading.close() }
-                        let result = self.readEvents(pipe.fileHandleForReading, existing: existing, progress: progress)
+                        let outcome = self.readEvents(pipe.fileHandleForReading, existing: existing, progress: progress, log: { log($0 + " at " + elapsed()) })
                         process.waitUntilExit()
-                        guard self.lock.withLock({ self.active === process }) else { throw RoomMakerError.cancelled }
-                        if case .failure(let error) = result { throw error }
-                        guard process.terminationStatus == 0 else { throw RoomMakerError.generationFailed("") }
-                        continuation.resume(returning: try result.get())
+                        guard self.lock.withLock({ self.active === process }) else {
+                            log("room maker: cancelled after \(elapsed()); roomgen stopped. Gateway calls already in flight may still be billed to us")
+                            throw RoomMakerError.cancelled
+                        }
+                        switch outcome {
+                        case .failure(let failure):
+                            if failure.error == .cancelled { log("room maker: roomgen reported cancelled after \(elapsed())"); throw RoomMakerError.cancelled }
+                            throw fail(failure.error, code: failure.code, message: failure.message)
+                        case .success(let created):
+                            guard process.terminationStatus == 0, process.terminationReason == .exit else {
+                                throw fail(.generationFailed(""), code: "bad_exit", message: "roomgen reported done but did not exit cleanly")
+                            }
+                            log("room maker: done \(created.room.directory.lastPathComponent) in \(elapsed())" + (created.calls.map { ", \($0) gateway calls" } ?? ""))
+                            continuation.resume(returning: created.room)
+                        }
                     } catch { continuation.resume(throwing: error as? RoomMakerError ?? .generationFailed("")) }
                 }
             }
@@ -161,33 +369,34 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
         }
     }
 
-    private func readEvents(_ file: FileHandle, existing: Set<String>, progress: RoomProgressHandler) -> Result<CreatedRoomResult, RoomMakerError> {
+    struct Failure: Error { let error: RoomMakerError, code: String, message: String? }
+    struct Created { let room: CreatedRoomResult, calls: Int? }
+
+    private func readEvents(_ file: FileHandle, existing: Set<String>, progress: RoomProgressHandler,
+                            log: (String) -> Void) -> Result<Created, Failure> {
         var buffer = Data()
-        var result: Result<CreatedRoomResult, RoomMakerError>?
+        var result: Result<Created, Failure>?
+        var lastStage: String?
+        var rejectedDone: String?
         func consume(_ line: Data) {
-            guard result == nil, let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
-            switch json["event"] as? String {
-            case "progress":
-                progress(.init(fraction: (json["fraction"] as? Double).map { min(1, max(0, $0)) }))
-            case "error":
-                let error: RoomMakerError
-                switch json["code"] as? String {
-                case "person_detected": error = .personInPhoto("")
-                case "policy_refused": error = .policyRefused("")
-                case "network_error": error = .networkUnavailable("")
-                case "prompt_too_long": error = .promptTooLong(maxCharacters: 500)
-                case "cancelled": error = .cancelled
-                default: error = .generationFailed("")
+            guard result == nil, let event = RoomgenEvent.parse(line) else { return }
+            switch event {
+            case .progress(let stage, let fraction, _):
+                if let stage, stage != lastStage {
+                    lastStage = stage
+                    log("room maker: stage \(stage)" + (fraction.map { String(format: " %.0f%%", $0 * 100) } ?? ""))
                 }
-                result = .failure(error)
-            case "done":
-                guard let path = json["room_dir"] as? String,
-                      let charge = json["charge_credit"] as? Bool else { return }
+                progress(.init(stage: stage.flatMap(RoomCreationStage.init(roomgen:)), fraction: fraction))
+            case .error(let code, let message):
+                result = .failure(.init(error: .roomgen(code: code, message: message), code: code ?? "unknown", message: message))
+            case .done(let path, let charge, let calls, _):
                 let url = URL(fileURLWithPath: path, relativeTo: configuration.output.appendingPathComponent("", isDirectory: true)).standardizedFileURL
                 guard RoomCatalog.owns(url, under: configuration.output), !existing.contains(url.lastPathComponent),
-                      RoomCatalog.room(at: url) != nil else { return }
-                result = .success(.init(directory: url, chargesCredit: charge))
-            default: break
+                      RoomCatalog.room(at: url) != nil else {
+                    rejectedDone = "roomgen reported \(url.lastPathComponent) but it is not a new, complete room in the rooms folder"
+                    return
+                }
+                result = .success(.init(room: .init(directory: url, chargesCredit: charge), calls: calls))
             }
         }
         while true {
@@ -200,7 +409,8 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
             }
         }
         if !buffer.isEmpty { consume(buffer) }
-        return result ?? .failure(.generationFailed(""))
+        return result ?? .failure(.init(error: .generationFailed(""), code: rejectedDone == nil ? "no_result" : "bad_room",
+                                        message: rejectedDone ?? "roomgen ended without a done or error event"))
     }
 }
 
@@ -323,4 +533,50 @@ final class RoomCameraPhoto: @unchecked Sendable {
         else { throw RoomMakerError.generationFailed("") }
         return bytes
     }
+}
+
+// MARK: Notices
+
+/// What the window says after room making stops, or after a rename or delete fails: a short title, one line that says what to do,
+/// and the buttons that do it. A failed creation always says that nothing was charged.
+struct CreationNotice: Equatable {
+    enum Action: String, Equatable { case retry, editDescription, choosePhoto, openLog, dismiss }
+    enum Cause: String, Equatable { case connection, person, photo, wording, tooLong, empty, generator, noCredits, comingSoon, other }
+
+    let cause: Cause
+    let title: String
+    let detail: String?
+    let actions: [Action]
+
+    /// A plain one-line notice (rename or delete failed, wrong photo type).
+    init(text: String) {
+        cause = .other; title = text; detail = nil; actions = [.dismiss]
+    }
+
+    init(cause: Cause, title: String, detail: String?, actions: [Action]) {
+        self.cause = cause; self.title = title; self.detail = detail; self.actions = actions
+    }
+
+    /// nil for a cancel: the owner asked for it, so there is nothing to report.
+    static func failure(_ error: Error) -> CreationNotice? {
+        let reason = error as? RoomMakerError ?? .generationFailed("")
+        let charged = L10n.t("maker.refund")
+        func make(_ cause: Cause, _ key: String, _ detail: String, _ actions: [Action]) -> CreationNotice {
+            CreationNotice(cause: cause, title: L10n.t("maker.fail.\(key)"), detail: detail + " " + charged, actions: actions + [.dismiss])
+        }
+        switch reason {
+        case .cancelled: return nil
+        case .networkUnavailable: return make(.connection, "connection", L10n.t("maker.network"), [.retry])
+        case .personInPhoto: return make(.person, "person", L10n.t("maker.person"), [.choosePhoto])
+        case .photoUnusable: return make(.photo, "photo", L10n.t("maker.photoBad"), [.choosePhoto])
+        case .policyRefused: return make(.wording, "wording", L10n.t("maker.policy"), [.editDescription])
+        case .promptTooLong(let limit): return make(.tooLong, "long", L10n.f("maker.long", limit), [.editDescription])
+        case .emptyPrompt: return make(.empty, "empty", L10n.t("maker.empty"), [.editDescription])
+        case .generationFailed: return make(.generator, "generator", L10n.t("maker.failed"), [.retry, .openLog])
+        case .noCreditsRemaining: return make(.noCredits, "credits", L10n.t("maker.exhausted"), [])
+        case .comingSoon: return CreationNotice(cause: .comingSoon, title: L10n.t("maker.soon"), detail: nil, actions: [.dismiss])
+        }
+    }
+
+    static func label(_ action: Action) -> String { L10n.t("maker.action.\(action.rawValue)") }
 }

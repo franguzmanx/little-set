@@ -12,6 +12,10 @@
 //     open; pull: the picture in the same video layer the live window uses, under the FocusPull sheet held at its softest.
 //   UI_DEMO_ROOMS=<n>   n made-up rooms from the given set's own picture (tinted), so no room installed on this Mac is shown.
 //   UI_SILHOUETTE=1     a plain grey head and shoulders where the person would be.  LIVE_APP=<name>  the app in "Live in <app>".
+// Room making (RoomsUI.swift CreationLayout; LITTLESET_CREATION_UI_LAYOUT=bottom|side|corner picks the layout):
+//   UI_STATE=create|edit|photo|making|countdown|ready|failure   UI_PROMPT=<text> typed in the composer   UI_FOCUS=1 focus the field
+//   UI_STAGE=checking|designing|lighting|finishing   UI_FAILURE=connection|generator|photo|person|wording
+//   UI_CAMERA_FRAME=<image>   a real camera frame fills the picture instead of the set's still, so face clearance can be judged.
 import SwiftUI
 import AppKit
 import AVFoundation
@@ -101,11 +105,20 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         case "create", "photo": model.openComposer(.create)
         case "edit":
             if var room = model.room { room.isUserOwned = true; model.openComposer(.edit(room)) }
-        case "making": model.creationStatus = .working(editing: false, fraction: 0.35)
+        case "making":
+            let stage = UIShot.env["UI_STAGE"].flatMap(RoomCreationStage.init(rawValue:)) ?? .lighting
+            model.creationStatus = .working(editing: false, stage: stage, fraction: 0.5)
+        case "countdown": model.creationStatus = .countdown(3)
         case "ready": model.creationStatus = .ready(model.roomID)
-        case "failure": model.creationNotice = L10n.t("maker.network") + " " + L10n.t("maker.refund")
+        case "failure":
+            let errors: [String: RoomMakerError] = ["connection": .networkUnavailable(""), "photo": .photoUnusable(""),
+                                                    "person": .personInPhoto(""), "wording": .policyRefused("")]
+            model.creationNotice = CreationNotice.failure(errors[UIShot.env["UI_FAILURE"] ?? ""] ?? .generationFailed(""))
         default: break
         }
+        if let prompt = UIShot.env["UI_PROMPT"] { model.draft.prompt = prompt }
+        if UIShot.env["UI_STATE"] == "photo" { model.draft.photo = .file(URL(fileURLWithPath: "living-room.jpg")) }
+        if let path = UIShot.env["UI_CAMERA_FRAME"], let frame = NSImage(contentsOfFile: path) { stillPicture = frame }
         if UIShot.env["UI_STATE"] == "resting" { model.idle = true }
         if UIShot.env["UI_OFF"] == "1" { model.on = false }
         if UIShot.env["RECORDING"] == "1" { ClipUI.shared.recording = true; ClipUI.shared.seconds = 12; model.recordClip = { } }

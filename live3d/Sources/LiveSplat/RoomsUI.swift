@@ -1,8 +1,11 @@
 // The rooms interface of the main window: the picture is the interface. At rest only the room's name shows, in a small glass capsule
-// at the bottom. A click on it raises a glass strip of rooms (about 23% of the window height); a room under the pointer is shown
-// live until the pointer leaves the strip, a click keeps it. Arrows at the sides and the ← → keys change rooms. The `···` button at
-// the top right holds what is changed less often: camera, who is in the picture, zoom, room off, Settings. A "Live in <app>" badge
-// shows at the top left while a call gets the picture.
+// at the bottom. A click on it opens the room list (where it opens depends on CreationLayout below). The pointer over a room tile
+// only draws a soft ring on that tile: it never changes the room in the picture (L020). Only a click keeps a room. Arrows at the
+// sides and the left and right keys change rooms. The `···` button at the top right holds what is changed less often: camera, who is
+// in the picture, zoom, room off, Settings. A "Live in <app>" badge shows at the top left while a call gets the picture.
+//
+// Nothing here may cover the face. CreationLayout places every panel (room list, composer, wait card, failure notice) outside
+// CreationLayout.faceZone, and RoomTests checks that for every layout at several window sizes.
 //
 // RoomsUIState is the whole behaviour as a value with no AppKit in it (RoomTests/RoomsUIStateTests). AppUIModel owns one and carries
 // out its actions on the engine. The views below only read it and send it events.
@@ -16,111 +19,87 @@ import UniformTypeIdentifiers
 /// What the rooms interface shows and what it asks the engine to do. One event in, at most one action out.
 struct RoomsUIState: Equatable {
     enum Action: Equatable {
-        case show(String)       // show this room in the picture for now (a preview, or back to the kept room); nothing is saved
         case commit(String)     // the owner chose this room: load it, remember it
     }
 
-    /// Rooms that can be shown, in strip order. Coming-soon rooms are not here.
+    /// Rooms that can be shown, in list order. Coming-soon rooms are not here.
     private(set) var rooms: [String]
-    /// The room the owner chose (and the one calls get).
+    /// The room the owner chose: the one in the picture and the one calls get.
     var committed: String
-    /// The room shown for now because the pointer rests on its tile.
-    private(set) var previewing: String?
+    /// The tile under the pointer. It is drawn with a ring and nothing else: hover never changes the room (L020).
+    private(set) var highlighted: String?
     private(set) var stripOpen = false
     private(set) var menuOpen = false
-    /// The call camera is sending: nothing may change the room on its own.
-    private(set) var callLive = false
 
     init(rooms: [String], committed: String) {
         self.rooms = rooms; self.committed = committed
     }
 
-    /// The room the picture should show now.
-    var shown: String { previewing ?? committed }
-    /// The left and right arrows show on window hover, never with the strip or the menu open.
+    /// The room the picture shows. Always the kept room: there are no hover previews.
+    var shown: String { committed }
+    /// The left and right arrows show on window hover, never with the room list or the menu open.
     var arrowsAllowed: Bool { !stripOpen && !menuOpen && rooms.count > 1 }
 
-    mutating func setRooms(_ ids: [String]) -> Action? {
+    mutating func setRooms(_ ids: [String]) {
         rooms = ids
-        if let p = previewing, !ids.contains(p) { return endPreview() }
-        return nil
+        if let h = highlighted, !ids.contains(h) { highlighted = nil }
     }
 
-    /// The room-name capsule: opens or closes the strip. Opening it closes the `···` menu.
-    mutating func togglePill() -> Action? {
+    /// The room-name capsule: opens or closes the room list. Opening it closes the `···` menu.
+    mutating func togglePill() {
         menuOpen = false
-        if stripOpen { return closeStrip() }
-        stripOpen = true
-        return nil
+        if stripOpen { closeStrip() } else { stripOpen = true }
     }
 
-    mutating func closeStrip() -> Action? {
-        guard stripOpen else { return nil }
+    mutating func closeStrip() {
         stripOpen = false
-        return endPreview()
+        highlighted = nil
     }
 
-    /// The pointer rests on a tile. Never while a call gets the picture, never with the room off or a test clip recording
-    /// (`allowed` false), and only for a room that can be shown.
-    mutating func hover(_ id: String, allowed: Bool = true) -> Action? {
-        guard stripOpen, !callLive, allowed, rooms.contains(id), id != shown else { return nil }
-        previewing = id == committed ? nil : id
-        return .show(id)
+    /// The pointer moved onto a tile (or off every tile with nil). Only the ring moves.
+    mutating func hover(_ id: String?) {
+        highlighted = id.flatMap { stripOpen && rooms.contains($0) ? $0 : nil }
     }
 
-    /// The pointer left the strip (or the strip closed): back to the kept room.
-    mutating func endPreview() -> Action? {
-        guard previewing != nil else { return nil }
-        previewing = nil
-        return .show(committed)
-    }
-
-    /// A click on a tile keeps that room and closes the strip.
+    /// A click on a tile keeps that room and closes the list.
     mutating func select(_ id: String) -> Action? {
         guard rooms.contains(id) else { return nil }
-        stripOpen = false; menuOpen = false; previewing = nil
+        menuOpen = false
+        closeStrip()
         committed = id
         return .commit(id)
     }
 
-    /// The arrows and the ← → keys: the next or previous room, round at the ends. The strip stays as it is.
+    /// The arrows and the left and right keys: the next or previous room, round at the ends. The list stays as it is.
     mutating func step(_ delta: Int) -> Action? {
         guard !rooms.isEmpty, delta != 0 else { return nil }
         let n = rooms.count
         let i = rooms.firstIndex(of: committed) ?? (delta > 0 ? -1 : 0)
         let next = rooms[((i + delta) % n + n) % n]
-        let wasPreviewing = previewing != nil
-        previewing = nil
-        guard next != committed else { return wasPreviewing ? .show(committed) : nil }
+        guard next != committed else { return nil }
         committed = next
         return .commit(next)
     }
 
-    /// The `···` button. Opening the menu closes the strip.
-    mutating func toggleMenu() -> Action? {
+    /// The `···` button. Opening the menu closes the room list.
+    mutating func toggleMenu() {
         menuOpen.toggle()
-        return menuOpen ? closeStrip() : nil
+        if menuOpen { closeStrip() }
     }
 
     mutating func closeMenu() { menuOpen = false }
 
-    /// Escape closes the menu first, then the strip. handled false: nothing was open, the key goes on (full screen uses it).
-    mutating func escape() -> (handled: Bool, action: Action?) {
-        if menuOpen { menuOpen = false; return (true, nil) }
-        if stripOpen { return (true, closeStrip()) }
-        return (false, nil)
+    /// Escape closes the menu first, then the list. false: nothing was open, the key goes on (full screen uses it).
+    mutating func escape() -> Bool {
+        if menuOpen { menuOpen = false; return true }
+        if stripOpen { closeStrip(); return true }
+        return false
     }
 
     /// A click on the picture itself closes whatever floats over it.
-    mutating func dismissAll() -> Action? {
+    mutating func dismissAll() {
         menuOpen = false
-        return closeStrip()
-    }
-
-    /// A call starts while a room is previewed: the call gets the kept room at once, and no new preview starts until it ends.
-    mutating func setCallLive(_ live: Bool) -> Action? {
-        callLive = live
-        return live ? endPreview() : nil
+        closeStrip()
     }
 }
 
@@ -178,14 +157,133 @@ struct FocusPullSheet: View {
     }
 }
 
+// MARK: Layout
+
+/// Where the room list, the composer, the wait card and the failure notice sit. Three layouts exist so they can be compared in
+/// the real app; LITTLESET_CREATION_UI_LAYOUT=bottom|side|corner picks one (development only), `side` is the default.
+///   bottom: a full-width glass dock in the band under the chin.
+///   side:   a glass rail on the right edge, beside the face, with a tall writing area and a vertical room list.
+///   corner: a compact glass sheet in the bottom right corner, in the band under the chin.
+/// Every frame stays outside faceZone at every window size (RoomTests/CreationLayoutTests).
+enum CreationLayout: String, CaseIterable {
+    case bottom, side, corner
+
+    static let recommended: CreationLayout = .side
+    static var current: CreationLayout {
+        ProcessInfo.processInfo.environment["LITTLESET_CREATION_UI_LAYOUT"].flatMap(Self.init(rawValue:)) ?? recommended
+    }
+    /// One calm spring for every panel that comes and goes.
+    static let panelSpring = Animation.spring(response: 0.42, dampingFraction: 0.9)
+    static let margin: CGFloat = 12
+    /// Clear of the `···` button and the update pill at the top right.
+    static let topClearance: CGFloat = 56
+
+    enum Panel: CaseIterable { case rooms, composer, wait, notice, pill }
+
+    /// Where a centred presenter's head and face are: the middle 44% of the width, the top 70% of the height. Nothing goes here.
+    static func faceZone(in size: CGSize) -> CGRect {
+        CGRect(x: size.width * 0.28, y: 0, width: size.width * 0.44, height: size.height * 0.70)
+    }
+
+    /// The panel's frame in window points, top-left origin. The pill's frame is the space its capsule may use.
+    func frame(_ panel: Panel, in size: CGSize) -> CGRect {
+        let W = size.width, H = size.height, m = Self.margin
+        let band = (H * 0.30 - m).rounded(.down)                    // under the chin: from 70% of the height down
+        let pillHeight: CGFloat = 32, pillWidth = min(320, W - 2 * m)
+        let centredPill = CGRect(x: (W - pillWidth) / 2, y: H - 14 - pillHeight, width: pillWidth, height: pillHeight)
+        switch self {
+        case .bottom:
+            let dock = CGRect(x: m, y: H - m - band, width: W - 2 * m, height: band)
+            switch panel {
+            case .rooms: return dock
+            case .composer: return centred(min(720, dock.width), in: dock)
+            case .notice: return centred(min(600, dock.width), in: dock)
+            case .wait: return CGRect(x: m, y: H - m - 64, width: W - 2 * m, height: 64)
+            case .pill: return centredPill
+            }
+        case .side:
+            let w = min(340, W * 0.28 - m).rounded(.down), x = W - m - w
+            let tall = H - Self.topClearance - m
+            switch panel {
+            case .rooms: return CGRect(x: x, y: Self.topClearance, width: w, height: tall)
+            case .composer: let h = min(tall, 320); return CGRect(x: x, y: H - m - h, width: w, height: h)
+            case .notice: let h = min(tall, 240); return CGRect(x: x, y: H - m - h, width: w, height: h)
+            case .wait: let h = min(tall, 124); return CGRect(x: x, y: H - m - h, width: w, height: h)
+            case .pill: return centredPill
+            }
+        case .corner:
+            let w = min(440, W * 0.46).rounded(.down), x = W - m - w
+            let sheet = CGRect(x: x, y: H - m - band, width: w, height: band)
+            switch panel {
+            case .rooms, .composer, .notice: return sheet
+            case .wait: return CGRect(x: x, y: H - m - 64, width: w, height: 64)
+            case .pill: return CGRect(x: W - m - pillWidth, y: H - m - pillHeight, width: pillWidth, height: pillHeight)
+            }
+        }
+    }
+
+    private func centred(_ width: CGFloat, in r: CGRect) -> CGRect {
+        CGRect(x: r.midX - width / 2, y: r.minY, width: width, height: r.height)
+    }
+
+    /// How a panel arrives and leaves: a short slide from its own edge and a fade, or a small grow from the corner.
+    var transition: AnyTransition {
+        switch self {
+        case .bottom: return .offset(y: 28).combined(with: .opacity)
+        case .side: return .offset(x: 36).combined(with: .opacity)
+        case .corner: return .scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity)
+        }
+    }
+
+    var pillAlignment: Alignment { self == .corner ? .trailing : .center }
+
+    /// The room pill stays where it is in the side layout. In the other two the open panel takes its place.
+    func showsPill(stripOpen: Bool, composing: Bool, busy: Bool) -> Bool {
+        self == .side || !(stripOpen || composing || busy)
+    }
+}
+
+private extension View {
+    /// Put the view in a window rectangle (top-left origin), aligned inside it.
+    func place(_ r: CGRect, alignment: Alignment = .center) -> some View {
+        frame(width: r.width, height: r.height, alignment: alignment).position(x: r.midX, y: r.midY)
+    }
+
+    @ViewBuilder func roomGlass<S: Shape>(_ shape: S) -> some View {
+        if #available(macOS 26, *) { glassEffect(.regular, in: shape) }
+        else { background(.regularMaterial, in: shape) }
+    }
+}
+
+/// The main action of a panel: a bright capsule, as in the approved mock.
+private struct PrimaryCapsule: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.black.opacity(0.88))
+            .padding(.horizontal, 14).frame(height: 30)
+            .background(.white.opacity(configuration.isPressed ? 0.78 : 0.95), in: .capsule)
+            .shadow(color: .black.opacity(0.22), radius: 4, y: 1)
+    }
+}
+
+/// A quieter action: a light tinted capsule on the glass.
+private struct SecondaryCapsule: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .padding(.horizontal, 13).frame(height: 30)
+            .background(.white.opacity(configuration.isPressed ? 0.26 : 0.16), in: .capsule)
+            .overlay { Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5) }
+    }
+}
+
 // MARK: Views
 
-/// Everything of the rooms interface over the picture: the capsule, the strip, the arrows, `···` and its menu, the live badge.
+/// Everything of the rooms interface over the picture: the capsule, the room list, the arrows, `···` and its menu, the live badge,
+/// and the room-making panels.
 struct RoomsChrome: View {
     @Environment(AppUIModel.self) private var model
-
-    static func stripHeight(for size: CGSize) -> CGFloat { (size.height * 0.23).rounded() }
-    static func tileWidth(for size: CGSize) -> CGFloat { max(104, (size.width * 0.155).rounded()) }
 
     var body: some View {
         let _ = LanguageStore.shared.revision
@@ -193,7 +291,6 @@ struct RoomsChrome: View {
         let hovering = model.controlsVisible && !model.idle
         GeometryReader { box in
             let size = box.size
-            let strip = Self.stripHeight(for: size)
             ZStack {
                 // Top left: live in a call. Clear of the window's three buttons.
                 if model.callCameraLive {
@@ -204,7 +301,7 @@ struct RoomsChrome: View {
                 }
 
                 if model.controlsVisible {
-                    // Left and right arrows: on window hover, never over the open strip.
+                    // Left and right arrows: on window hover, never with a panel open.
                     if hovering && ui.arrowsAllowed && model.composer == nil {
                         HStack {
                             ArrowButton(delta: -1)
@@ -224,29 +321,7 @@ struct RoomsChrome: View {
                             .zIndex(5)
                     }
 
-                    // Bottom: the strip, and the capsule above it.
-                    if ui.stripOpen && model.composer == nil {
-                        RoomStrip(height: strip, tileWidth: Self.tileWidth(for: size), maxWidth: size.width - 20)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                            .padding(.bottom, 10)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    VStack(spacing: 8) {
-                        if let message = model.creationNotice {
-                            HStack {
-                                Text(message).font(.callout)
-                                Button { model.creationNotice = nil } label: { Image(systemName: "xmark.circle.fill") }
-                                    .buttonStyle(.plain).accessibilityLabel(L10n.t("maker.dismiss"))
-                            }
-                            .padding(.horizontal, 14).padding(.vertical, 8).roomGlass(Capsule())
-                        }
-                        if let mode = model.composer {
-                            RoomComposer(mode: mode).id(mode.editing)
-                                .frame(width: min(460, size.width * 0.90))
-                        } else { CreationPill() }
-                    }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .padding(.bottom, model.composer != nil ? size.height * 0.12 : (ui.stripOpen ? strip + 20 : 14))
+                    CreationPanels(size: size)
                 }
 
                 // Top right: the recording pill (development builds, stays with the controls hidden), the update pill, `···`.
@@ -262,14 +337,61 @@ struct RoomsChrome: View {
             }
             .frame(width: size.width, height: size.height)
         }
-        .animation(.spring(response: 0.38, dampingFraction: 0.82), value: ui.stripOpen)
+        .animation(CreationLayout.panelSpring, value: ui.stripOpen)
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: ui.menuOpen)
         .animation(.easeOut(duration: 0.2), value: hovering)
         .animation(.easeOut(duration: 0.25), value: model.callCameraLive)
     }
 }
 
-/// The room's name in a glass capsule. ▴ the strip is closed, ▾ it is open.
+/// The room list, the composer, the wait card, the failure notice and the room pill, each in its CreationLayout frame.
+private struct CreationPanels: View {
+    @Environment(AppUIModel.self) private var model
+    let size: CGSize
+
+    var body: some View {
+        let layout = model.creationLayout
+        let ui = model.ui
+        let composer = model.composer
+        let busy = model.creationStatus != .idle || model.creationNotice != nil
+        ZStack {
+            if ui.stripOpen && composer == nil {
+                let r = layout.frame(.rooms, in: size)
+                RoomListPanel(layout: layout, size: r.size)
+                    .place(r)
+                    .transition(layout.transition)
+            }
+            if let composer {
+                let r = layout.frame(.composer, in: size)
+                RoomComposer(mode: composer, layout: layout, size: r.size).id(composer.editing)
+                    .place(r, alignment: .bottom)
+                    .transition(layout.transition)
+            }
+            if composer == nil, let notice = model.creationNotice {
+                let r = layout.frame(.notice, in: size)
+                NoticeCard(notice: notice, layout: layout, width: r.width)
+                    .place(r, alignment: layout == .side ? .bottom : (layout == .corner ? .bottomTrailing : .bottom))
+                    .transition(layout.transition)
+            } else if composer == nil, model.creationStatus != .idle {
+                let r = layout.frame(.wait, in: size)
+                CreationStatusCard(layout: layout, width: r.width)
+                    .place(r, alignment: layout == .bottom ? .bottom : .bottomTrailing)
+                    .transition(layout.transition)
+            }
+            if layout.showsPill(stripOpen: ui.stripOpen, composing: composer != nil, busy: busy) {
+                RoomPill()
+                    .place(layout.frame(.pill, in: size), alignment: layout.pillAlignment)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .animation(CreationLayout.panelSpring, value: composer)
+        .animation(CreationLayout.panelSpring, value: model.creationNotice)
+        .animation(CreationLayout.panelSpring, value: model.creationStatus)
+    }
+}
+
+/// The room's name in a glass capsule. Up chevron: the list is closed; down: it is open.
 struct RoomPill: View {
     @Environment(AppUIModel.self) private var model
     @State private var hovered = false
@@ -291,7 +413,7 @@ struct RoomPill: View {
             .padding(.horizontal, 15).frame(height: 32)
             .contentShape(.capsule)
             .glassEffect(.regular.interactive(), in: .capsule)
-            .scaleEffect(hovered ? 1.04 : 1)
+            .scaleEffect(hovered ? 1.03 : 1)
             .animation(.easeOut(duration: 0.16), value: hovered)
         }
         .buttonStyle(.plain)
@@ -303,93 +425,213 @@ struct RoomPill: View {
     }
 }
 
-private extension View {
-    @ViewBuilder func roomGlass<S: Shape>(_ shape: S) -> some View {
-        if #available(macOS 26, *) { glassEffect(.regular, in: shape) }
-        else { background(.regularMaterial, in: shape) }
-    }
-}
-
-private struct CreationPill: View {
-    @Environment(AppUIModel.self) var model
+/// While a room is made: the thin system spinner, the real stage, the honest estimate, and a labelled Cancel that says what it
+/// costs (nothing). Then the finished room's offer.
+private struct CreationStatusCard: View {
+    @Environment(AppUIModel.self) private var model
+    let layout: CreationLayout
+    let width: CGFloat
 
     var body: some View {
+        let _ = LanguageStore.shared.revision
         switch model.creationStatus {
-        case .idle: RoomPill()
+        case .idle: EmptyView()
         case .ready:
             Button(L10n.t("maker.ready")) { model.tryCreatedRoom() }
-                .buttonStyle(.plain).font(.callout.weight(.semibold))
-                .padding(.horizontal, 16).frame(height: 32).roomGlass(Capsule())
-        case .countdown(let second): working(L10n.f("maker.countdown", second), nil)
-        case .working(let editing, let fraction): working(L10n.t(editing ? "maker.changing" : "maker.making"), fraction)
+                .buttonStyle(PrimaryCapsule())
+                .padding(6).roomGlass(Capsule())
+        case .countdown(let second): card(L10n.f("maker.countdown", second), detail: nil)
+        case .working(let editing, let stage, _):
+            card(stage?.label(editing: editing) ?? L10n.t(editing ? "maker.changing" : "maker.making"), detail: L10n.t("maker.wait"))
         }
     }
 
-    private func working(_ label: String, _ fraction: Double?) -> some View {
-        HStack(spacing: 8) {
-            ProgressView(value: fraction).progressViewStyle(.circular).controlSize(.mini)
-            Text(label).font(.callout.weight(.semibold))
-            Button { model.cancelRoomCreation() } label: { Image(systemName: "xmark") }
-                .buttonStyle(.plain).accessibilityLabel(L10n.t("maker.cancel"))
+    private func card(_ title: String, detail: String?) -> some View {
+        let info = HStack(spacing: 11) {
+            ProgressView().controlSize(.small)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    .contentTransition(.opacity)
+                if let detail { Text(detail).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1) }
+            }
         }
-        .padding(.horizontal, 14).frame(height: 32).roomGlass(Capsule())
+        let cancel = HStack(spacing: 8) {
+            Button(L10n.t("maker.cancel")) { model.cancelRoomCreation() }
+                .buttonStyle(SecondaryCapsule())
+                .accessibilityLabel(L10n.t("maker.cancel") + ". " + L10n.t("maker.cancelFree"))
+            Text(L10n.t("maker.cancelFree")).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 18) { info; cancel }.fixedSize()
+            VStack(alignment: .leading, spacing: 10) { info; cancel }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 11)
+        .frame(maxWidth: layout == .bottom ? nil : width, alignment: .leading)
+        .frame(maxWidth: width)
+        .roomGlass(.rect(cornerRadius: 22, style: .continuous))
+        .animation(.easeInOut(duration: 0.3), value: title)
     }
 }
 
-private struct RoomComposer: View {
-    @Environment(AppUIModel.self) var model
-    let mode: AppUIModel.Composer
-    @State private var prompt = ""
-    @State private var photo: RoomPhotoInput?
-    @State private var dropID = UUID()
-    @State private var showingPhoto = UIShot.active && UIShot.env["UI_STATE"] == "photo"
-    @FocusState private var focused: Bool
-    private static let photoTypes: [UTType] = [.png, .jpeg, .heic]
+/// After a failure: what happened, what to do, and the buttons that do it. Always says that nothing was charged.
+private struct NoticeCard: View {
+    @Environment(AppUIModel.self) private var model
+    let notice: CreationNotice
+    let layout: CreationLayout
+    let width: CGFloat
 
-    private var photoLabel: String {
-        switch photo {
-        case .file(let url): return url.lastPathComponent
-        case .image: return L10n.t("maker.photoAdded")
-        default: return L10n.t("maker.guidance")
+    private var symbol: String {
+        switch notice.cause {
+        case .connection: return "wifi.exclamationmark"
+        case .person: return "person.crop.rectangle"
+        case .photo: return "photo"
+        case .wording, .tooLong, .empty: return "text.bubble"
+        default: return "exclamationmark.circle"
         }
     }
 
     var body: some View {
+        let _ = LanguageStore.shared.revision
+        let primary = notice.actions.first { $0 != .dismiss }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(.yellow)
+                Text(notice.title).font(.system(size: 14, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+            }
+            if let detail = notice.detail {
+                Text(detail).font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            let buttons = ForEach(notice.actions, id: \.self) { action in
+                let title = CreationNotice.label(action)
+                if action == primary {
+                    Button(title) { model.performNoticeAction(action) }.buttonStyle(PrimaryCapsule())
+                } else {
+                    Button(title) { model.performNoticeAction(action) }.buttonStyle(SecondaryCapsule())
+                }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { buttons }.fixedSize()
+                VStack(alignment: .leading, spacing: 6) { buttons }
+            }
+            .padding(.top, 2)
+        }
+        .padding(14)
+        .frame(width: layout == .bottom ? min(width, 600) : width, alignment: .leading)
+        .roomGlass(.rect(cornerRadius: 22, style: .continuous))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// The composer: a big multi-line field, a photo menu, and Make room (Command-Return). Its text lives in the model's draft, so a
+/// failed request comes back with Edit description. In the side rail everything stacks; in the bottom and corner bands, which are
+/// short, the field sits on the left and the buttons on the right so the whole panel stays under the chin.
+struct RoomComposer: View {
+    @Environment(AppUIModel.self) private var model
+    let mode: AppUIModel.Composer
+    let layout: CreationLayout
+    let size: CGSize
+    @State private var dropID = UUID()
+    @FocusState private var focused: Bool
+
+    static let lineHeight: CGFloat = 19, fieldPad: CGFloat = 8, pad: CGFloat = 14, title: CGFloat = 16, button: CGFloat = 30, chip: CGFloat = 20
+    static func isWide(_ layout: CreationLayout) -> Bool { layout != .side }
+    static func isNarrow(_ size: CGSize) -> Bool { size.width < 330 }
+    /// A band too short for the title row (the smallest windows): the title goes, the padding tightens, the count moves to a tooltip.
+    static func isCompact(_ layout: CreationLayout, _ size: CGSize) -> Bool {
+        isWide(layout) && size.height < 2 * pad + title + 8 + 2 * fieldPad + 3 * lineHeight
+    }
+    static func padding(_ layout: CreationLayout, _ size: CGSize) -> CGFloat { isCompact(layout, size) ? 10 : pad }
+    static let buttonColumn: CGFloat = 2 * button + 8
+
+    /// Lines of text the field shows, from the room the layout gives it: 3 or 4 in the bands, up to 7 in the side rail.
+    static func lines(for layout: CreationLayout, panel size: CGSize, photo: Bool = false) -> Int {
+        let fixed = chrome(for: layout, panel: size, photo: photo)
+        let fit = Int(((size.height - fixed) / lineHeight).rounded(.down))
+        return isWide(layout) ? max(2, min(4, fit)) : max(3, min(7, fit))
+    }
+
+    /// Everything but the text lines: padding, the title row, the field's own padding, the buttons when they sit below, and in the
+    /// side rail the attached photo's own row.
+    static func chrome(for layout: CreationLayout, panel size: CGSize, photo: Bool = false) -> CGFloat {
+        if isWide(layout) { return (isCompact(layout, size) ? 2 * 10 : 2 * pad + title + 8) + 2 * fieldPad }
+        return 2 * pad + title + 10 + (photo ? chip + 10 : 0) + 2 * fieldPad + 10 + (isNarrow(size) ? 2 * button + 8 : button)
+    }
+
+    /// The height the composer takes. It never grows past its panel, so it never reaches the face.
+    static func height(for layout: CreationLayout, panel size: CGSize, photo: Bool = false) -> CGFloat {
+        let text = CGFloat(lines(for: layout, panel: size, photo: photo)) * lineHeight
+        guard isWide(layout) else { return chrome(for: layout, panel: size, photo: photo) + text }
+        let field = text + 2 * fieldPad   // the field and the button column sit side by side; the taller one counts
+        return chrome(for: layout, panel: size, photo: photo) - 2 * fieldPad + max(field, buttonColumn)
+    }
+
+    var body: some View {
+        let _ = LanguageStore.shared.revision
         let left = model.credits.previewRoomCreditsRemaining
         let total = model.credits.previewRoomCreditsTotal
         let count = left == 0 ? L10n.f("maker.zero", total) : L10n.f("maker.count", total - left + 1, total)
-        VStack(spacing: 9) {
-            TextField(L10n.t(mode.editing ? "maker.editPrompt" : "maker.prompt"), text: $prompt)
-                .textFieldStyle(.plain).focused($focused).onSubmit(submit)
-                .padding(.horizontal, 15).padding(.vertical, 10)
-                .background(.primary.opacity(0.09), in: .capsule)
-            if showingPhoto {
-                Text(photoLabel).font(.callout)
-                    .lineLimit(2)
-                HStack {
-                    Button(L10n.t("maker.take")) { model.submitRoom(prompt: prompt, photo: .camera) }.disabled(left == 0)
-                    Button(L10n.t("maker.choose")) { choosePhoto() }
-                }
-            }
-            HStack {
-                if mode.editing || showingPhoto {
-                    Button(L10n.t("maker.cancel")) { model.composer = nil }
-                } else {
-                    Button(L10n.t("maker.usePhoto")) { showingPhoto = true }
-                }
-                Spacer(minLength: 4)
-                Button { submit() } label: {
-                    Text(left == 0 ? count : L10n.t(mode.editing ? "maker.changeIt" : "maker.make") + " · " + count)
-                        .font(.callout.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 6)
-                        .foregroundStyle(.black).background(.white.opacity(0.94), in: .capsule)
-                }
-                .disabled(left == 0)
-            }
-            .buttonStyle(.plain)
+        let wide = Self.isWide(layout), narrow = Self.isNarrow(size), compact = Self.isCompact(layout, size)
+        let titleRow = HStack(alignment: .center, spacing: 8) {
+            Text(L10n.t(mode.editing ? "maker.title.edit" : "maker.title.new")).font(.system(size: 13, weight: .semibold))
+            if wide, let name = photoName { PhotoChip(name: name) { model.draft.photo = nil } }
+            Spacer(minLength: 6)
+            Text(count).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
         }
-        .padding(14).roomGlass(RoundedRectangle(cornerRadius: 26))
-        .onAppear { focused = true }
-        .onExitCommand { model.composer = nil }
+        .frame(height: Self.title)
+        let cancel = Button(L10n.t("maker.cancel")) { model.dismissComposer() }.buttonStyle(SecondaryCapsule())
+        let make = Button { submit() } label: {
+            HStack(spacing: 6) {
+                Text(L10n.t(mode.editing ? "maker.changeIt" : "maker.make"))
+                Text("⌘↩").font(.system(size: 11, weight: .medium)).opacity(0.5)
+            }
+        }
+        .buttonStyle(PrimaryCapsule())
+        .keyboardShortcut(.return, modifiers: .command)
+        .disabled(left == 0)
+        .help(compact ? count : "")
+        Group {
+            if wide {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !compact { titleRow }
+                    HStack(alignment: .bottom, spacing: 10) {
+                        field
+                        VStack(alignment: .trailing, spacing: 8) {
+                            HStack(spacing: 8) {
+                                if !mode.editing { PhotoMenu(iconOnly: layout == .corner || compact, canTake: left > 0) }
+                                cancel
+                            }
+                            make
+                        }
+                        .fixedSize()
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    titleRow
+                    if let name = photoName { PhotoChip(name: name) { model.draft.photo = nil } }
+                    field
+                    if narrow {
+                        VStack(alignment: .trailing, spacing: 8) {
+                            HStack(spacing: 8) { if !mode.editing { PhotoMenu(iconOnly: false, canTake: left > 0) }; Spacer(minLength: 0); cancel }
+                            make
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            if !mode.editing { PhotoMenu(iconOnly: false, canTake: left > 0) }
+                            Spacer(minLength: 4)
+                            cancel
+                            make
+                        }
+                    }
+                }
+            }
+        }
+        .padding(Self.padding(layout, size))
+        .frame(width: size.width)
+        .roomGlass(.rect(cornerRadius: 24, style: .continuous))
+        .onAppear { focused = !UIShot.active || UIShot.env["UI_FOCUS"] == "1" }
+        .onExitCommand { model.dismissComposer() }
         .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in
             guard !mode.editing, let provider = providers.first else { return false }
             let file = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
@@ -399,14 +641,15 @@ private struct RoomComposer: View {
             provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { bytes, _ in
                 let input: RoomPhotoInput?
                 if file, let bytes, let url = URL(dataRepresentation: bytes, relativeTo: nil), url.isFileURL,
-                   let kind = UTType(filenameExtension: url.pathExtension), Self.photoTypes.contains(where: { kind.conforms(to: $0) }) {
+                   let kind = UTType(filenameExtension: url.pathExtension),
+                   AppUIModel.roomPhotoTypes.contains(where: { kind.conforms(to: $0) }) {
                     input = .file(url)
                 } else if !file, let bytes { input = .image(bytes) }
                 else { input = nil }
                 DispatchQueue.main.async {
                     guard dropID == request else { return }
-                    if let input { photo = input; showingPhoto = true }
-                    else { model.creationNotice = L10n.t("maker.photoTypes") }
+                    if let input { model.draft.photo = input }
+                    else { model.creationNotice = CreationNotice(text: L10n.t("maker.photoTypes")) }
                 }
             }
             return true
@@ -414,70 +657,197 @@ private struct RoomComposer: View {
         .onDisappear { dropID = UUID() }
     }
 
-    private func submit() {
-        guard model.credits.previewRoomCreditsRemaining > 0 else { return }
-        model.submitRoom(prompt: prompt, photo: photo)
+    /// The text field: a plain editor with an exact height, so every line it promises is drawn. Return adds a line;
+    /// Command-Return makes the room.
+    private var field: some View {
+        @Bindable var model = model
+        let n = Self.lines(for: layout, panel: size, photo: model.draft.photo != nil)
+        return ZStack(alignment: .topLeading) {
+            TextEditor(text: $model.draft.prompt)
+                .font(.system(size: 15))
+                .scrollContentBackground(.hidden)
+                .textEditorStyle(.plain)
+                .focused($focused)
+            if model.draft.prompt.isEmpty {
+                Text(L10n.t(mode.editing ? "maker.editPrompt" : "maker.prompt"))
+                    .font(.system(size: 15)).foregroundStyle(.tertiary)
+                    .lineLimit(n).padding(.leading, 5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(height: CGFloat(n) * Self.lineHeight, alignment: .topLeading)
+        .padding(.leading, 7).padding(.trailing, 28).padding(.vertical, Self.fieldPad)
+        .background(.black.opacity(0.24), in: .rect(cornerRadius: 14, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(focused ? 0.35 : 0.12), lineWidth: 1) }
+        .overlay(alignment: .topTrailing) {
+            if !model.draft.prompt.isEmpty {
+                Button { model.draft.prompt = "" } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain).padding(9)
+                .accessibilityLabel(L10n.t("maker.clear")).help(L10n.t("maker.clear"))
+            }
+        }
     }
 
-    private func choosePhoto() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = Self.photoTypes
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.begin { response in
-            if response == .OK, let url = panel.url { dropID = UUID(); photo = .file(url) }
+    private var photoName: String? {
+        switch model.draft.photo {
+        case .file(let url): return url.lastPathComponent
+        case .image: return L10n.t("maker.photoAdded")
+        default: return nil
         }
+    }
+
+    private func submit() {
+        guard model.credits.previewRoomCreditsRemaining > 0 else { return }
+        model.submitRoom(prompt: model.draft.prompt, photo: model.draft.photo)
     }
 }
 
-/// Personal and installed rooms share a horizontally scrolling strip.
-struct RoomStrip: View {
+/// Photo, as a native menu: take one now (step out of the picture first), or choose a file. The capsule is drawn around the menu.
+private struct PhotoMenu: View {
     @Environment(AppUIModel.self) private var model
-    let height: CGFloat, tileWidth: CGFloat, maxWidth: CGFloat
+    let iconOnly: Bool
+    let canTake: Bool
 
     var body: some View {
-        let rooms = model.rooms
-        let tileHeight = (tileWidth * 9 / 16).rounded()
-        // Each tile carries 3 points around it for the selection ring (StripTile).
-        let content = CGFloat(rooms.count + 1) * (tileWidth + 6) + CGFloat(rooms.count) * 8 + 20
-        ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                Button { model.openComposer(.create) } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "plus").font(.headline)
-                        Text(L10n.t("maker.new")).font(.caption.weight(.semibold))
-                    }
-                    .frame(width: tileWidth, height: tileHeight)
-                    .background(.white.opacity(0.14), in: .rect(cornerRadius: 11))
-                    .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.25)) }
-                    .padding(3)
-                }
-                .buttonStyle(.plain)
-                ForEach(rooms) { room in
-                    StripTile(room: room, picture: model.roomPictures[room.id], width: tileWidth, height: tileHeight,
-                              selected: model.on && room.id == model.roomID,
-                              loading: room.id == model.loadingRoomID)
-                }
+        Menu {
+            Section(L10n.t("maker.guidance")) {
+                Button(L10n.t("maker.take")) { model.submitRoom(prompt: model.draft.prompt, photo: .camera) }.disabled(!canTake)
+                Button(L10n.t("maker.choose")) { model.chooseRoomPhoto() }
             }
-            .padding(.horizontal, 10)
-            .frame(height: height)
+            if model.draft.photo != nil {
+                Button(L10n.t("maker.removePhoto")) { model.draft.photo = nil }
+            }
+        } label: {
+            // A filled picture says a photo is attached, where the title row with its chip has no room.
+            let icon = model.draft.photo == nil ? "photo" : "photo.fill"
+            if iconOnly { Image(systemName: icon) } else { Label(L10n.t("maker.photo"), systemImage: icon) }
         }
-        .scrollIndicators(.never)
-        .frame(width: min(content, maxWidth), height: height)
-        .glassEffect(.regular, in: .rect(cornerRadius: 20, style: .continuous))
-        .onHover { inside in if !inside { model.leaveStrip() } }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .font(.system(size: 13, weight: .medium))
+        .padding(.horizontal, iconOnly ? 10 : 13).frame(height: RoomComposer.button)
+        .background(.white.opacity(0.16), in: .capsule)
+        .overlay { Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5) }
+        .help(L10n.t("maker.usePhoto"))
+        .accessibilityLabel(L10n.t("maker.usePhoto"))
+    }
+}
+
+/// The attached photo, in the title row, with a way to take it off.
+private struct PhotoChip: View {
+    let name: String
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "photo").font(.system(size: 10.5))
+            Text(Self.short(name)).font(.system(size: 11.5, weight: .medium)).lineLimit(1).fixedSize()
+            Button(action: remove) { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .accessibilityLabel(L10n.t("maker.removePhoto")).help(L10n.t("maker.removePhoto"))
+        }
+        .padding(.horizontal, 8).frame(height: RoomComposer.chip)
+        .background(.white.opacity(0.14), in: .capsule)
+    }
+
+    /// A long file name keeps its start and its extension: "a-very-long-na...room.jpg".
+    static func short(_ name: String, max: Int = 22) -> String {
+        guard name.count > max else { return name }
+        let tail = (max - 3) / 2, head = max - 3 - tail
+        return String(name.prefix(head)) + "..." + String(name.suffix(tail))
+    }
+}
+
+/// The room list: New room first, then every room. A row in the bottom and corner layouts, a column in the side rail.
+struct RoomListPanel: View {
+    @Environment(AppUIModel.self) private var model
+    let layout: CreationLayout
+    let size: CGSize
+    private static let pad: CGFloat = 12, header: CGFloat = 20, gap: CGFloat = 8, ring: CGFloat = 4
+
+    /// The tile size the panel gives: a 16:9 picture that fills the row's height or the column's width.
+    static func tileSize(for layout: CreationLayout, panel size: CGSize) -> CGSize {
+        if layout == .side {
+            let w = (size.width - 2 * pad - 2 * ring).rounded(.down)
+            return CGSize(width: w, height: (w * 9 / 16).rounded())
+        }
+        let h = (size.height - 2 * pad - header - gap - 2 * ring).rounded(.down)
+        return CGSize(width: (h * 16 / 9).rounded(), height: h)
+    }
+
+    var body: some View {
+        let _ = LanguageStore.shared.revision
+        let tile = Self.tileSize(for: layout, panel: size)
+        VStack(alignment: .leading, spacing: Self.gap) {
+            HStack {
+                Text(L10n.t("ui.rooms")).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                Button(L10n.t("maker.done")) { model.closeStrip() }
+                    .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
+                    .keyboardShortcut(.cancelAction)
+            }
+            .frame(height: Self.header)
+            .padding(.horizontal, 4)
+            ScrollViewReader { proxy in
+                ScrollView(layout == .side ? .vertical : .horizontal) {
+                    let tiles = Group {
+                        NewRoomTile(width: tile.width, height: tile.height)
+                        ForEach(model.rooms) { room in
+                            StripTile(room: room, picture: model.roomPictures[room.id], width: tile.width, height: tile.height,
+                                      selected: model.on && room.id == model.roomID,
+                                      loading: room.id == model.loadingRoomID)
+                            .id(room.id)
+                        }
+                    }
+                    if layout == .side { VStack(spacing: 10) { tiles }.padding(Self.ring) }
+                    else { HStack(spacing: 10) { tiles }.padding(Self.ring) }
+                }
+                .scrollIndicators(.never)
+                // The live room is in view when the list opens; after the first layout, or the scroll has nothing to move.
+                .onAppear { let id = model.roomID; DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) } }
+            }
+        }
+        .padding(Self.pad)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
+        .onHover { inside in if !inside { model.hoverTile(nil) } }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.t("ui.rooms"))
     }
 }
 
-/// One room in the strip: its picture, its name at the bottom left, a white ring when it is the kept room.
+private struct NewRoomTile: View {
+    @Environment(AppUIModel.self) private var model
+    let width: CGFloat, height: CGFloat
+    @State private var hovered = false
+
+    var body: some View {
+        Button { model.openComposer(.create) } label: {
+            VStack(spacing: 3) {
+                Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
+                Text(L10n.t("maker.new")).font(.system(size: 11.5, weight: .semibold))
+            }
+            .frame(width: width, height: height)
+            .background(.white.opacity(hovered ? 0.2 : 0.13), in: .rect(cornerRadius: 12, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.white.opacity(hovered ? 0.5 : 0.24), lineWidth: 1) }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.15), value: hovered)
+    }
+}
+
+/// One room in the list: its picture, its name at the bottom left, a white ring when it is the kept room, and a soft ring under
+/// the pointer. The pointer never changes the room (L020); only a click does.
 struct StripTile: View {
     @Environment(AppUIModel.self) private var model
     let room: RoomInfo, picture: NSImage?
     let width: CGFloat, height: CGFloat
     let selected: Bool, loading: Bool
-    @State private var hovered = false
 
     @State private var renaming = false
     @State private var deleting = false
@@ -485,8 +855,9 @@ struct StripTile: View {
 
     var body: some View {
         let _ = LanguageStore.shared.revision
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let title = room.localizedName
+        let hovered = model.ui.highlighted == room.id && room.available
         Button { model.selectRoom(room.id) } label: {
             ZStack(alignment: .bottomLeading) {
                 Group {
@@ -514,12 +885,11 @@ struct StripTile: View {
             }
             .frame(width: width, height: height)
             .clipShape(shape)
-            .overlay { shape.strokeBorder(.white.opacity(0.22), lineWidth: 1) }
+            .overlay { shape.fill(.white.opacity(hovered ? 0.07 : 0)) }
+            .overlay { shape.strokeBorder(.white.opacity(hovered ? 0.6 : 0.22), lineWidth: hovered ? 1.5 : 1) }
             // White ring with a soft dark edge, so it reads on light glass as well as dark.
             .overlay { if selected { shape.inset(by: -3).strokeBorder(.white, lineWidth: 2).shadow(color: .black.opacity(0.45), radius: 1.5) } }
-            .padding(3)
-            .scaleEffect(hovered && room.available ? 1.03 : 1)
-            .animation(.easeOut(duration: 0.18), value: hovered)
+            .animation(.easeOut(duration: 0.15), value: hovered)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -548,12 +918,10 @@ struct StripTile: View {
             Button(L10n.t("maker.cancel"), role: .cancel) {}
             Button(L10n.t("maker.remove"), role: .destructive) { model.confirmDelete(room) }
         }
-        .onHover { hovered = $0 }
-        // A short rest on the tile before the room is shown, so a pointer sweeping across the strip does not load every room.
-        .task(id: hovered) {
-            guard hovered, room.available else { return }
-            try? await Task.sleep(for: .milliseconds(160))
-            if !Task.isCancelled { model.hoverTile(room.id) }
+        // The ring only. A tile under the pointer is never loaded (L020).
+        .onHover { inside in
+            if inside { model.hoverTile(room.id) }
+            else if model.ui.highlighted == room.id { model.hoverTile(nil) }
         }
         .accessibilityLabel(room.available ? title : L10n.f("ui.coming_soon_label", title))
         .accessibilityAddTraits(selected ? .isSelected : [])

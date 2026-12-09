@@ -2,8 +2,8 @@ import XCTest
 @testable import LiveSplat
 import LittleSetAccount
 
-/// The rooms interface of the main window (RoomsUI.swift): the capsule, the strip, previews, arrows, the `···` menu, Escape and the
-/// call guard. RoomsUIState holds all of it without AppKit, so every rule is checked here.
+/// The rooms interface of the main window (RoomsUI.swift): the capsule, the room list, the hover ring (never a room change), arrows,
+/// the `···` menu and Escape. RoomsUIState holds all of it without AppKit, so every rule is checked here.
 final class RoomsUIStateTests: XCTestCase {
     private func make(_ committed: String = "b") -> RoomsUIState {
         RoomsUIState(rooms: ["a", "b", "c"], committed: committed)
@@ -15,146 +15,126 @@ final class RoomsUIStateTests: XCTestCase {
         let ui = make()
         XCTAssertFalse(ui.stripOpen)
         XCTAssertFalse(ui.menuOpen)
-        XCTAssertNil(ui.previewing)
+        XCTAssertNil(ui.highlighted)
         XCTAssertEqual(ui.shown, "b")
     }
 
     func testCapsuleTogglesTheStrip() {
         var ui = make()
-        XCTAssertNil(ui.togglePill())
+        ui.togglePill()
         XCTAssertTrue(ui.stripOpen)
-        XCTAssertNil(ui.togglePill())
+        ui.togglePill()
         XCTAssertFalse(ui.stripOpen)
     }
 
     func testOpeningTheStripClosesTheMenu() {
         var ui = make()
-        _ = ui.toggleMenu()
+        ui.toggleMenu()
         XCTAssertTrue(ui.menuOpen)
-        _ = ui.togglePill()
+        ui.togglePill()
         XCTAssertTrue(ui.stripOpen)
         XCTAssertFalse(ui.menuOpen)
     }
 
-    func testOpeningTheMenuClosesTheStripAndEndsThePreview() {
+    func testOpeningTheMenuClosesTheStripAndClearsTheRing() {
         var ui = make()
-        _ = ui.togglePill()
-        XCTAssertEqual(ui.hover("c"), .show("c"))
-        XCTAssertEqual(ui.toggleMenu(), .show("b"))
+        ui.togglePill()
+        ui.hover("c")
+        ui.toggleMenu()
         XCTAssertTrue(ui.menuOpen)
         XCTAssertFalse(ui.stripOpen)
-        XCTAssertNil(ui.previewing)
-    }
-
-    func testStripIsAboutAQuarterOfTheWindowHigh() {
-        XCTAssertEqual(RoomsChrome.stripHeight(for: CGSize(width: 880, height: 495)), 114)     // 23% of 495
-        XCTAssertEqual(RoomsChrome.stripHeight(for: CGSize(width: 1920, height: 1080)), (1080 * 0.23).rounded())
-        XCTAssertGreaterThanOrEqual(RoomsChrome.tileWidth(for: CGSize(width: 640, height: 360)), 104)
-    }
-
-    // MARK: Hover preview
-
-    func testHoverPreviewsAndLeavingRevertsToTheKeptRoom() {
-        var ui = make()
-        _ = ui.togglePill()
-        XCTAssertEqual(ui.hover("c"), .show("c"))
-        XCTAssertEqual(ui.shown, "c")
-        XCTAssertEqual(ui.committed, "b", "a preview never changes the kept room")
-        XCTAssertEqual(ui.hover("a"), .show("a"))
-        XCTAssertEqual(ui.endPreview(), .show("b"))
-        XCTAssertEqual(ui.shown, "b")
-        XCTAssertNil(ui.endPreview(), "leaving twice does nothing")
-    }
-
-    func testHoverOnTheKeptRoomGoesBackToIt() {
-        var ui = make()
-        _ = ui.togglePill()
-        _ = ui.hover("c")
-        XCTAssertEqual(ui.hover("b"), .show("b"))
-        XCTAssertNil(ui.previewing)
-        XCTAssertNil(ui.hover("b"), "already shown")
-    }
-
-    func testNoPreviewWithTheStripClosed() {
-        var ui = make()
-        XCTAssertNil(ui.hover("c"))
+        XCTAssertNil(ui.highlighted)
         XCTAssertEqual(ui.shown, "b")
     }
 
-    func testNoPreviewWhenNotAllowed() {
+    // MARK: Hover never switches the room (L020)
+
+    /// Regression for preview 201: the pointer over a tile changed the live room. Now hover only moves the ring.
+    func testHoveringEveryTileNeverChangesTheLiveRoom() {
         var ui = make()
-        _ = ui.togglePill()
-        XCTAssertNil(ui.hover("c", allowed: false), "room off or a test clip recording")
-        XCTAssertNil(ui.hover("zz"), "unknown or coming-soon room")
+        ui.togglePill()
+        for _ in 0..<2 {
+            for id in ui.rooms + ["zz", "new"] {
+                ui.hover(id)
+                XCTAssertEqual(ui.committed, "b", "hover over \(id) changed the kept room")
+                XCTAssertEqual(ui.shown, "b", "hover over \(id) changed the room in the picture")
+                XCTAssertEqual(ui.highlighted, ui.rooms.contains(id) ? id : nil)
+            }
+            ui.hover(nil)
+            XCTAssertNil(ui.highlighted)
+            XCTAssertEqual(ui.shown, "b")
+        }
     }
 
-    func testClosingTheStripRevertsThePreview() {
+    func testHoverRingOnlyWithTheStripOpen() {
         var ui = make()
-        _ = ui.togglePill()
-        _ = ui.hover("a")
-        XCTAssertEqual(ui.togglePill(), .show("b"))
+        ui.hover("c")
+        XCTAssertNil(ui.highlighted)
+        XCTAssertEqual(ui.shown, "b")
+    }
+
+    func testClosingTheStripClearsTheRing() {
+        var ui = make()
+        ui.togglePill()
+        ui.hover("a")
+        ui.togglePill()
         XCTAssertFalse(ui.stripOpen)
+        XCTAssertNil(ui.highlighted)
         XCTAssertEqual(ui.shown, "b")
     }
 
-    // MARK: Live call guard
-
-    func testNoPreviewDuringACall() {
-        var ui = make()
-        _ = ui.togglePill()
-        XCTAssertNil(ui.setCallLive(true))
-        XCTAssertNil(ui.hover("c"), "a call must never see a preview")
-        XCTAssertEqual(ui.shown, "b")
-        XCTAssertNil(ui.endPreview())
+    /// The model level: hovering every tile never asks the engine to load a room, and a click does.
+    @MainActor func testHoveringEveryTileInTheWindowNeverLoadsARoom() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: base) }
+        let sample = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("examples/sample-room")
+        for name in ["one", "two", "three"] {
+            try fm.createDirectory(at: base, withIntermediateDirectories: true)
+            try fm.copyItem(at: sample, to: base.appendingPathComponent(name))
+        }
+        let switcher = CountingSwitcher()
+        let suite = "RoomsUIStateTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppUIModel(engine: nil, setDir: base.appendingPathComponent("two").path, defaults: defaults,
+                               maker: ComingSoonRoomMaker(), ownedRoot: base.appendingPathComponent("personal"),
+                               readCatalog: { RoomCatalog.discover(bundled: base, user: nil, development: nil, packaged: true) },
+                               roomSwitcher: switcher)
+        XCTAssertEqual(model.rooms.map(\.id), ["one", "three", "two"])
+        model.togglePill()
+        for room in model.rooms { model.hoverTile(room.id) }
+        model.hoverTile(nil)
+        XCTAssertEqual(switcher.loads, [], "hover loaded a room")
+        XCTAssertEqual(model.roomID, "two")
+        XCTAssertEqual(model.shownRoomID, "two")
+        model.selectRoom("three")
+        XCTAssertEqual(switcher.loads, ["three"], "a click loads the room")
     }
 
-    func testACallStartingDuringAPreviewGetsTheKeptRoomAtOnce() {
-        var ui = make()
-        _ = ui.togglePill()
-        _ = ui.hover("c")
-        XCTAssertEqual(ui.setCallLive(true), .show("b"))
-        XCTAssertNil(ui.previewing)
-        XCTAssertEqual(ui.shown, "b")
-    }
-
-    func testPreviewWorksAgainAfterTheCall() {
-        var ui = make()
-        _ = ui.togglePill()
-        _ = ui.setCallLive(true)
-        XCTAssertNil(ui.setCallLive(false))
-        XCTAssertEqual(ui.hover("c"), .show("c"))
-    }
-
-    func testNothingButTheOwnerChangesTheRoomDuringACall() {
-        // During a call only explicit choices (click, arrow, key) produce a commit; no event produces one on its own.
-        var ui = make()
-        _ = ui.setCallLive(true)
-        _ = ui.togglePill()
-        XCTAssertNil(ui.hover("a"))
-        XCTAssertNil(ui.endPreview())
-        XCTAssertNil(ui.togglePill())
-        XCTAssertNil(ui.toggleMenu())
-        XCTAssertEqual(ui.escape().action, nil)
-        XCTAssertNil(ui.setRooms(["a", "b", "c", "d"]))
-        XCTAssertEqual(ui.committed, "b")
-        XCTAssertEqual(ui.select("a"), .commit("a"), "a click is the owner's choice and still works")
+    private final class CountingSwitcher: RoomSwitching {
+        var loads: [String] = []
+        func switchRoom(to directory: URL, swapDelay: TimeInterval, willSwap: (() -> Void)?, completion: @escaping (Bool) -> Void) {
+            loads.append(directory.lastPathComponent)
+        }
     }
 
     // MARK: Select
 
     func testClickingATileKeepsItAndClosesTheStrip() {
         var ui = make()
-        _ = ui.togglePill()
-        _ = ui.hover("c")
+        ui.togglePill()
+        ui.hover("c")
         XCTAssertEqual(ui.select("c"), .commit("c"))
         XCTAssertEqual(ui.committed, "c")
-        XCTAssertNil(ui.previewing)
+        XCTAssertNil(ui.highlighted)
         XCTAssertFalse(ui.stripOpen)
     }
 
     func testSelectingAnUnknownRoomDoesNothing() {
         var ui = make()
-        _ = ui.togglePill()
+        ui.togglePill()
         XCTAssertNil(ui.select("new"), "there is no New room tile and no such action")
         XCTAssertTrue(ui.stripOpen)
         XCTAssertEqual(ui.committed, "b")
@@ -175,16 +155,8 @@ final class RoomsUIStateTests: XCTestCase {
         var ui = RoomsUIState(rooms: ["only"], committed: "only")
         XCTAssertNil(ui.step(1))
         XCTAssertFalse(ui.arrowsAllowed)
-    }
-
-    func testArrowThatLandsOnTheKeptRoomStillEndsThePreview() {
-        var ui = RoomsUIState(rooms: ["only", "x"], committed: "only")
-        _ = ui.togglePill()
-        _ = ui.hover("x")
-        var one = RoomsUIState(rooms: ["only"], committed: "only")
-        XCTAssertNil(one.step(1))
-        XCTAssertEqual(ui.step(2), .show("only"), "a full turn comes back to the kept room and drops the preview")
-        XCTAssertNil(ui.previewing)
+        var two = RoomsUIState(rooms: ["only", "x"], committed: "only")
+        XCTAssertNil(two.step(2), "a full turn lands on the kept room: nothing to load")
     }
 
     func testArrowsWithNoRoomsDoNothing() {
@@ -202,57 +174,48 @@ final class RoomsUIStateTests: XCTestCase {
     func testArrowsHideWithTheStripOrMenuOpen() {
         var ui = make()
         XCTAssertTrue(ui.arrowsAllowed)
-        _ = ui.togglePill()
+        ui.togglePill()
         XCTAssertFalse(ui.arrowsAllowed)
-        _ = ui.toggleMenu()
+        ui.toggleMenu()
         XCTAssertFalse(ui.arrowsAllowed)
         ui.closeMenu()
         XCTAssertTrue(ui.arrowsAllowed)
-    }
-
-    func testArrowKeyDuringAPreviewKeepsTheNextRoom() {
-        var ui = make()
-        _ = ui.togglePill()
-        _ = ui.hover("a")
-        XCTAssertEqual(ui.step(1), .commit("c"))
-        XCTAssertNil(ui.previewing)
     }
 
     // MARK: Escape and dismiss
 
     func testEscapeClosesTheMenuFirstThenTheStrip() {
         var ui = make()
-        _ = ui.toggleMenu()
-        XCTAssertTrue(ui.menuOpen)
-        var r = ui.escape()
-        XCTAssertTrue(r.handled); XCTAssertFalse(ui.menuOpen)
-        _ = ui.togglePill()
-        _ = ui.hover("a")
-        r = ui.escape()
-        XCTAssertTrue(r.handled); XCTAssertEqual(r.action, .show("b")); XCTAssertFalse(ui.stripOpen)
-        r = ui.escape()
-        XCTAssertFalse(r.handled, "nothing open: Escape goes on to the window (full screen)")
+        ui.toggleMenu()
+        XCTAssertTrue(ui.escape()); XCTAssertFalse(ui.menuOpen)
+        ui.togglePill()
+        ui.hover("a")
+        XCTAssertTrue(ui.escape()); XCTAssertFalse(ui.stripOpen); XCTAssertNil(ui.highlighted)
+        XCTAssertFalse(ui.escape(), "nothing open: Escape goes on to the window (full screen)")
+        XCTAssertEqual(ui.shown, "b")
     }
 
     func testClickOnThePictureClosesEverything() {
         var ui = make()
-        _ = ui.togglePill()
-        _ = ui.hover("c")
-        XCTAssertEqual(ui.dismissAll(), .show("b"))
+        ui.togglePill()
+        ui.hover("c")
+        ui.dismissAll()
         XCTAssertFalse(ui.stripOpen)
-        _ = ui.toggleMenu()
-        XCTAssertNil(ui.dismissAll())
+        ui.toggleMenu()
+        ui.dismissAll()
         XCTAssertFalse(ui.menuOpen)
+        XCTAssertEqual(ui.shown, "b")
     }
 
     // MARK: Rooms reloaded
 
-    func testRemovedPreviewedRoomReverts() {
+    func testRemovedHighlightedRoomLosesItsRing() {
         var ui = make()
-        _ = ui.togglePill()
-        _ = ui.hover("c")
-        XCTAssertEqual(ui.setRooms(["a", "b"]), .show("b"))
-        XCTAssertNil(ui.previewing)
+        ui.togglePill()
+        ui.hover("c")
+        ui.setRooms(["a", "b"])
+        XCTAssertNil(ui.highlighted)
+        XCTAssertEqual(ui.shown, "b")
     }
 
     // MARK: Menu
@@ -285,7 +248,9 @@ final class RoomsUIStateTests: XCTestCase {
 
     func testRoomsStringsInEveryLanguageWithoutLongDashes() throws {
         let keys = ["ui.rooms", "ui.show_rooms", "ui.hide_rooms", "ui.previous_room", "ui.next_room", "ui.more",
-                    "ui.who_in_picture", "ui.zoom", "ui.live_in", "ui.live"]
+                    "ui.who_in_picture", "ui.zoom", "ui.live_in", "ui.live", "maker.wait", "maker.cancelFree", "maker.done",
+                    "maker.clear", "maker.photo", "maker.removePhoto", "maker.title.new", "maker.title.edit"]
+                    + RoomCreationStage.allCases.map { "maker.stage.\($0.rawValue)" } + ["maker.stage.changing"]
         for lang in AppLanguage.supported {
             let table = try XCTUnwrap(L10n.tables[lang])
             for key in keys { XCTAssertNotNil(table[key], "\(lang.rawValue) misses \(key)") }

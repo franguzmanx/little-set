@@ -10,6 +10,7 @@ import AppKit
 import ImageIO
 import SwiftUI
 import AVFoundation
+import UniformTypeIdentifiers
 import CoreImage
 import ServiceManagement
 
@@ -83,17 +84,16 @@ extension Engine: RoomSwitching {}
         didSet {
             guard callCameraLive != oldValue else { return }
             if callCameraLive { liveAppName = LiveBadge.currentAppName() }
-            perform(ui.setCallLive(callCameraLive))            // a call never sees a preview (RoomsUI.swift)
         }
     }
     var liveAppName: String?                                  // "Live in <app>": a known call app, or nil for "Live"
-    /// The rooms interface: strip, preview, menu (RoomsUI.swift).
+    /// The rooms interface: room list, hover ring, menu (RoomsUI.swift).
     private(set) var ui: RoomsUIState
-    /// The room the engine shows now: the kept room, or a preview.
+    /// The room the engine shows now. Hover never changes it; only a kept choice does.
     private(set) var shownRoomID: String
     /// The room change's focus pull is under way (RoomsUI.swift FocusPull).
     private(set) var focusPulling = false
-    @ObservationIgnored private var pendingLoad: (room: RoomInfo, commit: Bool)?
+    @ObservationIgnored private var pendingLoad: RoomInfo?
     var callCameraUsedOnce = false
     var callHintDismissed = false
     var openAtLoginEnabled = false
@@ -126,11 +126,23 @@ extension Engine: RoomSwitching {}
         var editing: Bool { if case .edit = self { return true }; return false }
     }
     enum CreationStatus: Equatable {
-        case idle, countdown(Int), working(editing: Bool, fraction: Double?), ready(String)
+        case idle, countdown(Int), working(editing: Bool, stage: RoomCreationStage?, fraction: Double?), ready(String)
     }
+    /// What the composer holds. It lives here, not in the view, so a failed or closed request can be edited and sent again.
+    struct RoomDraft {
+        var prompt = ""
+        var photo: RoomPhotoInput?
+    }
+    static let roomPhotoTypes: [UTType] = [.png, .jpeg, .heic]
     var composer: Composer?
+    var draft = RoomDraft()
+    @ObservationIgnored private var draftMode: Composer?
+    /// The last request sent, for Try again.
+    @ObservationIgnored private var lastRequest: (mode: Composer, prompt: String, photo: RoomPhotoInput?)?
     var creationStatus: CreationStatus = .idle
-    var creationNotice: String?
+    var creationNotice: CreationNotice?
+    /// Where the creation panels sit (RoomsUI.swift CreationLayout).
+    var creationLayout = CreationLayout.current
     let credits: RoomCreationStore
     @ObservationIgnored let maker: any RoomMaker
     @ObservationIgnored var takeRoomPhoto: (() async throws -> Data)?
@@ -207,7 +219,7 @@ extension Engine: RoomSwitching {}
     private func applyCatalog(_ found: [RoomInfo], pictures: [String: NSImage]) {
         rooms = found + RoomCatalog.comingSoon(excluding: found)
         roomPictures = pictures
-        perform(ui.setRooms(found.filter(\.available).map(\.id)))
+        ui.setRooms(found.filter(\.available).map(\.id))
     }
 
     /// Interface capture only (ShellShot.swift): rooms and pictures given by hand, the strip and menu open or closed, the focus pull held.
@@ -216,8 +228,8 @@ extension Engine: RoomSwitching {}
         focusPulling = pulling
         rooms = list; roomPictures = pictures; roomID = committed; shownRoomID = committed
         ui = RoomsUIState(rooms: list.filter(\.available).map(\.id), committed: committed)
-        if stripOpen { _ = ui.togglePill() }
-        if menuOpen { _ = ui.toggleMenu() }
+        if stripOpen { ui.togglePill() }
+        if menuOpen { ui.toggleMenu() }
     }
 
     func openUserRoomsFolder() {
@@ -231,34 +243,20 @@ extension Engine: RoomSwitching {}
     func pickRoom(_ room: RoomInfo) {
         guard !readOnly, roomSwitcher != nil, room.directory != nil else { return }
         if !on { setOn(true) }
-        if loadingRoom { queue(room, commit: true); return }
+        if loadingRoom { pendingLoad = room; return }
         guard room.id != roomID || shownRoomID != roomID else { syncCommitted(); return }
         // A test clip names one room in its header and is replayed with that room.
         guard !ClipUI.shared.recording else {
             flash(Notice(id: "room-load", symbol: "record.circle", text: L10n.t("notice.stop_clip_for_room")))
             syncCommitted(); return
         }
-        load(room, commit: true)
+        load(room)
     }
 
-    /// Show a room for now (a strip preview, or back to the kept room). Nothing is remembered.
-    private func showRoom(_ id: String) {
-        guard !readOnly, let room = rooms.first(where: { $0.id == id }), room.available else { return }
-        if loadingRoom { queue(room, commit: false); return }
-        guard id != shownRoomID else { return }
-        load(room, commit: false)
-    }
-
-    /// A room is loading: keep the newest request and load it next, so no click is lost and nothing is locked. A kept choice
-    /// is not replaced by a preview queued after it.
-    private func queue(_ room: RoomInfo, commit: Bool) {
-        if let p = pendingLoad, p.commit, !commit { return }
-        pendingLoad = (room, commit)
-    }
-
-    private func load(_ room: RoomInfo, commit: Bool, completion: ((Bool) -> Void)? = nil) {
+    /// A room is loading while another is chosen: the newest choice loads next, so no click is lost and nothing is locked.
+    private func load(_ room: RoomInfo, completion: ((Bool) -> Void)? = nil) {
         guard let roomSwitcher, let directory = room.directory else { return }
-        loadingRoom = true; loadingRoomID = commit ? room.id : nil
+        loadingRoom = true; loadingRoomID = room.id
         let pull = !FocusPull.reduceMotion
         roomSwitcher.switchRoom(to: directory, swapDelay: pull ? FocusPull.rise : 0, willSwap: { [weak self] in
             guard pull else { return }
@@ -270,21 +268,17 @@ extension Engine: RoomSwitching {}
                 if self.focusPulling { withAnimation(.easeOut(duration: FocusPull.fall)) { self.focusPulling = false } }
                 if loaded {
                     self.shownRoomID = room.id
-                    if commit {
-                        self.roomID = room.id
-                        RoomCatalog.remember(room, defaults: self.defaults)
-                        usage.record("room_picked", ["room": room.id])
-                    }
-                } else if commit {
+                    self.roomID = room.id
+                    RoomCatalog.remember(room, defaults: self.defaults)
+                    usage.record("room_picked", ["room": room.id])
+                } else {
                     self.flash(Notice(id: "room-load", symbol: "exclamationmark.circle", text: L10n.f("notice.room_load_failed", room.localizedName)))
                 }
-                if commit { self.syncCommitted() }
+                self.syncCommitted()
                 completion?(loaded)
                 if let next = self.pendingLoad {
                     self.pendingLoad = nil
-                    if next.commit { self.pickRoom(next.room) } else { self.showRoom(next.room.id) }
-                } else if self.shownRoomID != self.ui.shown {
-                    self.showRoom(self.ui.shown)      // the pointer left the strip while this room loaded
+                    self.pickRoom(next)
                 }
             }
         }
@@ -297,48 +291,91 @@ extension Engine: RoomSwitching {}
 
     /// Carry out what the rooms interface asks for.
     private func perform(_ action: RoomsUIState.Action?) {
-        switch action {
-        case .show(let id)?: showRoom(id)
-        case .commit(let id)?: if let room = rooms.first(where: { $0.id == id }) { pickRoom(room) }
-        case nil: break
-        }
+        if case .commit(let id)? = action, let room = rooms.first(where: { $0.id == id }) { pickRoom(room) }
     }
 
     // Events from the rooms interface (RoomsUI.swift) and the keys (main.swift).
-    func togglePill() { perform(ui.togglePill()) }
-    func toggleMenu() { perform(ui.toggleMenu()) }
+    func togglePill() { withAnimation(CreationLayout.panelSpring) { ui.togglePill() } }
+    func toggleMenu() { ui.toggleMenu() }
     func closeMenu() { ui.closeMenu() }
-    func leaveStrip() { perform(ui.endPreview()) }
-    func selectRoom(_ id: String) { perform(ui.select(id)) }
+    func closeStrip() { withAnimation(CreationLayout.panelSpring) { ui.closeStrip() } }
+    func selectRoom(_ id: String) { perform(withAnimation(CreationLayout.panelSpring) { ui.select(id) }) }
     func stepRoom(_ delta: Int) { perform(ui.step(delta)) }
+    /// A click on the picture: closes the room list, the menu, a finished-room offer and the composer (its draft is kept).
     func dismissFloating() {
         if case .ready = creationStatus { creationStatus = .idle }
-        perform(ui.dismissAll())
+        withAnimation(CreationLayout.panelSpring) {
+            composer = nil
+            ui.dismissAll()
+        }
     }
-    /// A preview needs the room on, no test clip recording, and no call (RoomsUIState checks the call).
-    func hoverTile(_ id: String) {
-        perform(ui.hover(id, allowed: on && !ClipUI.shared.recording && !readOnly))
-    }
+    /// The pointer is over a tile (nil: over none). Only the tile's ring follows it: hover never changes the room (L020).
+    func hoverTile(_ id: String?) { ui.hover(id) }
     /// Escape: true when it closed something.
     func escapeKey() -> Bool {
-        if composer != nil { composer = nil; return true }
+        if composer != nil { withAnimation(CreationLayout.panelSpring) { composer = nil }; return true }
         if case .ready = creationStatus { creationStatus = .idle; return true }
-        let r = ui.escape()
-        perform(r.action)
-        return r.handled
+        if creationNotice != nil { creationNotice = nil; return true }
+        var handled = false
+        withAnimation(CreationLayout.panelSpring) { handled = ui.escape() }
+        return handled
     }
 
-    func openComposer(_ mode: Composer) {
+    /// Close the composer. What was written stays in the draft for the next time.
+    func dismissComposer() { withAnimation(CreationLayout.panelSpring) { composer = nil } }
+
+    /// keepDraft: reopen with what was written last time for this kind of request (Edit description after a failure).
+    func openComposer(_ mode: Composer, keepDraft: Bool = false) {
         guard credits.pending == nil else { return }
         if case .edit(let room) = mode, !room.isUserOwned { return }
-        dismissFloating()
+        if !keepDraft || draftMode != mode { draft = RoomDraft() }
+        draftMode = mode
+        if case .ready = creationStatus { creationStatus = .idle }
         creationNotice = nil
         creationStatus = .idle
-        composer = mode
+        withAnimation(CreationLayout.panelSpring) {
+            ui.dismissAll()
+            composer = mode
+        }
+    }
+
+    /// A button of the failure notice.
+    @MainActor func performNoticeAction(_ action: CreationNotice.Action) {
+        switch action {
+        case .dismiss: creationNotice = nil
+        case .openLog:
+            guard !readOnly else { return }
+            NSWorkspace.shared.open(URL(fileURLWithPath: outDir).appendingPathComponent("live.log"))
+        case .retry:
+            guard let last = lastRequest else { creationNotice = nil; return }
+            openComposer(last.mode, keepDraft: true)
+            draft.prompt = last.prompt
+            submitRoom(prompt: last.prompt, photo: last.photo)
+        case .editDescription:
+            openComposer(lastRequest?.mode ?? .create, keepDraft: true)
+            if let last = lastRequest { draft.prompt = last.prompt }
+        case .choosePhoto:
+            openComposer(.create, keepDraft: true)
+            draft.photo = nil
+            chooseRoomPhoto()
+        }
+    }
+
+    /// Choose a photo of the room from disk. It is attached to the draft; Make room sends it.
+    @MainActor func chooseRoomPhoto() {
+        guard !readOnly, !UIShot.active else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = Self.roomPhotoTypes
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.begin { [weak self] response in
+            if response == .OK, let url = panel.url { self?.draft.photo = .file(url) }
+        }
     }
 
     @MainActor func submitRoom(prompt: String, photo: RoomPhotoInput? = nil) {
         guard let mode = composer, credits.pending == nil else { return }
+        lastRequest = (mode, prompt, photo)
         if maker is ComingSoonRoomMaker {
             reportCreationError(RoomMakerError.comingSoon)
             return
@@ -350,9 +387,9 @@ extension Engine: RoomSwitching {}
         let job: PendingRoomCreation
         do { job = try credits.reserve(capture: photo?.needsTemporaryFile == true) }
         catch { reportCreationError(error); return }
-        composer = nil
+        withAnimation(CreationLayout.panelSpring) { composer = nil }
         if case .camera = photo { creationStatus = .countdown(3) }
-        else { creationStatus = .working(editing: mode.editing, fraction: nil) }
+        else { creationStatus = .working(editing: mode.editing, stage: nil, fraction: nil) }
         creationTask = Task { @MainActor in
             guard !Task.isCancelled, credits.pending?.id == job.id else { return }
             do {
@@ -375,13 +412,17 @@ extension Engine: RoomSwitching {}
                     try await RoomPhotoInput.save(bytes, to: captured)
                     try Task.checkCancellation()
                     input = captured
-                    creationStatus = .working(editing: false, fraction: nil)
+                    creationStatus = .working(editing: false, stage: nil, fraction: nil)
                 case nil: break
                 }
                 let progress: RoomProgressHandler = { update in
                     Task { @MainActor in
                         guard self.credits.pending?.id == job.id else { return }
-                        self.creationStatus = .working(editing: mode.editing, fraction: update.fraction)
+                        // The pill never goes back to an earlier stage, and keeps its stage on a line without one.
+                        var shown: RoomCreationStage?
+                        if case .working(_, let stage, _) = self.creationStatus { shown = stage }
+                        let stage = [shown, update.stage].compactMap { $0 }.max()
+                        self.creationStatus = .working(editing: mode.editing, stage: stage, fraction: update.fraction)
                     }
                 }
                 let result: CreatedRoomResult
@@ -410,6 +451,7 @@ extension Engine: RoomSwitching {}
                     throw RoomMakerError.generationFailed("")
                 }
                 credits.finish(job.id, charge: result.chargesCredit)
+                draft = RoomDraft(); lastRequest = nil
                 creationStatus = .ready(created.id)
             } catch {
                 guard credits.pending?.id == job.id else { return }
@@ -421,8 +463,11 @@ extension Engine: RoomSwitching {}
         }
     }
 
+    /// The Cancel button of the wait card. The local generator stops at once and the reserved creation comes back. A gateway call
+    /// that was already sent may still be billed to Little Set; the owner is never charged.
     func cancelRoomCreation() {
         guard let job = credits.pending else { return }
+        RoomMakerLog.write(String(format: "room maker: owner pressed Cancel after %.1f s; reservation returned", Date().timeIntervalSince(job.startedAt)))
         creationTask?.cancel()
         maker.cancelCurrentJob()
         credits.finish(job.id, charge: false)
@@ -437,30 +482,31 @@ extension Engine: RoomSwitching {}
     }
 
     private func reportCreationError(_ error: Error) {
-        let reason = error as? RoomMakerError ?? .generationFailed("")
-        guard reason != .cancelled else { return }
-        creationNotice = reason.localizedDescription + " " + L10n.t("maker.refund")
+        guard let notice = CreationNotice.failure(error) else { return }
+        // roomgen's own failures are logged in detail by the maker; this line also covers what fails before it runs.
+        RoomMakerLog.write("room maker: notice \(notice.cause.rawValue) shown for \(SecretScrubber.scrub(String(describing: error)))")
+        creationNotice = notice
     }
 
     func renameRoom(_ room: RoomInfo, to name: String) {
         do { try RoomCatalog.rename(room, to: name, under: ownedRoot); reloadRooms() }
-        catch { creationNotice = L10n.t("maker.renameFailed") }
+        catch { creationNotice = CreationNotice(text: L10n.t("maker.renameFailed")) }
     }
 
     func confirmDelete(_ room: RoomInfo) {
         guard room.isUserOwned, let directory = room.directory, RoomCatalog.owns(directory, under: ownedRoot),
-              !loadingRoom, credits.pending == nil else { creationNotice = L10n.t("maker.deleteFailed"); return }
+              !loadingRoom, credits.pending == nil else { creationNotice = CreationNotice(text: L10n.t("maker.deleteFailed")); return }
         let remove = {
             do { try RoomCatalog.delete(room, under: self.ownedRoot); self.reloadRooms() }
-            catch { self.creationNotice = L10n.t("maker.deleteFailed") }
+            catch { self.creationNotice = CreationNotice(text: L10n.t("maker.deleteFailed")) }
         }
         if roomID == room.id || shownRoomID == room.id {
             let fallback = rooms.first { $0.id == roomID && $0.id != room.id } ?? rooms.first { $0.available && $0.id != room.id }
-            guard let fallback, roomSwitcher != nil, !ClipUI.shared.recording else { creationNotice = L10n.t("maker.deleteFailed"); return }
+            guard let fallback, roomSwitcher != nil, !ClipUI.shared.recording else { creationNotice = CreationNotice(text: L10n.t("maker.deleteFailed")); return }
             _ = ui.select(fallback.id)
-            load(fallback, commit: true) { loaded in
+            load(fallback) { loaded in
                 if loaded { remove() }
-                else { self.creationNotice = L10n.t("maker.deleteFailed") }
+                else { self.creationNotice = CreationNotice(text: L10n.t("maker.deleteFailed")) }
             }
         } else { remove() }
     }
@@ -962,9 +1008,11 @@ final class PointerWatch: NSView {
     override func mouseExited(with e: NSEvent) { model?.pointerLeft() }
     private func report(_ e: NSEvent) {
         let p = convert(e.locationInWindow, from: nil)
-        // Where the rooms interface sits (RoomsUI.swift): the capsule and strip at the bottom, the arrows at the sides, `···` top right.
-        let open = model?.ui.stripOpen == true
-        let bottom = p.y < (open ? RoomsChrome.stripHeight(for: bounds.size) + 64 : 60)
+        // Where the rooms interface sits (RoomsUI.swift): the capsule at the bottom, the room-making panels where CreationLayout
+        // puts them, the arrows at the sides, `···` top right. CreationLayout measures from the top left.
+        let flipped = CGPoint(x: p.x, y: bounds.height - p.y)
+        let layout = model?.creationLayout ?? .recommended
+        let bottom = p.y < 60 || CreationLayout.Panel.allCases.contains { layout.frame($0, in: bounds.size).contains(flipped) }
         let arrows = (p.x < 64 || p.x > bounds.width - 64) && abs(p.y - bounds.height / 2) < 40
         let topRight = p.x > bounds.width - 240 && p.y > bounds.height - 84
         let topCenterNotice = p.y > bounds.height - 96 && abs(p.x - bounds.width / 2) < 280
