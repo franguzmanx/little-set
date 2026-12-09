@@ -55,8 +55,9 @@ struct RoomGeometry {
 struct RoomInfo: Identifiable, Equatable {
     let id: String, name: String, detail: String, symbol: String
     var directory: URL? = nil
+    var isUserOwned = false
     var available: Bool { directory != nil }
-    var localizedName: String { L10n.roomName(id: id, fallback: name) }
+    var localizedName: String { isUserOwned ? name : L10n.roomName(id: id, fallback: name) }
     var localizedDetail: String { L10n.roomDetail(id: id, fallback: detail) }
 }
 
@@ -118,7 +119,7 @@ enum RoomCatalog {
         return dict
     }
 
-    private static func room(at directory: URL) -> RoomInfo? {
+    static func room(at directory: URL) -> RoomInfo? {
         guard let json = metadata(in: directory), RoomGeometry(json) != nil,
               names.allSatisfy({ name in
                   ["bg", "fg", "person"].allSatisfy { pass in
@@ -142,6 +143,27 @@ enum RoomCatalog {
         return base.appendingPathComponent("Little Set/Rooms", isDirectory: true)
     }
 
+    /// Only a real, immediate child of the designated personal folder can be changed.
+    static func owns(_ directory: URL, under root: URL) -> Bool {
+        let dir = directory.standardizedFileURL
+        guard let info = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              info.isDirectory == true, info.isSymbolicLink != true else { return false }
+        return dir.deletingLastPathComponent().resolvingSymlinksInPath().path == root.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    static func rename(_ room: RoomInfo, to name: String, under root: URL) throws {
+        guard room.isUserOwned, let dir = room.directory, owns(dir, under: root), let cleaned = title(name),
+              var json = metadata(in: dir) else { throw CocoaError(.fileWriteNoPermission) }
+        json["name"] = cleaned
+        let bytes = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
+        try bytes.write(to: dir.appendingPathComponent("set.json"), options: .atomic)
+    }
+
+    static func delete(_ room: RoomInfo, under root: URL) throws {
+        guard room.isUserOwned, let dir = room.directory, owns(dir, under: root) else { throw CocoaError(.fileWriteNoPermission) }
+        try FileManager.default.removeItem(at: dir)
+    }
+
     /// Discovers rooms across bundled, user-installed (Application Support) and development folders.
     /// In a packaged app, both bundled and user rooms appear. In a checkout, known rooms and all user rooms appear;
     /// arbitrary folders in places/ appear only when named explicitly on the command line.
@@ -155,6 +177,11 @@ enum RoomCatalog {
             if let explicitPath, dir == explicitPath { return true }
             if let userPrefix, dir.hasPrefix(userPrefix) { return true }
             return false
+        }.map { entry in
+            guard let dir = entry.directory, let user, owns(dir, under: user),
+                  bundled.map({ !owns(dir, under: $0) }) ?? true else { return entry }
+            return RoomInfo(id: entry.id, name: title(metadata(in: dir)?["name"]) ?? entry.name,
+                            detail: entry.detail, symbol: entry.symbol, directory: dir, isUserOwned: true)
         }
     }
 

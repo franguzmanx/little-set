@@ -9,6 +9,7 @@
 import AppKit
 import QuartzCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: State
 
@@ -204,7 +205,7 @@ struct RoomsChrome: View {
 
                 if model.controlsVisible {
                     // Left and right arrows: on window hover, never over the open strip.
-                    if hovering && ui.arrowsAllowed {
+                    if hovering && ui.arrowsAllowed && model.composer == nil {
                         HStack {
                             ArrowButton(delta: -1)
                             Spacer(minLength: 0)
@@ -224,15 +225,28 @@ struct RoomsChrome: View {
                     }
 
                     // Bottom: the strip, and the capsule above it.
-                    if ui.stripOpen {
+                    if ui.stripOpen && model.composer == nil {
                         RoomStrip(height: strip, tileWidth: Self.tileWidth(for: size), maxWidth: size.width - 20)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                             .padding(.bottom, 10)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    RoomPill()
+                    VStack(spacing: 8) {
+                        if let message = model.creationNotice {
+                            HStack {
+                                Text(message).font(.callout)
+                                Button { model.creationNotice = nil } label: { Image(systemName: "xmark.circle.fill") }
+                                    .buttonStyle(.plain).accessibilityLabel(L10n.t("maker.dismiss"))
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 8).roomGlass(Capsule())
+                        }
+                        if let mode = model.composer {
+                            RoomComposer(mode: mode).id(mode.editing)
+                                .frame(width: min(460, size.width * 0.90))
+                        } else { CreationPill() }
+                    }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .padding(.bottom, ui.stripOpen ? strip + 20 : 14)
+                        .padding(.bottom, model.composer != nil ? size.height * 0.12 : (ui.stripOpen ? strip + 20 : 14))
                 }
 
                 // Top right: the recording pill (development builds, stays with the controls hidden), the update pill, `···`.
@@ -289,7 +303,134 @@ struct RoomPill: View {
     }
 }
 
-/// The floating strip of rooms. No tile to make a new room: that is not part of this version.
+private extension View {
+    @ViewBuilder func roomGlass<S: Shape>(_ shape: S) -> some View {
+        if #available(macOS 26, *) { glassEffect(.regular, in: shape) }
+        else { background(.regularMaterial, in: shape) }
+    }
+}
+
+private struct CreationPill: View {
+    @Environment(AppUIModel.self) var model
+
+    var body: some View {
+        switch model.creationStatus {
+        case .idle: RoomPill()
+        case .ready:
+            Button(L10n.t("maker.ready")) { model.tryCreatedRoom() }
+                .buttonStyle(.plain).font(.callout.weight(.semibold))
+                .padding(.horizontal, 16).frame(height: 32).roomGlass(Capsule())
+        case .countdown(let second): working(L10n.f("maker.countdown", second), nil)
+        case .working(let editing, let fraction): working(L10n.t(editing ? "maker.changing" : "maker.making"), fraction)
+        }
+    }
+
+    private func working(_ label: String, _ fraction: Double?) -> some View {
+        HStack(spacing: 8) {
+            ProgressView(value: fraction).progressViewStyle(.circular).controlSize(.mini)
+            Text(label).font(.callout.weight(.semibold))
+            Button { model.cancelRoomCreation() } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain).accessibilityLabel(L10n.t("maker.cancel"))
+        }
+        .padding(.horizontal, 14).frame(height: 32).roomGlass(Capsule())
+    }
+}
+
+private struct RoomComposer: View {
+    @Environment(AppUIModel.self) var model
+    let mode: AppUIModel.Composer
+    @State private var prompt = ""
+    @State private var photo: RoomPhotoInput?
+    @State private var dropID = UUID()
+    @State private var showingPhoto = UIShot.active && UIShot.env["UI_STATE"] == "photo"
+    @FocusState private var focused: Bool
+    private static let photoTypes: [UTType] = [.png, .jpeg, .heic]
+
+    private var photoLabel: String {
+        switch photo {
+        case .file(let url): return url.lastPathComponent
+        case .image: return L10n.t("maker.photoAdded")
+        default: return L10n.t("maker.guidance")
+        }
+    }
+
+    var body: some View {
+        let left = model.credits.previewRoomCreditsRemaining
+        let total = model.credits.previewRoomCreditsTotal
+        let count = left == 0 ? L10n.f("maker.zero", total) : L10n.f("maker.count", total - left + 1, total)
+        VStack(spacing: 9) {
+            TextField(L10n.t(mode.editing ? "maker.editPrompt" : "maker.prompt"), text: $prompt)
+                .textFieldStyle(.plain).focused($focused).onSubmit(submit)
+                .padding(.horizontal, 15).padding(.vertical, 10)
+                .background(.primary.opacity(0.09), in: .capsule)
+            if showingPhoto {
+                Text(photoLabel).font(.callout)
+                    .lineLimit(2)
+                HStack {
+                    Button(L10n.t("maker.take")) { model.submitRoom(prompt: prompt, photo: .camera) }.disabled(left == 0)
+                    Button(L10n.t("maker.choose")) { choosePhoto() }
+                }
+            }
+            HStack {
+                if mode.editing || showingPhoto {
+                    Button(L10n.t("maker.cancel")) { model.composer = nil }
+                } else {
+                    Button(L10n.t("maker.usePhoto")) { showingPhoto = true }
+                }
+                Spacer(minLength: 4)
+                Button { submit() } label: {
+                    Text(left == 0 ? count : L10n.t(mode.editing ? "maker.changeIt" : "maker.make") + " · " + count)
+                        .font(.callout.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 6)
+                        .foregroundStyle(.black).background(.white.opacity(0.94), in: .capsule)
+                }
+                .disabled(left == 0)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14).roomGlass(RoundedRectangle(cornerRadius: 26))
+        .onAppear { focused = true }
+        .onExitCommand { model.composer = nil }
+        .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in
+            guard !mode.editing, let provider = providers.first else { return false }
+            let file = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            let type = file ? UTType.fileURL : .image
+            let request = UUID()
+            dropID = request
+            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { bytes, _ in
+                let input: RoomPhotoInput?
+                if file, let bytes, let url = URL(dataRepresentation: bytes, relativeTo: nil), url.isFileURL,
+                   let kind = UTType(filenameExtension: url.pathExtension), Self.photoTypes.contains(where: { kind.conforms(to: $0) }) {
+                    input = .file(url)
+                } else if !file, let bytes { input = .image(bytes) }
+                else { input = nil }
+                DispatchQueue.main.async {
+                    guard dropID == request else { return }
+                    if let input { photo = input; showingPhoto = true }
+                    else { model.creationNotice = L10n.t("maker.photoTypes") }
+                }
+            }
+            return true
+        }
+        .onDisappear { dropID = UUID() }
+    }
+
+    private func submit() {
+        guard model.credits.previewRoomCreditsRemaining > 0 else { return }
+        model.submitRoom(prompt: prompt, photo: photo)
+    }
+
+    private func choosePhoto() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = Self.photoTypes
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.begin { response in
+            if response == .OK, let url = panel.url { dropID = UUID(); photo = .file(url) }
+        }
+    }
+}
+
+/// Personal and installed rooms share a horizontally scrolling strip.
 struct RoomStrip: View {
     @Environment(AppUIModel.self) private var model
     let height: CGFloat, tileWidth: CGFloat, maxWidth: CGFloat
@@ -298,9 +439,20 @@ struct RoomStrip: View {
         let rooms = model.rooms
         let tileHeight = (tileWidth * 9 / 16).rounded()
         // Each tile carries 3 points around it for the selection ring (StripTile).
-        let content = CGFloat(rooms.count) * (tileWidth + 6) + CGFloat(max(rooms.count - 1, 0)) * 8 + 20
+        let content = CGFloat(rooms.count + 1) * (tileWidth + 6) + CGFloat(rooms.count) * 8 + 20
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
+                Button { model.openComposer(.create) } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "plus").font(.headline)
+                        Text(L10n.t("maker.new")).font(.caption.weight(.semibold))
+                    }
+                    .frame(width: tileWidth, height: tileHeight)
+                    .background(.white.opacity(0.14), in: .rect(cornerRadius: 11))
+                    .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(.white.opacity(0.25)) }
+                    .padding(3)
+                }
+                .buttonStyle(.plain)
                 ForEach(rooms) { room in
                     StripTile(room: room, picture: model.roomPictures[room.id], width: tileWidth, height: tileHeight,
                               selected: model.on && room.id == model.roomID,
@@ -326,6 +478,10 @@ struct StripTile: View {
     let width: CGFloat, height: CGFloat
     let selected: Bool, loading: Bool
     @State private var hovered = false
+
+    @State private var renaming = false
+    @State private var deleting = false
+    @State private var name = ""
 
     var body: some View {
         let _ = LanguageStore.shared.revision
@@ -368,6 +524,30 @@ struct StripTile: View {
         }
         .buttonStyle(.plain)
         .disabled(!room.available)
+        .overlay(alignment: .topTrailing) {
+            if hovered && room.isUserOwned {
+                Button(L10n.t("maker.change")) { model.openComposer(.edit(room)) }
+                    .font(.caption2.weight(.semibold)).buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule).tint(.black.opacity(0.65)).padding(7)
+            }
+        }
+        .contextMenu {
+            if room.isUserOwned {
+                Button(L10n.t("maker.change")) { model.openComposer(.edit(room)) }
+                Button(L10n.t("maker.rename")) { name = room.name; renaming = true }
+                Button(L10n.t("maker.delete"), role: .destructive) { deleting = true }
+            }
+        }
+        .alert(L10n.t("maker.rename"), isPresented: $renaming) {
+            TextField(L10n.t("maker.name"), text: $name)
+            Button(L10n.t("maker.cancel"), role: .cancel) {}
+            Button(L10n.t("maker.save")) { model.renameRoom(room, to: name) }
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .alert(L10n.f("maker.confirmDelete", title), isPresented: $deleting) {
+            Button(L10n.t("maker.cancel"), role: .cancel) {}
+            Button(L10n.t("maker.remove"), role: .destructive) { model.confirmDelete(room) }
+        }
         .onHover { hovered = $0 }
         // A short rest on the tile before the room is shown, so a pointer sweeping across the strip does not load every room.
         .task(id: hovered) {

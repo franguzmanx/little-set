@@ -294,14 +294,8 @@ final class RoomsUIStateTests: XCTestCase {
         XCTAssertEqual(L10n.f("ui.live_in", "Zoom"), L10n.t("ui.live_in").replacingOccurrences(of: "%@", with: "Zoom"))
     }
 
-    func testNoNewRoomControlIsOffered() throws {
-        // This version makes no rooms: no string, so no tile or button, may offer it.
-        for lang in AppLanguage.supported {
-            let table = try XCTUnwrap(L10n.tables[lang])
-            for (key, value) in table {
-                let v = value.lowercased()
-                XCTAssertFalse(v.contains("new room") || v.contains("nuevo fondo") || v.contains("make room"), "\(lang.rawValue).\(key)")
-            }
-        }
+    func testNewRoomActionIsLocalized() {
+        XCTAssertEqual(L10n.t("maker.new", language: .en), "New room")
+        XCTAssertEqual(L10n.t("maker.new", language: .es), "Nuevo fondo")
     }
 }

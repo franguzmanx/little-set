@@ -59,6 +59,7 @@ private struct MainShot: View {
             else if let pic = picture { Image(nsImage: pic).resizable().aspectRatio(contentMode: .fill) } else { Color.gray }
             if silhouette { Silhouette() }
             MainOverlay()
+                .defaultScrollAnchor(UIShot.env["UI_STATE"] == "strip-end" ? .trailing : .leading, for: .initialOffset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
         .ignoresSafeArea()
@@ -93,8 +94,17 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         if let n = Int(UIShot.env["UI_DEMO_ROOMS"] ?? ""), n > 0, let demo = DemoRooms.make(count: n, from: URL(fileURLWithPath: platesDir)) {
             let state = UIShot.env["UI_STATE"] ?? "hover"
             model.setForShot(rooms: demo.rooms, pictures: demo.pictures, committed: demo.rooms[min(1, n - 1)].id,
-                             stripOpen: state == "strip", menuOpen: state == "menu", pulling: state == "pull")
+                             stripOpen: ["strip", "strip-end"].contains(state), menuOpen: state == "menu", pulling: state == "pull")
             stillPicture = demo.pictures[demo.rooms[min(1, n - 1)].id]
+        }
+        switch UIShot.env["UI_STATE"] {
+        case "create", "photo": model.openComposer(.create)
+        case "edit":
+            if var room = model.room { room.isUserOwned = true; model.openComposer(.edit(room)) }
+        case "making": model.creationStatus = .working(editing: false, fraction: 0.35)
+        case "ready": model.creationStatus = .ready(model.roomID)
+        case "failure": model.creationNotice = L10n.t("maker.network") + " " + L10n.t("maker.refund")
+        default: break
         }
         if UIShot.env["UI_STATE"] == "resting" { model.idle = true }
         if UIShot.env["UI_OFF"] == "1" { model.on = false }
@@ -198,7 +208,7 @@ enum DemoRooms {
             guard let cg = context.createCGImage(tinted, from: base.extent) else { return nil }
             pictures[id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
             rooms.append(RoomInfo(id: id, name: i < looks.count ? look.name : "\(look.name) \(i / looks.count + 1)", detail: "",
-                                  symbol: "house", directory: directory))
+                                  symbol: "house", directory: directory, isUserOwned: i > 1))
         }
         return (rooms, pictures)
     }
