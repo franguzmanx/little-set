@@ -124,13 +124,19 @@ struct CameraLensFit {
                             lowLightSigma: Double = 0,
                             measuredBlur: Double = 0,
                             measuredIncludesWallDoF: Bool = false) -> Double {
-        let floorPlane = max(max(0, cameraResolutionSigma), max(0, lowLightSigma))
+        let floorPlane = hypot(max(0, cameraResolutionSigma), max(0, lowLightSigma))
         let wallDoF = max(0, dofFloor)
         let measured = max(0, measuredBlur)
         if measuredIncludesWallDoF {
             return max(hypot(wallDoF, floorPlane), measured)
         }
         return hypot(wallDoF, max(floorPlane, measured))
+    }
+
+    /// A fitted wall plane is the complete optical measurement. Texture on a
+    /// jacket must not add another defocus pass to a shallow-focus lens.
+    static func outputBlur(baseline: Double, lens: Double, matched: Double?, wall: Double?) -> Double {
+        max(baseline, wall ?? matched ?? lens)
     }
 
     /// A defocus disk has per-axis sigma diameter/4. The measured edge

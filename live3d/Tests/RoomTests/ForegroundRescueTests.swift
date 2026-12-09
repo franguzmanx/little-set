@@ -122,6 +122,41 @@ final class ForegroundRescueTests: XCTestCase {
         XCTAssertEqual(totalNonZero, 0, "Normal person + open waving hand with no headphones/phone must produce zero rescue pixels")
     }
 
+    func testNativeHairAndSpreadFingersKeepEveryMattePixel() {
+        let width = 2016, height = 1512, side = 512
+        var native = [UInt8](repeating:0, count:width * height)
+        func patch(_ x: Int, _ y: Int, _ w: Int, _ h: Int) {
+            for row in y..<y+h {
+                for col in x..<x+w {
+                    let rim = row == y || row == y+h-1 || col == x || col == x+w-1
+                    let i = row*width+col
+                    native[i] = max(native[i], rim ? 96 : 255)
+                }
+            }
+        }
+        patch(500, 380, 300, 360)
+        patch(360, 735, 610, 770)
+        for x in stride(from: 515, to: 785, by: 9) { patch(x, 356 + x%7, 3, 36) }
+        patch(1140, 700, 290, 250)
+        for finger in 0..<5 { patch(1140+finger*58, 540+finger*8, 35, 200) }
+        var person = [UInt8](repeating:0, count:side*side)
+        for y in 0..<side {
+            for x in 0..<side { person[y*side+x] = native[(y*height/side)*width + x*width/side] }
+        }
+        var coarse = person
+        for y in 1..<side-1 {
+            for x in 1..<side-1 {
+                let i = y*side+x
+                coarse[i] = max(person[i], person[i-1], person[i+1], person[i-side], person[i+side])
+            }
+        }
+        let rescue = ForegroundRescue.composeRescueMask(fgAlpha:coarse, labels:coarse.map { $0 > 0 ? 1 : 0 },
+            personMask:person, width:side, height:side,
+            faceBox:CGRect(x:500.0/2016, y:1-740.0/1512, width:300.0/2016, height:360.0/1512), attachedInstances:[])
+        // An all-zero additive plane is also zero after interpolation onto the native matte.
+        XCTAssertEqual(rescue.filter { $0 != 0 }.count, 0)
+    }
+
     func testBlocksHighBackChairHeadrestFloatingWingsAndArmpitGap() {
         let w = 256, h = 256
         var person = [UInt8](repeating: 0, count: w * h)

@@ -14,8 +14,11 @@ struct CameraGrain {
     struct Atlas { let old, current: CIImage; let phase: SIMD2<Float>; let blend, vignette: Float; let deepScales: SIMD2<Float> }
     private(set) var atlas: Atlas?
     private(set) var rms: Float = 0
+    private(set) var cameraRMS: Float = 0
+    private var cameraBands = SIMD4<Float>.zero
+    private var outputMatched = false
     private(set) var chromaRMS = SIMD2<Float>.zero
-    var source: String { hasCalibration ? "settled-flat-pairs" : "neutral" }
+    var source: String { outputMatched ? "presenter-output" : hasCalibration ? "settled-flat-pairs" : "neutral" }
 
     private struct Sample { let rgb: [UInt8]; let coverage: [UInt8] }
     private struct Estimate { let luma: SIMD4<Float>; let chroma: SIMD2<Float> }
@@ -81,21 +84,28 @@ struct CameraGrain {
         return samples.map { ($0 - mean) / power }
     }
 
+    // The same independent unit patterns serve every fitted amplitude and frame.
+    // Only their phase changes as the camera runs.
+    private static let patterns: [(y:[Float], cr:[Float], cb:[Float])] = {
+        var seed = SeededGenerator(0x38d175)
+        let n = side * side
+        return (0..<3).map { _ in
+            (unitNoise(count:n, random:&seed), unitNoise(count:n, random:&seed), unitNoise(count:n, random:&seed))
+        }
+    }()
+
     private static func noise(_ amplitudes: SIMD4<Float>, chroma: SIMD2<Float> = .zero) -> CIImage {
         // A fixed, unit-RMS pattern. Independent phases vary per output frame.
-        var random = SeededGenerator(0x38d175)
         let count = side * side
         let peakLuma = max(amplitudes.x, max(amplitudes.y, amplitudes.z))
-        let chromaRatio = peakLuma > 0 ? chroma / peakLuma : SIMD2<Float>.zero
         var values = [SIMD4<Float>]()
         values.reserveCapacity(3 * count)
         for band in [2, 1, 0] {
             let amp = amplitudes[band]
-            let yNoise = unitNoise(count: count, random: &random)
-            let crNoise = unitNoise(count: count, random: &random)
-            let cbNoise = unitNoise(count: count, random: &random)
-            let crAmp = amp * chromaRatio.x
-            let cbAmp = amp * chromaRatio.y
+            let (yNoise, crNoise, cbNoise) = patterns[2-band]
+            let bandChroma = peakLuma > 0 ? chroma * (amp / peakLuma) : chroma
+            let crAmp = bandChroma.x
+            let cbAmp = bandChroma.y
             for i in 0..<count {
                 let y = yNoise[i] * amp
                 // Zero-luminance chroma perturbation preserves exact luma RMS while
@@ -278,6 +288,16 @@ struct CameraGrain {
             guard values[2]-values[0] <= max(0.25, 0.25*values[1]) else { continue }
             acceptedChroma[c] = values[1]
         }
+        cameraRMS = SIMD3(accepted.x,accepted.y,accepted.z).max()
+        cameraBands = accepted
+        // The final-surface meter includes tone mapping, quantization and noise
+        // already present in the room. Keep its fit when an exposure pair settles.
+        if outputMatched {
+            installOutputAtlas()
+            calibrated = true
+            hasCalibration = true
+            return
+        }
         let nextAtlas = Self.noise(accepted, chroma: acceptedChroma)
         let nextDeep = accepted.x > 0 ? min(1, accepted.w / accepted.x) : 0
         if hasCalibration {
@@ -295,6 +315,46 @@ struct CameraGrain {
         deepScale = nextDeep
         calibrated = true
         hasCalibration = true
+    }
+
+    /// Remove the variance already present in the graded plate before adding
+    /// synthetic grain. The sigma-one high pass retains 0.872 of white-noise RMS.
+    static func matchedAmplitude(applied: Float, desired: Double, observed: Double) -> Float {
+        guard desired.isFinite, observed.isFinite, desired >= 0, observed >= 0 else { return applied }
+        if abs(desired - observed) < max(0.015, desired * 0.025) { return applied }
+        let delta = (desired * desired - observed * observed) / (0.872 * 0.872)
+        return Float(sqrt(max(0, Double(applied * applied) + 0.78 * delta)))
+    }
+
+    mutating func matchOutput(_ pair: RoomBandwidth.Pair) {
+        guard let personNoise = pair.person.noise, let roomNoise = pair.room.noise,
+              let personChroma = pair.person.chroma, let roomChroma = pair.room.chroma else { return }
+        let luma = Self.matchedAmplitude(applied:rms, desired:personNoise, observed:roomNoise)
+        // Two independent colour-difference channels contribute to R minus B.
+        let color = Self.matchedAmplitude(applied:simd_length(chromaRMS),
+                                          desired:personChroma, observed:roomChroma)
+        let chroma = chromaRMS == .zero ? SIMD2<Float>(repeating:color / sqrt(2)) : simd_normalize(chromaRMS) * color
+        guard abs(luma - rms) > 0.015 || simd_length(chroma - chromaRMS) > 0.025 else { return }
+        outputMatched = true
+        rms = luma
+        chromaRMS = chroma
+        installOutputAtlas()
+    }
+
+    /// Retain the camera's shadow/midtone/highlight response while fitting its
+    /// overall amplitude to the delivered room. Keep the measured deep-black RMS.
+    static func outputBands(peak: Float, measured: SIMD4<Float>) -> SIMD4<Float> {
+        let high = max(measured.x, measured.y, measured.z)
+        guard high > 0 else { return SIMD4(peak, peak, peak, 0) }
+        return SIMD4(peak * measured.x / high, peak * measured.y / high,
+                     peak * measured.z / high, measured.w)
+    }
+
+    private mutating func installOutputAtlas() {
+        let bands = Self.outputBands(peak:rms, measured:cameraBands)
+        current = Self.noise(bands, chroma:chromaRMS)
+        deepScale = bands.x > 0 ? min(1, bands.w / bands.x) : 0
+        blendStep = 1
     }
 
     mutating func apply(to room: CIImage, camera: CIImage, people: CIImage, frame: Int, vignette: CGFloat,
