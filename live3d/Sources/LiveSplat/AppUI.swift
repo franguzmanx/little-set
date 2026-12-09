@@ -1116,6 +1116,52 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
         }
     }
     model.watch()
+    if let proofPrompt = ProcessInfo.processInfo.environment["LITTLESET_DEV_PROOF_PROMPT"], !proofPrompt.isEmpty {
+        let proofDir = ProcessInfo.processInfo.environment["LITTLESET_DEV_PROOF_DIR"]
+        Task { @MainActor in
+            func capture(_ name: String) {
+                guard let proofDir, !proofDir.isEmpty, let window = d.window else { return }
+                let out = URL(fileURLWithPath: proofDir).appendingPathComponent(name).path
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                proc.arguments = ["-x", "-l", String(window.windowNumber), out]
+                try? proc.run(); proc.waitUntilExit()
+                RoomMakerLog.write("room maker: dev-proof captured \(name) status=\(proc.terminationStatus)")
+            }
+            try? await Task.sleep(for: .seconds(4))
+            model.openComposer(.create)
+            model.draft.prompt = proofPrompt
+            try? await Task.sleep(for: .seconds(1))
+            capture("a4-0-composer.png")
+            model.submitRoom(prompt: proofPrompt)
+            var shotWait = false
+            for _ in 0..<420 {
+                try? await Task.sleep(for: .seconds(1))
+                if !shotWait, case .working(_, let stage, _) = model.creationStatus, stage != nil {
+                    try? await Task.sleep(for: .seconds(2))
+                    capture("a4-1-waiting.png")
+                    shotWait = true
+                }
+                if case .ready(let createdID) = model.creationStatus {
+                    if !shotWait { capture("a4-1-waiting.png") }
+                    model.tryCreatedRoom()
+                    try? await Task.sleep(for: .seconds(6))
+                    capture("a4-2-selected.png")
+                    RoomMakerLog.write("room maker: dev-proof completed selected=\(model.roomID) created=\(createdID)")
+                    NSApp.terminate(nil)
+                    return
+                }
+                if let notice = model.creationNotice, model.creationStatus == .idle {
+                    capture("a4-failed.png")
+                    RoomMakerLog.write("room maker: dev-proof failed cause=\(notice.cause.rawValue) title=\(notice.title)")
+                    NSApp.terminate(nil)
+                    return
+                }
+            }
+            RoomMakerLog.write("room maker: dev-proof timed out after 420 s")
+            NSApp.terminate(nil)
+        }
+    }
     Task { @MainActor in
         AppAccount.startRenewal(isStreaming: { [weak d] in d?.engine.vcam.state == "enviando" })
     }
