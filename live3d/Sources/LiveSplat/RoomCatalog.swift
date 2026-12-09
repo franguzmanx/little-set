@@ -1,6 +1,7 @@
 import Foundation
 
 struct RoomGeometry {
+    let standInHead: SIMD3<Float>
     let viewHalf: CGFloat
     let over: CGSize
     let tilt, tiltMax, dropFraction: CGFloat
@@ -11,6 +12,12 @@ struct RoomGeometry {
         let angle = plate?["view_horizontal_degrees"] as? Double ?? 58
         guard (1..<179).contains(angle) else { return nil }
         viewHalf = angle / 2
+        if let rig = json["lights3d"] as? [String: Any], let head = rig["head"] as? [Double], head.count == 3 {
+            standInHead = SIMD3(Float(head[0]), Float(head[1]), Float(head[2]))
+        } else {
+            let width = (json["head"] as? [Double]).flatMap { $0.count == 3 ? $0[2] : nil } ?? 0.1645
+            standInHead = SIMD3(0, 0.09, -Float(0.155 / (width * 2 * tan(viewHalf * .pi / 180))))
+        }
         let overscan = json["over"] as? [Double] ?? [1, 1]
         guard overscan.count == 2, overscan.allSatisfy({ $0.isFinite && $0 >= 1 }) else { return nil }
         over = CGSize(width: overscan[0], height: overscan[1])

@@ -1,4 +1,5 @@
 import CoreImage
+import simd
 import XCTest
 @testable import LiveSplat
 
@@ -156,10 +157,36 @@ final class RoomBandwidthTests: XCTestCase {
         }
         var result = pixels
         let context = CIContext(options: [.workingColorSpace: linear])
-        context.render(roomFlatResidual(image, strength: 1), toBitmap: &result, rowBytes: w*16,
+        context.render(roomTexture(image, amount: -1), toBitmap: &result, rowBytes: w*16,
                          bounds: bounds, format: .RGBAf, colorSpace: linear)
         XCTAssertLessThan(abs(result[4*10]-result[4*11]), 0.001)
         for x in 30...33 { XCTAssertEqual(result[4*x], pixels[4*x], accuracy: 0.001) }
+    }
+
+    func testTextureFitPreservesThinLeavesLampHighlightsAndColorBoundaries() {
+        let width = 96, height = 32
+        let green = SIMD4<Float>(0.02, 0.31, 0.04, 1)
+        let pixels = (0..<width*height).map { index -> SIMD4<Float> in
+            let x = index % width
+            if x == 12 { return SIMD4(0.004, 0.012, 0.002, 1) }
+            if x == 36 { return SIMD4(4, 3, 1.5, 1) }
+            if x >= 64 { return SIMD4(0.96, 0.025, 0.04, 1) }
+            return green
+        }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+        let input = pixels.withUnsafeBytes {
+            CIImage(bitmapData: Data($0), bytesPerRow: width*16, size: bounds.size,
+                    format: .RGBAf, colorSpace: space)
+        }
+        let context = CIContext(options: [.workingColorSpace: space, .workingFormat: CIFormat.RGBAf])
+        for amount in [-1.0, 3.0] {
+            var output = pixels
+            context.render(roomTexture(input, amount: amount), toBitmap: &output, rowBytes: width*16,
+                           bounds: bounds, format: .RGBAf, colorSpace: space)
+            let worst = zip(pixels, output).map { simd_abs($0 - $1).max() }.max()!
+            XCTAssertLessThan(worst, 0.001, "Texture correction changed a resolved edge at amount \(amount)")
+        }
     }
 
     func testResidualTransferUsesTheSamePlatePixels() throws {

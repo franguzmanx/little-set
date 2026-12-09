@@ -2,6 +2,15 @@ import XCTest
 @testable import LiveSplat
 
 final class RoomCatalogTests: XCTestCase {
+    func testFixtureRigKeepsAuthoredHeadWithoutFourBaseLights() throws {
+        let head = [0.0, -0.049068, -0.849525]
+        let geometry = try XCTUnwrap(RoomGeometry([
+            "lights3d": ["head": head, "tl": ["type": "point"]],
+            "head": [0.5, 0.592623, 0.1645],
+        ]))
+        XCTAssertEqual(geometry.standInHead, SIMD3<Float>(0, -0.049068, -0.849525))
+    }
+
     private var root: URL!
     private var store: UserDefaults!
     private let suite = "RoomCatalogTests.\(UUID().uuidString)"

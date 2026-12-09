@@ -33,7 +33,6 @@ extension Stage {
         }
         var out: [Light3] = []
         if let l3 = json?["lights3d"] as? [String: Any], let h = vec(l3["head"]) {
-            head3 = h
             for n in Stage.names {
                 guard let o = l3[n] as? [String: Any], let p = vec(o["pos"]) else { out = []; break }
                 out.append(placed(o, p, h))
@@ -41,8 +40,6 @@ extension Stage {
             lights3Source = out.isEmpty ? "" : "set.json lights3d"
         }
         if out.isEmpty {
-            let width = (json?["head"] as? [Double]).flatMap { $0.count == 3 ? $0[2] : nil } ?? 0.1645
-            head3 = SIMD3(0, 0.09, -Float(0.155 / (width * 2 * renderTangent)))
             for i in 0..<4 {
                 let d = SIMD3<Float>(Float(dirs[i].x), Float(dirs[i].y), -Float(depth[i]))
                 out.append(i == 3 || simd_length(d) < 0.05 ? Light3(v: SIMD3(0, 1, 0.1), placed: false, wrap: 1) : Light3(v: simd_normalize(d), placed: false, wrap: 0.3))

@@ -31,28 +31,35 @@ func roomDetail(_ image: CIImage, amount: CGFloat, sigma: CGFloat) -> CIImage {
                    arguments:[padded,padded.applyingGaussianBlur(sigma:sigma),padded.applyingGaussianBlur(sigma:3*sigma),amount]) ?? image
 }
 
-// Suppress excess baked plate residual only on low-contrast surfaces. The
-// broad comparison protects structural edges. Both paths consume this plate.
-private let flatResidualKernel = CIKernel(source: """
-float roomLevel(sampler image, vec2 p) {
-    return sqrt(max(0.0,dot(sample(image,samplerTransform(image,p)).rgb,vec3(0.2126,0.7152,0.0722))));
-}
-kernel vec4 roomFlatResidual(sampler base, sampler surround, float strength) {
-    vec2 p=destCoord();
-    vec4 pixel=sample(base,samplerTransform(base,p));
-    vec3 broad=sample(surround,samplerTransform(surround,p)).rgb;
-    float dx=roomLevel(surround,p+vec2(1.0,0.0))-roomLevel(surround,p-vec2(1.0,0.0));
-    float dy=roomLevel(surround,p+vec2(0.0,1.0))-roomLevel(surround,p-vec2(0.0,1.0));
-    float weight=1.0-smoothstep(0.012,0.040,length(vec2(dx,dy)));
-    return vec4(mix(pixel.rgb,broad,strength*weight),pixel.a);
+// Adjust small texture variations within one material. A gradient on a blurred
+// plate misses thin leaves and opposite sides of a narrow highlight.
+private let textureKernel = CIKernel(source: """
+kernel vec4 roomTexture(sampler base, float amount) {
+    vec2 p = destCoord();
+    vec4 center = sample(base, samplerTransform(base, p));
+    vec3 low = center.rgb, high = center.rgb, sum = vec3(0.0);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 offset = vec2(float(x), float(y));
+            vec3 c = sample(base, samplerTransform(base, p + offset)).rgb;
+            vec3 rim = sample(base, samplerTransform(base, p + 2.0 * offset)).rgb;
+            low = min(low, min(c, rim));
+            high = max(high, max(c, rim));
+            sum += c * (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+        }
+    }
+    vec3 span = sqrt(max(high, vec3(0.0))) - sqrt(max(low, vec3(0.0)));
+    float weight = 1.0 - smoothstep(0.012, 0.040, max(span.r, max(span.g, span.b)));
+    vec3 adjusted = center.rgb + weight * amount * (center.rgb - sum / 16.0);
+    return vec4(clamp(adjusted, low, high), center.a);
 }
 """)
 
-func roomFlatResidual(_ image: CIImage, strength: Double) -> CIImage {
-    guard strength > 0, let kernel = flatResidualKernel else { return image }
-    let wide = image.clampedToExtent().applyingGaussianBlur(sigma: 4.5)
-    return kernel.apply(extent: image.extent, roiCallback: { _,r in r.insetBy(dx: -1,dy: -1) },
-                        arguments: [image,wide,strength]) ?? image
+/// Positive amounts recover texture. At -1 the binomial average removes fine residual.
+func roomTexture(_ image: CIImage, amount: Double) -> CIImage {
+    guard amount != 0, let kernel = textureKernel else { return image }
+    return kernel.apply(extent: image.extent, roiCallback: { _, rect in rect.insetBy(dx: -2, dy: -2) },
+                        arguments: [image.clampedToExtent(), amount]) ?? image
 }
 
 /// Applied optics belong to the capture device. Samples awaiting confirmation

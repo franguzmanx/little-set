@@ -477,7 +477,8 @@ final class Stage {
     var reliefPose: HeadPose?, pose: HeadPose?, shapeK: CGFloat = 1, follow3 = true
     // N: the optional 3D look (Moge.swift). Off: everything is as before.
     var look3D = false, normals: CIImage?, normalsPose: HeadPose?, normK: CGFloat = 1, strength3: CGFloat = 1
-    var lights3: [Light3] = [], head3 = SIMD3<Float>(0, 0.09, -0.87), lights3Source = ""
+    var lights3: [Light3] = [], lights3Source = ""
+    var head3: SIMD3<Float> { geometry.standInHead }
     // U: the real light measured on the face as a full light map (LightMap.swift), instead of one left/right number. Needs the 3D look.
     var measured = false
     let pl = PersonLight()                         // PERSON_LIGHT and DAY_KELVIN: the set's lights on the person by surface direction, the picture's white on the set's daylight (PersonLight.swift)
@@ -661,10 +662,7 @@ final class Stage {
         let vignette: CGFloat = camOn ? 0 : 0.14
         let protect = !roomView.usesCameraCurve || tone.value.source != .zero
         let trials = levels.map { radius, detail in
-            var plate = padded.applyingGaussianBlur(sigma: radius)
-            if detail > 0 {
-                plate = plate.applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: 1.6, kCIInputIntensityKey: detail])
-            }
+            let plate = roomTexture(padded.applyingGaussianBlur(sigma: radius), amount: detail)
             func grade(_ source: CIImage) -> CIImage {
                 let placed = source.transformed(by: referenceShift).cropped(to: bounds)
                 var shown = lensReference(placed, gain: gain, glare: referenceGlare)
@@ -674,7 +672,7 @@ final class Stage {
             var bare = probe
             bare.amplitudeScale = 0
             let shown = grade(plate)
-            let cleaned = grade(roomFlatResidual(plate.cropped(to: bounds), strength: 1))
+            let cleaned = grade(roomTexture(plate.cropped(to: bounds), amount: -1))
             return (radius, detail, bare.applyOnly(to: shown, vignette: vignette, protectToe: protect).cropped(to: bounds),
                     probe.applyOnly(to: shown, vignette: vignette, protectToe: protect).cropped(to: bounds),
                     bare.applyOnly(to: cleaned, vignette: vignette, protectToe: protect).cropped(to: bounds))
@@ -1703,12 +1701,10 @@ final class Stage {
             let appliedBlur = effectiveLensSoftness
             key = makeRoomKey(appliedBlur)
             B = roomDetail(sharpWide,amount:lens.detail,sigma:lens.sigma).clampedToExtent().applyingGaussianBlur(sigma: appliedBlur).cropped(to: setExt)      // natural optical depth of field + real lens tracking
-            if outputDetail > 0, protectedWallBlur == nil {
-                B = B.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [
-                    kCIInputRadiusKey: 1.6, kCIInputIntensityKey: outputDetail
-                ]).cropped(to: setExt)
+            if protectedWallBlur == nil {
+                B = roomTexture(B, amount: outputDetail)
+                B = roomTexture(B, amount: -plateCleanup)
             }
-            B = roomFlatResidual(B, strength: plateCleanup)
             glow = relight > 0 && !camBloom ? B.clampedToExtent().applyingGaussianBlur(sigma: 12).cropped(to: setExt) : B
             // the leaf shadows alone, for the suns that are up now
             let up = sunsUp()
