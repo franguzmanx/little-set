@@ -185,12 +185,39 @@ final class RoomCreationTests: XCTestCase {
             ui.openComposer(.create)
             ui.submitRoom(prompt: prompt, photo: photo.map(RoomPhotoInput.file))
             try await waitUntil("reservation settled") { ui.credits.pending == nil }
-            XCTAssertEqual(ui.creationNotice, error.localizedDescription + " " + L10n.t("maker.refund"))
+            XCTAssertEqual(ui.creationNotice, CreationNotice.failure(error))
+            XCTAssertTrue(ui.creationNotice?.detail?.hasSuffix(L10n.t("maker.refund")) == true)
             XCTAssertFalse(error.chargesCredit)
             XCTAssertEqual(ui.credits.previewRoomCreditsRemaining, 5)
             XCTAssertEqual(ui.rooms.count, 1)
             if prompt.count > 500 || prompt == "   " || prompt.contains("mural") { XCTAssertFalse(fm.fileExists(atPath: marker.path)) }
         }
+    }
+
+    @MainActor func testFailureNoticeOffersRetryAndEditWithTheSameWords() async throws {
+        let ui = model()
+        ui.openComposer(.create)
+        ui.draft.prompt = "network_error"
+        ui.submitRoom(prompt: ui.draft.prompt)
+        try await waitUntil("network failure reported") { ui.creationNotice != nil && ui.credits.pending == nil }
+        XCTAssertEqual(ui.creationNotice?.cause, .connection)
+        XCTAssertEqual(ui.creationNotice?.actions, [.retry, .dismiss])
+        XCTAssertNil(ui.composer)
+        ui.performNoticeAction(.editDescription)
+        XCTAssertEqual(ui.composer, .create)
+        XCTAssertEqual(ui.draft.prompt, "network_error", "Edit description brings the words back")
+        XCTAssertNil(ui.creationNotice)
+        let marker = base.appendingPathComponent("invoked")
+        try fm.removeItem(at: marker)
+        ui.dismissComposer()
+        XCTAssertEqual(ui.draft.prompt, "network_error", "closing the composer keeps the draft")
+        ui.creationNotice = CreationNotice.failure(RoomMakerError.networkUnavailable(""))
+        ui.performNoticeAction(.retry)
+        try await waitUntil("retry ran the generator again") { self.fm.fileExists(atPath: marker.path) && ui.credits.pending == nil }
+        XCTAssertEqual(ui.creationNotice?.cause, .connection)
+        XCTAssertEqual(ui.credits.previewRoomCreditsRemaining, 5)
+        ui.performNoticeAction(.dismiss)
+        XCTAssertNil(ui.creationNotice)
     }
 
     @MainActor func testCancelTerminatesChildAndRefundsOnlyOnce() async throws {
