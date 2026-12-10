@@ -77,6 +77,88 @@ class CheckRoomTests(unittest.TestCase):
             self.assertIn("Fixture 'front' is missing pass: bg_front.exr", errors)
             self.assertIn("Fixture 'front' is missing person pass: person_front.exr", errors)
 
+    def test_windowed_sky_fixture_pointing_to_person_key_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            room = make_valid_room(
+                Path(tmp),
+                name="windowed_sky_room",
+                spec={
+                    "name": "Windowed Room",
+                    "plate": {"view_horizontal_degrees": 70.0},
+                    "fixtures": [
+                        {"name": "window", "pass": "bg_window.exr", "person": "person_window.exr"},
+                        {"name": "lamp", "pass": "bg_lamp.exr", "person": "person_lamp.exr"},
+                        {"name": "sky", "pass": "bg_key.exr", "person": "person_key.exr"},
+                    ],
+                },
+            )
+            errors, warnings = check_room.validate_room(room)
+            self.assertEqual(errors, [])
+            self.assertEqual(warnings, [])
+            self.assertEqual(check_room.main(["check-room.py", str(room)]), 0)
+
+    def test_missing_declared_person_file_fails_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            room = make_valid_room(
+                Path(tmp),
+                name="missing_sky_person",
+                spec={
+                    "name": "Broken Sky Room",
+                    "plate": {"view_horizontal_degrees": 70.0},
+                    "fixtures": [
+                        {"name": "window", "pass": "bg_window.exr", "person": "person_window.exr"},
+                        {"name": "sky", "pass": "bg_key.exr", "person": "person_sky.exr"},
+                    ],
+                },
+            )
+            errors, _ = check_room.validate_room(room)
+            self.assertIn("Fixture 'sky' is missing person pass: person_sky.exr", errors)
+            self.assertEqual(check_room.main(["check-room.py", str(room)]), 1)
+
+    def test_base_fixture_with_missing_explicit_person_file_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            room = make_valid_room(
+                Path(tmp),
+                name="missing_base_person_override",
+                spec={
+                    "name": "Broken Base Fixture",
+                    "plate": {"view_horizontal_degrees": 58.0},
+                    "fixtures": [
+                        {"name": "window", "pass": "bg_window.exr", "person": "person_window_custom.exr"},
+                    ],
+                },
+            )
+            errors, _ = check_room.validate_room(room)
+            self.assertIn("Fixture 'window' is missing person pass: person_window_custom.exr", errors)
+            self.assertEqual(check_room.main(["check-room.py", str(room)]), 1)
+
+    def test_missing_required_base_person_pass_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            room = make_valid_room(Path(tmp), name="missing_base_person")
+            (room / "person_lamp.exr").unlink()
+            errors, _ = check_room.validate_room(room)
+            self.assertIn("Missing required pass: person_lamp.exr (or .heic)", errors)
+            self.assertEqual(check_room.main(["check-room.py", str(room)]), 1)
+
+    def test_camera_only_fixture_without_person_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            room = make_valid_room(
+                Path(tmp),
+                name="camera_only_ext",
+                spec={
+                    "name": "Reading Room Style",
+                    "plate": {"view_horizontal_degrees": 58.0},
+                    "fixtures": [
+                        {"name": "window", "pass": "bg_window.exr", "person": "person_window.exr"},
+                        {"name": "ext", "pass": "bg_ext.exr"},
+                    ],
+                },
+            )
+            (room / "bg_ext.exr").write_bytes(b"")
+            errors, warnings = check_room.validate_room(room)
+            self.assertEqual(errors, [])
+            self.assertEqual(warnings, [])
+
     def test_invalid_geometry_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             room = make_valid_room(

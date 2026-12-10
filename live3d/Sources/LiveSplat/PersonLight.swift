@@ -3,13 +3,13 @@
 //
 // PERSON_LIGHT (item 5): the set's lights fall on the person where they would in the set. A window at the right and behind lights the
 // right cheek, hair and shoulder; the lamp does the same from its side at night.
-//   Where the numbers come from: person_<light>.exr is a grey stand-in in the set, rendered under that light alone. Its head is an
-//   ellipsoid of known size at a known place, so every pixel of it has a known surface direction. Brightness as a function of
-//   direction is fitted once per light at launch (9 numbers per colour, as LightMap.swift does for the real face). Per frame the fits
-//   are added up with the live level of each light. The reference is the light on the part of the head that faces the camera (within
-//   30 degrees): the webcam exposed for the face, so the face stays exactly as before, and every other surface gets
-//   (its light - the face's light) / the face's light. A light at level 0 gives 0. No strength is set by hand. The old left/right
-//   ramp (0.6 x the light's side) is left out when this is on.
+//   Where the numbers come from: person_<light>.exr (or the fixture's declared "person" pass in set.json) is a grey stand-in in the
+//   set, rendered under that light alone. Its head is an ellipsoid of known size at a known place, so every pixel of it has a known
+//   surface direction. Brightness as a function of direction is fitted once per light at launch (9 numbers per colour, as LightMap.swift
+//   does for the real face). Per frame the fits are added up with the live level of each light. The reference is the light on the part
+//   of the head that faces the camera (within 30 degrees): the webcam exposed for the face, so the face stays exactly as before, and
+//   every other surface gets (its light - the face's light) / the face's light. A light at level 0 gives 0. No strength is set by hand.
+//   The old left/right ramp (0.6 x the light's side) is left out when this is on.
 //   What stays from before: the multiplier on the camera pixel stays between 0.55 and 1.7 (it now bends towards those limits instead
 //   of stopping dead: the stand-in's window edge is 6 times as bright as its face, far past the limit), the real room's own side
 //   light is taken out (realX), and the set's bounce is added.
@@ -24,6 +24,138 @@ final class PersonLight {
     private static func env(_ n: String) -> String? { ProcessInfo.processInfo.environment[n] }
     var on = PersonLight.env("PERSON_LIGHT") != "0"
     var dayOn = PersonLight.env("DAY_KELVIN") != "0"
+
+    struct BankReadResult {
+        let bank: [[[Double]]]
+        let notes: [String]
+        let headFound: Double
+        let error: String?
+    }
+
+    /// Resolves the person probe pass for a light slot, honoring explicit `"person"`
+    /// declarations in `set.json` (`fixtures` or `lights`) before falling back to
+    /// `person_<name>.exr` (or `.heic`).
+    static func personPlate(for lightName: String, in directory: URL, json: [String: Any]?) -> (url: URL?, expected: String) {
+        let declared: String? = {
+            for key in ["fixtures", "lights"] {
+                guard let entries = json?[key] as? [[String: Any]] else { continue }
+                for entry in entries where (entry["name"] as? String) == lightName {
+                    if let raw = (entry["person"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                        return raw
+                    }
+                }
+            }
+            return nil
+        }()
+
+        if let declared {
+            let exact = directory.appendingPathComponent(declared)
+            if (try? exact.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                return (exact, declared)
+            }
+            let base = declared
+                .replacingOccurrences(of: ".exr", with: "")
+                .replacingOccurrences(of: ".heic", with: "")
+            return (RoomCatalog.plateURL(named: base, in: directory), declared)
+        }
+
+        let base = "person_" + lightName
+        return (RoomCatalog.plateURL(named: base, in: directory), base + ".exr")
+    }
+
+    /// Reads the stand-in's brightness by surface direction for every light slot.
+    /// Honors explicit fixture `"person"` filenames in `set.json` (e.g. `"sky"` -> `"person_key.exr"`),
+    /// falling back to `person_<name>.exr` (or `.heic`).
+    static func readBank(
+        lightNames: [String],
+        noPerson: Set<String>,
+        dir: String,
+        json: [String: Any]?,
+        head3: SIMD3<Float>,
+        tilt0: CGFloat,
+        renderTangent: CGFloat,
+        over: CGSize,
+        aspect: CGFloat,
+        context: CIContext,
+        linearColorSpace: CGColorSpace
+    ) -> BankReadResult {
+        guard let place = pixelPlaceKernel, personLightKernel != nil else {
+            return BankReadResult(bank: [], notes: [], headFound: 0, error: "person light: kernel failed, off")
+        }
+        let r = (json?["standin_head"] as? [Double]).flatMap { $0.count == 3 ? SIMD3($0[0], $0[2], $0[1]) : nil } ?? SIMD3(0.078, 0.115, 0.095)      // x, up, towards the viewer
+        let T = Double(tilt0) * .pi / 180, cs = cos(T), sn = sin(T)
+        // camera space (x right, y up, z towards the viewer) <-> the room's own upright axes: the camera looks up by T
+        func upright(_ v: SIMD3<Double>) -> SIMD3<Double> { SIMD3(v.x, v.y * cs - v.z * sn, v.y * sn + v.z * cs) }
+        func camera(_ v: SIMD3<Double>) -> SIMD3<Double> { SIMD3(v.x, v.y * cs + v.z * sn, -v.y * sn + v.z * cs) }
+        let h = SIMD3(Double(head3.x), Double(head3.y), Double(head3.z)), far = -h.z
+        guard far > 0.2 else {
+            return BankReadResult(bank: [], notes: [], headFound: 0, error: "person light: the set gives no head place, off")
+        }
+        let tx = Double(renderTangent * over.width), ty = Double(renderTangent * aspect * over.height)
+        let u0 = 0.5 + 0.5 * (h.x / far) / tx, v0 = 0.5 + 0.5 * (h.y / far) / ty, reach = 1.25 * max(r.x, r.y, r.z) / far
+        let du = 0.5 * reach / tx, dv = 0.5 * reach / ty, g = 48, out = CGRect(x: 0, y: 0, width: g, height: g)
+        // the surface direction of the head at each of the 48 x 48 places (nil: the ray misses it, grazes it, or meets the neck first)
+        let C = upright(h)
+        var normal = [SIMD3<Double>?](repeating: nil, count: g * g), inner = [Bool](repeating: false, count: g * g)       // inner: well away from the outline, where the plate must be solid
+        for b in 0..<g { for a in 0..<g {
+            let u = u0 + du * ((Double(a) + 0.5) / Double(g) * 2 - 1), v = v0 + dv * ((Double(b) + 0.5) / Double(g) * 2 - 1)
+            let D = upright(SIMD3((2 * u - 1) * tx, (2 * v - 1) * ty, -1)), d = D / r, c = C / r
+            let qa = simd_dot(d, d), qb = simd_dot(d, c), qc = simd_dot(c, c) - 1, disc = qb * qb - qa * qc
+            if disc <= 0 { continue }
+            let P = D * ((qb - disc.squareRoot()) / qa), rel = P - C, n = simd_normalize(rel / (r * r))
+            let turn = simd_dot(n, simd_normalize(D)); if turn > -0.2 || rel.y / r.y < -0.85 { continue }
+            normal[b * g + a] = camera(n); inner[b * g + a] = turn < -0.6
+        } }
+        var where_ = [Float](repeating: 0, count: g * g * 4), px = [Float](repeating: 0, count: g * g * 4)
+        guard let pim = place.apply(extent: out, arguments: []) else {
+            return BankReadResult(bank: [], notes: [], headFound: 0, error: "person light: kernel failed, off")
+        }
+        context.render(pim, toBitmap: &where_, rowBytes: g * 16, bounds: out, format: .RGBAf, colorSpace: nil)
+        let dirURL = URL(fileURLWithPath: dir)
+        var bank: [[[Double]]] = [], notes: [String] = [], found = 1.0
+        for name in lightNames {
+            if noPerson.contains(name) { bank.append(Array(repeating: [Double](repeating: 0, count: 9), count: 3)); continue }      // a pass that lights nothing at the seat
+            let plate = PersonLight.personPlate(for: name, in: dirURL, json: json)
+            guard let url = plate.url, let im = CIImage(contentsOf: url) else {
+                return BankReadResult(bank: [], notes: [], headFound: 0, error: "person light: \(plate.expected) is missing, off")
+            }
+            let e = im.extent, rect = CGRect(x: e.minX + CGFloat(u0 - du) * e.width, y: e.minY + CGFloat(v0 - dv) * e.height, width: CGFloat(2 * du) * e.width, height: CGFloat(2 * dv) * e.height)
+            let to = CGAffineTransform(translationX: -rect.minX, y: -rect.minY).concatenating(CGAffineTransform(scaleX: CGFloat(g) / rect.width, y: CGFloat(g) / rect.height))
+            context.render(im.applyingGaussianBlur(sigma: Double(rect.width) / Double(g) * 0.5).transformed(by: to).cropped(to: out), toBitmap: &px, rowBytes: g * 16, bounds: out, format: .RGBAf, colorSpace: linearColorSpace)
+            var A = [[Double]](repeating: [Double](repeating: 0, count: 9), count: 9), rhs = [[Double]](repeating: [Double](repeating: 0, count: 9), count: 3)
+            var s: [(n: SIMD3<Double>, c: SIMD3<Double>)] = [], hits = 0, solid = 0
+            for i in 0..<(g * g) {
+                let a = Int(where_[i * 4]), b = Int(where_[i * 4 + 1]); guard a >= 0, a < g, b >= 0, b < g, let n = normal[b * g + a] else { continue }
+                let al = Double(px[i * 4 + 3])
+                if inner[b * g + a] { hits += 1; if al >= 0.98 { solid += 1 } }
+                if al < 0.98 { continue }
+                s.append((n, SIMD3(Double(px[i * 4]), Double(px[i * 4 + 1]), Double(px[i * 4 + 2])) / al))
+            }
+            found = min(found, Double(solid) / Double(max(hits, 1)))
+            guard s.count >= 300, found > 0.9 else {
+                let msg = String(format: "person light: the stand-in's head is not where set.json says in %@ (%.0f%% of it found), off", url.lastPathComponent, found * 100)
+                return BankReadResult(bank: [], notes: [], headFound: found, error: msg)
+            }
+            for p in s { let y = sh9(p.n); for i in 0..<9 { for j in 0..<9 { A[i][j] += y[i] * y[j] }; for c in 0..<3 { rhs[c][i] += y[i] * p.c[c] } } }
+            for k in 0..<9 { A[k][k] += Double(s.count) * 1e-6 }
+            var coef: [[Double]] = []
+            for c in 0..<3 {
+                guard let x = solve(A, rhs[c]) else {
+                    return BankReadResult(bank: [], notes: [], headFound: found, error: "person light: no fit for \(name), off")
+                }
+                coef.append(x)
+            }
+            // how well 9 numbers describe the plate, and what they say: the light on a surface that faces right, left, and the camera
+            let wl = [0.2126, 0.7152, 0.0722]
+            func lum(_ n: SIMD3<Double>) -> Double { let y = sh9(simd_normalize(n)); return (0..<3).reduce(0) { a, c in a + wl[c] * (0..<9).reduce(0) { $0 + coef[c][$1] * y[$1] } } }
+            var e2 = 0.0, tot = 0.0
+            for p in s { let l = wl[0] * p.c.x + wl[1] * p.c.y + wl[2] * p.c.z, f = lum(p.n); e2 += (f - l) * (f - l); tot += l }
+            let fl = (0..<3).reduce(0) { a, c in a + wl[c] * (0..<9).reduce(0) { $0 + coef[c][$1] * PersonLight.front[$1] } }
+            notes.append(String(format: "%@ face %.3f right %.3f left %.3f (fit error %.0f%%)", name, fl, lum(SIMD3(0.9, 0, 0.436)), lum(SIMD3(-0.9, 0, 0.436)), (e2 / Double(s.count)).squareRoot() / max(tot / Double(s.count), 1e-6) * 100))
+            bank.append(coef)
+        }
+        return BankReadResult(bank: bank, notes: notes, headFound: found, error: nil)
+    }
 
     // ---- item 5: per light, per colour, 9 numbers: the stand-in's brightness by surface direction
     var bank: [[[Double]]] = []
@@ -66,8 +198,6 @@ final class PersonLight {
         let g = SIMD3(a.x / b.x, a.y / b.y, a.z / b.z), l = 0.2126 * g.x + 0.7152 * g.y + 0.0722 * g.z
         return [CGFloat(g.x / l), CGFloat(g.y / l), CGFloat(g.z / l)]
     }
-
-
 }
 
 // The same sum as the old side light, with the stand-in's light by direction in place of the left/right ramp of the set's lights.
@@ -115,65 +245,25 @@ extension Stage {
     /// set.json may give another as "standin_head". Its place is lights3d.head, the camera is the set's own (authored view x "over", turned up "tilt").
     func readPersonBank(dir: String, json: [String: Any]?) {
         pl.bank = []
-        guard let place = pixelPlaceKernel, personLightKernel != nil else { logLine("person light: kernel failed, off"); return }
-        let r = (json?["standin_head"] as? [Double]).flatMap { $0.count == 3 ? SIMD3($0[0], $0[2], $0[1]) : nil } ?? SIMD3(0.078, 0.115, 0.095)      // x, up, towards the viewer
-        let T = Double(tilt0) * .pi / 180, cs = cos(T), sn = sin(T)
-        // camera space (x right, y up, z towards the viewer) <-> the room's own upright axes: the camera looks up by T
-        func upright(_ v: SIMD3<Double>) -> SIMD3<Double> { SIMD3(v.x, v.y * cs - v.z * sn, v.y * sn + v.z * cs) }
-        func camera(_ v: SIMD3<Double>) -> SIMD3<Double> { SIMD3(v.x, v.y * cs + v.z * sn, -v.y * sn + v.z * cs) }
-        let h = SIMD3(Double(head3.x), Double(head3.y), Double(head3.z)), far = -h.z
-        guard far > 0.2 else { logLine("person light: the set gives no head place, off"); return }
-        let tx = renderTangent * over.width, ty = renderTangent * (H / W) * over.height
-        let u0 = 0.5 + 0.5 * (h.x / far) / tx, v0 = 0.5 + 0.5 * (h.y / far) / ty, reach = 1.25 * max(r.x, r.y, r.z) / far
-        let du = 0.5 * reach / tx, dv = 0.5 * reach / ty, g = 48, out = CGRect(x: 0, y: 0, width: g, height: g)
-        // the surface direction of the head at each of the 48 x 48 places (nil: the ray misses it, grazes it, or meets the neck first)
-        let C = upright(h)
-        var normal = [SIMD3<Double>?](repeating: nil, count: g * g), inner = [Bool](repeating: false, count: g * g)       // inner: well away from the outline, where the plate must be solid
-        for b in 0..<g { for a in 0..<g {
-            let u = u0 + du * ((Double(a) + 0.5) / Double(g) * 2 - 1), v = v0 + dv * ((Double(b) + 0.5) / Double(g) * 2 - 1)
-            let D = upright(SIMD3((2 * u - 1) * tx, (2 * v - 1) * ty, -1)), d = D / r, c = C / r
-            let qa = simd_dot(d, d), qb = simd_dot(d, c), qc = simd_dot(c, c) - 1, disc = qb * qb - qa * qc
-            if disc <= 0 { continue }
-            let P = D * ((qb - disc.squareRoot()) / qa), rel = P - C, n = simd_normalize(rel / (r * r))
-            let turn = simd_dot(n, simd_normalize(D)); if turn > -0.2 || rel.y / r.y < -0.85 { continue }
-            normal[b * g + a] = camera(n); inner[b * g + a] = turn < -0.6
-        } }
-        var where_ = [Float](repeating: 0, count: g * g * 4), px = [Float](repeating: 0, count: g * g * 4)
-        guard let pim = place.apply(extent: out, arguments: []) else { return }
-        ciContext.render(pim, toBitmap: &where_, rowBytes: g * 16, bounds: out, format: .RGBAf, colorSpace: nil)
-        var bank: [[[Double]]] = [], notes: [String] = [], found = 1.0
-        for name in lightNames {
-            if sx.noPerson.contains(name) { bank.append(Array(repeating: [Double](repeating: 0, count: 9), count: 3)); continue }      // a pass that lights nothing at the seat
-            guard let im = CIImage(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("person_" + name + ".exr")) else { logLine("person light: person_\(name).exr is missing, off"); return }
-            let e = im.extent, rect = CGRect(x: e.minX + CGFloat(u0 - du) * e.width, y: e.minY + CGFloat(v0 - dv) * e.height, width: CGFloat(2 * du) * e.width, height: CGFloat(2 * dv) * e.height)
-            let to = CGAffineTransform(translationX: -rect.minX, y: -rect.minY).concatenating(CGAffineTransform(scaleX: CGFloat(g) / rect.width, y: CGFloat(g) / rect.height))
-            ciContext.render(im.applyingGaussianBlur(sigma: Double(rect.width) / Double(g) * 0.5).transformed(by: to).cropped(to: out), toBitmap: &px, rowBytes: g * 16, bounds: out, format: .RGBAf, colorSpace: linearSpace)
-            var A = [[Double]](repeating: [Double](repeating: 0, count: 9), count: 9), rhs = [[Double]](repeating: [Double](repeating: 0, count: 9), count: 3)
-            var s: [(n: SIMD3<Double>, c: SIMD3<Double>)] = [], hits = 0, solid = 0
-            for i in 0..<(g * g) {
-                let a = Int(where_[i * 4]), b = Int(where_[i * 4 + 1]); guard a >= 0, a < g, b >= 0, b < g, let n = normal[b * g + a] else { continue }
-                let al = Double(px[i * 4 + 3])
-                if inner[b * g + a] { hits += 1; if al >= 0.98 { solid += 1 } }
-                if al < 0.98 { continue }
-                s.append((n, SIMD3(Double(px[i * 4]), Double(px[i * 4 + 1]), Double(px[i * 4 + 2])) / al))
-            }
-            found = min(found, Double(solid) / Double(max(hits, 1)))
-            guard s.count >= 300, found > 0.9 else { logLine(String(format: "person light: the stand-in's head is not where set.json says in person_%@.exr (%.0f%% of it found), off", name, found * 100)); return }
-            for p in s { let y = sh9(p.n); for i in 0..<9 { for j in 0..<9 { A[i][j] += y[i] * y[j] }; for c in 0..<3 { rhs[c][i] += y[i] * p.c[c] } } }
-            for k in 0..<9 { A[k][k] += Double(s.count) * 1e-6 }
-            var coef: [[Double]] = []
-            for c in 0..<3 { guard let x = solve(A, rhs[c]) else { logLine("person light: no fit for \(name), off"); return }; coef.append(x) }
-            // how well 9 numbers describe the plate, and what they say: the light on a surface that faces right, left, and the camera
-            let wl = [0.2126, 0.7152, 0.0722]
-            func lum(_ n: SIMD3<Double>) -> Double { let y = sh9(simd_normalize(n)); return (0..<3).reduce(0) { a, c in a + wl[c] * (0..<9).reduce(0) { $0 + coef[c][$1] * y[$1] } } }
-            var e2 = 0.0, tot = 0.0
-            for p in s { let l = wl[0] * p.c.x + wl[1] * p.c.y + wl[2] * p.c.z, f = lum(p.n); e2 += (f - l) * (f - l); tot += l }
-            let fl = (0..<3).reduce(0) { a, c in a + wl[c] * (0..<9).reduce(0) { $0 + coef[c][$1] * PersonLight.front[$1] } }
-            notes.append(String(format: "%@ face %.3f right %.3f left %.3f (fit error %.0f%%)", name, fl, lum(SIMD3(0.9, 0, 0.436)), lum(SIMD3(-0.9, 0, 0.436)), (e2 / Double(s.count)).squareRoot() / max(tot / Double(s.count), 1e-6) * 100))
-            bank.append(coef)
+        let result = PersonLight.readBank(
+            lightNames: lightNames,
+            noPerson: sx.noPerson,
+            dir: dir,
+            json: json,
+            head3: head3,
+            tilt0: tilt0,
+            renderTangent: renderTangent,
+            over: over,
+            aspect: H / W,
+            context: ciContext,
+            linearColorSpace: linearSpace
+        )
+        if let error = result.error {
+            logLine(error)
+            return
         }
-        pl.bank = bank
-        logLine(String(format: "person light: stand-in read by surface direction (head found %.0f%%) · ", found * 100) + notes.joined(separator: " · "))
+        pl.bank = result.bank
+        logLine(String(format: "person light: stand-in read by surface direction (head found %.0f%%) · ", result.headFound * 100) + result.notes.joined(separator: " · "))
     }
 
     /// The person with the set's lights placed by surface direction. nil: off or no bank, and the old side light is used.
