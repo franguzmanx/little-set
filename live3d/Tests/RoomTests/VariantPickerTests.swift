@@ -286,30 +286,90 @@ final class VariantPickerTests: XCTestCase {
 
     // MARK: Picker layout (L020)
 
-    /// The picker sits in its own frame (outside the face at every size, CreationDiagnosticsTests) and is never taller than it,
-    /// for tall and wide rooms, so it cannot grow toward the face.
-    func testPickerFitsItsFrameAtEverySize() {
-        for width in [640.0, 880, 1280, 1920, 2560] {
-            for height in [width * 9 / 16, width * 10 / 16, width * 3 / 4] {
-                let size = CGSize(width: width, height: height)
-                let face = CreationLayout.faceZone(in: size)
-                for layout in CreationLayout.allCases {
-                    let frame = layout.frame(.picker, in: size)
-                    XCTAssertFalse(frame.intersects(face), "\(layout) picker on the face at \(size)")
-                    for aspect in [4.0 / 5.0, 16.0 / 9.0] {
-                        let m = VariantPickerCard.metrics(panel: frame.size, aspect: aspect)
-                        XCTAssertLessThanOrEqual(m.height, frame.height, "\(layout) \(size) aspect \(aspect): taller than its frame")
-                        XCTAssertGreaterThan(m.tile.width, 40, "\(layout) \(size) aspect \(aspect): tiles too small")
-                        let used = CGFloat(m.columns) * m.tile.width + CGFloat(m.columns - 1) * VariantPickerCard.spacing
-                        XCTAssertLessThanOrEqual(used, frame.width - 2 * VariantPickerCard.padding + 0.5)
+    /// Window sizes to check: the app's 16:9 window from its smallest (640 x 360) to 5K, plus taller shapes.
+    private var pickerSizes: [CGSize] {
+        [640.0, 880, 1280, 1920, 2560].flatMap { w in [w * 9 / 16, w * 10 / 16, w * 3 / 4].map { CGSize(width: w, height: $0) } }
+    }
+
+    /// L027: the tray opens from its own trigger, the room pill. It grows up from the pill: its bottom sits just above the pill,
+    /// on the pill's centre line (the pill's right edge in the corner layout), and it never overlaps the pill.
+    func testPickerTrayIsAnchoredOnTheRoomPill() {
+        for size in pickerSizes {
+            for layout in CreationLayout.allCases {
+                let pill = layout.frame(.pill, in: size)
+                for aspect in [4.0 / 5.0, 16.0 / 9.0] {
+                    for count in [2, 3, VariantPickerCard.slots] {
+                        let card = VariantPickerCard.cardFrame(layout, in: size, aspect: aspect, count: count)
+                        let what = "\(layout) \(Int(size.width))x\(Int(size.height)) aspect \(aspect) count \(count)"
+                        XCTAssertEqual(card.maxY, pill.minY - CreationLayout.pickerGap, accuracy: 0.001, "\(what): not standing on the pill")
+                        XCTAssertFalse(card.intersects(pill), "\(what): over the pill")
+                        if layout == .corner {
+                            XCTAssertEqual(card.maxX, pill.maxX, accuracy: 0.001, "\(what): not on the pill's right edge")
+                        } else {
+                            XCTAssertEqual(card.midX, pill.midX, accuracy: 0.5, "\(what): not centred on the pill")
+                        }
+                        XCTAssertTrue(CGRect(origin: .zero, size: size).insetBy(dx: CreationLayout.margin - 0.001, dy: 0).contains(card),
+                                      "\(what): leaves the window margins")
                     }
                 }
             }
         }
-        let rail = CreationLayout.side.frame(.picker, in: CGSize(width: 1280, height: 720)).size
-        let tall = VariantPickerCard.metrics(panel: rail, aspect: 4.0 / 5.0)
-        XCTAssertEqual(tall.columns, 2)
-        XCTAssertGreaterThanOrEqual(tall.tile.width, 150, "large tiles at a common window size")
+        // The default window: the tray stands on the bottom-centre pill.
+        let size = CGSize(width: 880, height: 495)
+        let pill = CreationLayout.side.frame(.pill, in: size)
+        let card = VariantPickerCard.cardFrame(.side, in: size, aspect: 16.0 / 9.0)
+        XCTAssertEqual(pill.midX, size.width / 2)
+        XCTAssertEqual(card.midX, pill.midX, accuracy: 0.5)
+        XCTAssertEqual(pill.minY - card.maxY, CreationLayout.pickerGap, accuracy: 0.001)
+    }
+
+    /// L027 / L020: the tray stays strictly below the chin line, 0 points over the face box, in every layout and window size,
+    /// for tall and wide rooms; it is never bigger than its panel and the tiles stay usable.
+    func testPickerTrayNeverCoversTheFace() {
+        for size in pickerSizes {
+            let face = CreationLayout.faceZone(in: size)
+            for layout in CreationLayout.allCases {
+                let panel = layout.frame(.picker, in: size)
+                XCTAssertGreaterThan(panel.minY, face.maxY, "\(layout) \(size): the tray's space starts on the chin line")
+                for aspect in [4.0 / 5.0, 16.0 / 9.0] {
+                    let m = VariantPickerCard.metrics(panel: panel.size, aspect: aspect)
+                    let card = VariantPickerCard.cardFrame(layout, in: size, aspect: aspect)
+                    let what = "\(layout) \(Int(size.width))x\(Int(size.height)) aspect \(aspect)"
+                    let overlap = card.intersection(face)
+                    XCTAssertTrue(overlap.isNull || overlap.width * overlap.height == 0, "\(what): \(overlap) over the face")
+                    XCTAssertGreaterThan(card.minY, face.maxY, "\(what): not strictly below the chin line")
+                    XCTAssertTrue(panel.contains(card), "\(what): bigger than its panel")
+                    XCTAssertGreaterThanOrEqual(m.size.height - 2 * VariantPickerCard.padding, VariantPickerCard.compactInfoHeight,
+                                                "\(what): too short for the title and Cancel")
+                    XCTAssertGreaterThanOrEqual(m.tile.height, 30, "\(what): tiles too small")
+                    XCTAssertLessThanOrEqual(m.tile.height, VariantPickerCard.maxTileHeight)
+                    XCTAssertLessThanOrEqual(m.tile.height, m.size.height - 2 * VariantPickerCard.padding)
+                }
+            }
+        }
+    }
+
+    /// The tray is compact: one row of four tiles, as tall as a tile; the default and a common window give readable tiles.
+    func testPickerTrayIsOneCompactRow() {
+        let common = CGSize(width: 1280, height: 720)
+        let wide = VariantPickerCard.metrics(panel: CreationLayout.side.frame(.picker, in: common).size, aspect: 16.0 / 9.0)
+        XCTAssertEqual(wide.tile.height, VariantPickerCard.maxTileHeight, "capped: compact also in a large window")
+        XCTAssertGreaterThanOrEqual(wide.tile.width, 200)
+        XCTAssertFalse(wide.compact)
+        let small = VariantPickerCard.metrics(panel: CreationLayout.side.frame(.picker, in: CGSize(width: 880, height: 495)).size,
+                                              aspect: 16.0 / 9.0)
+        XCTAssertGreaterThanOrEqual(small.tile.width, 120, "the default window still shows the rooms clearly")
+        let big = VariantPickerCard.metrics(panel: CreationLayout.side.frame(.picker, in: CGSize(width: 2560, height: 1440)).size,
+                                            aspect: 16.0 / 9.0)
+        XCTAssertLessThanOrEqual(big.size.height, VariantPickerCard.maxTileHeight + 2 * VariantPickerCard.padding)
+    }
+
+    /// While the versions are on show the room pill stays, in every layout, so the tray always has its trigger under it.
+    func testPillStaysUnderTheTray() {
+        for layout in CreationLayout.allCases {
+            XCTAssertTrue(layout.showsPill(stripOpen: false, composing: false, busy: true, choosing: true), "\(layout)")
+            XCTAssertFalse(layout.showsPill(stripOpen: false, composing: true, busy: true, choosing: true) && layout != .side, "\(layout)")
+        }
     }
 
     func testRoomShapeFollowsThePhoto() throws {

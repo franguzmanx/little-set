@@ -18,6 +18,7 @@
 //   UI_CAMERA_FRAME=<image>   a real camera frame fills the picture instead of the set's still, so face clearance can be judged.
 //   UI_STATE=variants|variants-loading  UI_VARIANTS_DIR=<session>   the versions picker of "Use a photo of your room", from a
 //     roomgen session folder (manifest.json and thumbs/); variants-loading shows the first UI_VARIANTS_READY (default 2) versions.
+//     It also prints the tray, pill and face box frames (window points) so the face overlap can be measured on the picture.
 import SwiftUI
 import AppKit
 import AVFoundation
@@ -147,6 +148,14 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
             w.titleVisibility = .hidden
             let width = Double(UIShot.env["UI_WIDTH"] ?? "") ?? 880
             w.setContentSize(NSSize(width: width, height: width * 9 / 16))
+            if let picker = model.variantPicker {
+                // The tray, the pill and the face box in window points, so a review can measure the overlap on the picture.
+                let size = CGSize(width: width, height: width * 9 / 16), layout = model.creationLayout
+                let count = picker.finished ? max(1, picker.tiles.count) : VariantPickerCard.slots
+                func box(_ r: CGRect) -> String { String(format: "[%.1f, %.1f, %.1f, %.1f]", r.minX, r.minY, r.width, r.height) }
+                print("ui shot: frames {\"tray\": \(box(VariantPickerCard.cardFrame(layout, in: size, aspect: picker.aspect, count: count))), "
+                      + "\"pill\": \(box(layout.frame(.pill, in: size))), \"face\": \(box(CreationLayout.faceZone(in: size)))}")
+            }
         } else {
             w = SettingsWindow.make(model: model, shot: true, defaults: store)
         }

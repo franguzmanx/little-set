@@ -177,6 +177,8 @@ enum CreationLayout: String, CaseIterable {
     static let margin: CGFloat = 12
     /// Clear of the `···` button and the update pill at the top right.
     static let topClearance: CGFloat = 56
+    /// The versions tray: the space between it and the room pill under it, and between its top and the chin line.
+    static let pickerGap: CGFloat = 6, chinClearance: CGFloat = 2
 
     enum Panel: CaseIterable { case rooms, composer, wait, notice, pill, picker }
 
@@ -191,11 +193,16 @@ enum CreationLayout: String, CaseIterable {
         let band = (H * 0.30 - m).rounded(.down)                    // under the chin: from 70% of the height down
         let pillHeight: CGFloat = 32, pillWidth = min(320, W - 2 * m)
         let centredPill = CGRect(x: (W - pillWidth) / 2, y: H - 14 - pillHeight, width: pillWidth, height: pillHeight)
-        // The right rail beside the face, from under `···` to the bottom. The versions picker always uses it: it needs height,
-        // and the band under the chin of the other two layouts has too little.
         let railWidth = min(340, W * 0.28 - m).rounded(.down)
         let rail = CGRect(x: W - m - railWidth, y: Self.topClearance, width: railWidth, height: H - Self.topClearance - m)
-        if panel == .picker { return rail }
+        // The versions picker opens from the room pill (L027): a tray that grows up from the pill and stops under the chin line.
+        // This is the space it may use; VariantPickerCard.cardFrame gives the card itself, bottom-aligned on the pill.
+        if panel == .picker {
+            let pill = frame(.pill, in: size)
+            let top = (Self.faceZone(in: size).maxY + Self.chinClearance).rounded(.up)
+            let bottom = pill.minY - Self.pickerGap
+            return CGRect(x: m, y: top, width: W - 2 * m, height: max(0, bottom - top))
+        }
         switch self {
         case .bottom:
             let dock = CGRect(x: m, y: H - m - band, width: W - 2 * m, height: band)
@@ -204,7 +211,7 @@ enum CreationLayout: String, CaseIterable {
             case .composer: return centred(min(720, dock.width), in: dock)
             case .notice: return centred(min(600, dock.width), in: dock)
             case .wait: return CGRect(x: m, y: H - m - 64, width: W - 2 * m, height: 64)
-            case .pill, .picker: return centredPill
+            case .pill, .picker: return centredPill          // .picker is answered above
             }
         case .side:
             let w = rail.width, x = rail.minX, tall = rail.height
@@ -241,10 +248,14 @@ enum CreationLayout: String, CaseIterable {
 
     var pillAlignment: Alignment { self == .corner ? .trailing : .center }
 
-    /// The room pill stays where it is in the side layout. In the other two the open panel takes its place.
-    func showsPill(stripOpen: Bool, composing: Bool, busy: Bool) -> Bool {
-        self == .side || !(stripOpen || composing || busy)
+    /// The room pill stays where it is in the side layout. In the other two the open panel takes its place, except the versions
+    /// tray: it grows from the pill, so the pill stays under it.
+    func showsPill(stripOpen: Bool, composing: Bool, busy: Bool, choosing: Bool = false) -> Bool {
+        self == .side || (choosing && !composing) || !(stripOpen || composing || busy)
     }
+
+    /// How the versions tray arrives and leaves: it grows up out of the pill.
+    static let trayTransition: AnyTransition = .scale(scale: 0.9, anchor: .bottom).combined(with: .offset(y: 14)).combined(with: .opacity)
 }
 
 private extension View {
@@ -273,10 +284,11 @@ private struct PrimaryCapsule: ButtonStyle {
 
 /// A quieter action: a light tinted capsule on the glass.
 private struct SecondaryCapsule: ButtonStyle {
+    var height: CGFloat = 30, fontSize: CGFloat = 13
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 13, weight: .medium))
-            .padding(.horizontal, 13).frame(height: 30)
+            .font(.system(size: fontSize, weight: .medium))
+            .padding(.horizontal, height < 30 ? 11 : 13).frame(height: height)
             .background(.white.opacity(configuration.isPressed ? 0.26 : 0.16), in: .capsule)
             .overlay { Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.5) }
     }
@@ -305,8 +317,8 @@ struct RoomsChrome: View {
                 }
 
                 if model.controlsVisible {
-                    // Left and right arrows: on window hover, never with a panel open.
-                    if hovering && ui.arrowsAllowed && model.composer == nil {
+                    // Left and right arrows: on window hover, never with a panel open (the versions tray included).
+                    if hovering && ui.arrowsAllowed && model.composer == nil && model.variantPicker == nil {
                         HStack {
                             ArrowButton(delta: -1)
                             Spacer(minLength: 0)
@@ -358,6 +370,7 @@ private struct CreationPanels: View {
         let ui = model.ui
         let composer = model.composer
         let busy = model.creationStatus != .idle || model.creationNotice != nil || model.variantPicker != nil
+        let choosing = model.variantPicker != nil && composer == nil
         ZStack {
             if ui.stripOpen && composer == nil && model.variantPicker == nil {
                 let r = layout.frame(.rooms, in: size)
@@ -371,11 +384,12 @@ private struct CreationPanels: View {
                     .place(r, alignment: .bottom)
                     .transition(layout.transition)
             }
-            if model.variantPicker != nil && composer == nil {
+            if choosing {
+                // The tray grows up from the room pill and stops under the chin line (L027).
                 let r = layout.frame(.picker, in: size)
                 VariantPickerCard(panel: r.size)
-                    .place(r, alignment: .bottom)
-                    .transition(CreationLayout.side.transition)
+                    .place(r, alignment: VariantPickerCard.alignment(layout))
+                    .transition(CreationLayout.trayTransition)
             }
             if composer == nil, model.variantPicker == nil, let notice = model.creationNotice {
                 let r = layout.frame(.notice, in: size)
@@ -388,7 +402,7 @@ private struct CreationPanels: View {
                     .place(r, alignment: layout == .bottom ? .bottom : .bottomTrailing)
                     .transition(layout.transition)
             }
-            if layout.showsPill(stripOpen: ui.stripOpen, composing: composer != nil, busy: busy) {
+            if layout.showsPill(stripOpen: ui.stripOpen, composing: composer != nil, busy: busy, choosing: choosing) {
                 RoomPill()
                     .place(layout.frame(.pill, in: size), alignment: layout.pillAlignment)
                     .transition(.opacity)
@@ -402,16 +416,18 @@ private struct CreationPanels: View {
     }
 }
 
-/// The room's name in a glass capsule. Up chevron: the list is closed; down: it is open.
+/// The room's name in a glass capsule. Up chevron: the list is closed; down: it is open, or the versions tray stands on the pill.
+/// While the versions are on show the pill only anchors the tray: a click does nothing (the tray has its own Cancel).
 struct RoomPill: View {
     @Environment(AppUIModel.self) private var model
     @State private var hovered = false
 
     var body: some View {
         let _ = LanguageStore.shared.revision
-        let open = model.ui.stripOpen
+        let choosing = model.variantPicker != nil
+        let open = model.ui.stripOpen || choosing
         let name = model.on ? (model.room?.localizedName ?? L10n.t("ui.rooms")) : L10n.t("ui.room_off")
-        Button { model.togglePill() } label: {
+        Button { if !choosing { model.togglePill() } } label: {
             HStack(spacing: 7) {
                 if model.loadingRoomID != nil {
                     ProgressView().controlSize(.mini)
@@ -431,8 +447,8 @@ struct RoomPill: View {
         .onHover { hovered = $0 }
         .accessibilityLabel(L10n.t("ui.rooms"))
         .accessibilityValue(name)
-        .accessibilityHint(L10n.t(open ? "ui.hide_rooms" : "ui.show_rooms"))
-        .help(L10n.t(open ? "ui.hide_rooms" : "ui.show_rooms"))
+        .accessibilityHint(L10n.t(model.ui.stripOpen ? "ui.hide_rooms" : "ui.show_rooms"))
+        .help(L10n.t(model.ui.stripOpen ? "ui.hide_rooms" : "ui.show_rooms"))
     }
 }
 
@@ -1143,93 +1159,107 @@ struct LiveBadgeView: View {
 
 // MARK: Versions picker
 
-/// "Use a photo of your room", step 2 of 3: the improved versions of the owner's own room and "Keep it as it is", as large tiles
-/// in the right rail (CreationLayout.Panel.picker), never over the face (L020). Only a click picks; the pointer only lights a tile.
-/// While the versions are made, a thin bar shows progress and empty tiles hold their places. Cancel returns the reservation and
-/// deletes the session with the cleaned photo.
+/// "Use a photo of your room", step 2 of 3: the improved versions of the owner's own room and "Keep it as it is", in one row of
+/// tiles in a tray that grows up from the room pill and stops under the chin line (CreationLayout.Panel.picker, L027). It never
+/// covers the face. Only a click picks; the pointer only lights a tile. While the versions are made, a thin bar shows progress and
+/// empty tiles hold their places. Cancel returns the reservation and deletes the session with the cleaned photo.
 struct VariantPickerCard: View {
     @Environment(AppUIModel.self) private var model
     let panel: CGSize
 
-    nonisolated static let slots = 4, padding: CGFloat = 14, spacing: CGFloat = 8, headerHeight: CGFloat = 42, footerHeight: CGFloat = 30
-    nonisolated static let gap: CGFloat = 10                                          // between the header, the tiles and the footer
+    nonisolated static let slots = 4, padding: CGFloat = 8, spacing: CGFloat = 6
+    nonisolated static let gap: CGFloat = 12                     // between the words column and the tiles
+    nonisolated static let infoWidth: CGFloat = 176              // the words column: title, hint, progress, Cancel
+    nonisolated static let maxTileHeight: CGFloat = 128          // a compact tray, also in a large window
+    nonisolated static let fullInfoHeight: CGFloat = 88          // title on two lines, hint, progress and Cancel
+    nonisolated static let compactInfoHeight: CGFloat = 38       // title on one line and a smaller Cancel (the smallest window)
 
     struct Metrics: Equatable {
-        let columns: Int
         let tile: CGSize
-        let height: CGFloat
+        let size: CGSize       // the whole card
+        let compact: Bool      // too short for the hint and the progress bar: title and Cancel only
     }
 
-    /// The tile grid that fills the panel best (1, 2 or 4 columns) with every slot visible. The card is never taller than the
-    /// panel, so it can never grow toward the face.
-    nonisolated static func metrics(panel: CGSize, aspect: CGFloat) -> Metrics {
-        let chrome = 2 * padding + headerHeight + footerHeight + 2 * gap
-        let availableWidth = panel.width - 2 * padding, availableHeight = panel.height - chrome
-        var best = Metrics(columns: 2, tile: .zero, height: chrome)
-        for columns in [1, 2, 4] {
-            let rows = (slots + columns - 1) / columns
-            var w = ((availableWidth - CGFloat(columns - 1) * spacing) / CGFloat(columns)).rounded(.down)
-            var h = (w / aspect).rounded(.down)
-            let maxH = ((availableHeight - CGFloat(rows - 1) * spacing) / CGFloat(rows)).rounded(.down)
-            if h > maxH { h = maxH; w = (h * aspect).rounded(.down) }
-            guard w > 0, h > 0, w * h > best.tile.width * best.tile.height else { continue }
-            best = Metrics(columns: columns, tile: CGSize(width: w, height: h),
-                           height: chrome + CGFloat(rows) * h + CGFloat(rows - 1) * spacing)
+    /// One row of `count` tiles beside the words column. The card is never taller or wider than the panel, so it cannot reach
+    /// the face or the pill.
+    nonisolated static func metrics(panel: CGSize, aspect: CGFloat, count: Int = slots) -> Metrics {
+        let n = CGFloat(max(1, count))
+        let inner = max(0, panel.height - 2 * padding)
+        let tilesRoom = max(0, panel.width - 2 * padding - infoWidth - gap)
+        var h = min(maxTileHeight, inner), w = h * aspect
+        if n * w + (n - 1) * spacing > tilesRoom {
+            w = max(0, (tilesRoom - (n - 1) * spacing) / n); h = w / aspect
         }
-        return best
+        w = w.rounded(.down); h = h.rounded(.down)
+        let content = min(inner, max(h, compactInfoHeight))
+        return Metrics(tile: CGSize(width: w, height: h),
+                       size: CGSize(width: 2 * padding + infoWidth + gap + n * w + (n - 1) * spacing, height: 2 * padding + content),
+                       compact: content < fullInfoHeight)
+    }
+
+    /// Where the card sits in its panel: on the pill's centre line (on its right edge in the corner layout), bottom on the panel's
+    /// bottom, just above the pill.
+    nonisolated static func alignment(_ layout: CreationLayout) -> Alignment { layout == .corner ? .bottomTrailing : .bottom }
+
+    /// The card's frame in window points, as CreationPanels places it.
+    nonisolated static func cardFrame(_ layout: CreationLayout, in size: CGSize, aspect: CGFloat, count: Int = slots) -> CGRect {
+        let r = layout.frame(.picker, in: size)
+        let card = metrics(panel: r.size, aspect: aspect, count: count).size
+        let x = layout == .corner ? r.maxX - card.width : r.midX - card.width / 2
+        return CGRect(x: x, y: r.maxY - card.height, width: card.width, height: card.height)
     }
 
     var body: some View {
         let _ = LanguageStore.shared.revision
         let picker = model.variantPicker ?? .init()
-        let m = Self.metrics(panel: panel, aspect: picker.aspect)
-        let slots: [RoomVariant?] = picker.tiles.map { $0 } + Array(repeating: nil, count: max(0, Self.slots - picker.tiles.count))
-        let rows = stride(from: 0, to: slots.count, by: m.columns).map { Array(slots[$0..<min($0 + m.columns, slots.count)]) }
-        VStack(alignment: .leading, spacing: Self.gap) {
-            header(picker)
-                .frame(height: Self.headerHeight, alignment: .topLeading)
-            VStack(alignment: .leading, spacing: Self.spacing) {
-                ForEach(rows.indices, id: \.self) { r in
-                    HStack(spacing: Self.spacing) {
-                        ForEach(rows[r].indices, id: \.self) { c in
-                            if let tile = rows[r][c] {
-                                VariantTileView(tile: tile, size: m.tile, pickable: picker.finished)
-                                    .transition(.opacity)
-                            } else if !picker.finished {
-                                VariantPlaceholder(size: m.tile)
-                            }
-                        }
+        let count = picker.finished ? max(1, picker.tiles.count) : Self.slots
+        let m = Self.metrics(panel: panel, aspect: picker.aspect, count: count)
+        let slots: [RoomVariant?] = picker.tiles.map { $0 } + Array(repeating: nil, count: max(0, count - picker.tiles.count))
+        HStack(alignment: .center, spacing: Self.gap) {
+            info(picker, compact: m.compact)
+                .frame(width: Self.infoWidth, height: m.size.height - 2 * Self.padding, alignment: .topLeading)
+            HStack(spacing: Self.spacing) {
+                ForEach(slots.indices, id: \.self) { i in
+                    if let tile = slots[i] {
+                        VariantTileView(tile: tile, size: m.tile, pickable: picker.finished)
+                            .transition(.opacity)
+                    } else {
+                        VariantPlaceholder(size: m.tile)
                     }
                 }
             }
-            .frame(maxWidth: .infinity)                                   // a narrower grid (wide rooms) sits in the middle
-            HStack(spacing: 8) {
-                Button(L10n.t("maker.cancel")) { model.cancelRoomCreation() }
-                    .buttonStyle(SecondaryCapsule())
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityLabel(L10n.t("maker.cancel") + ". " + L10n.t("maker.cancelFree"))
-                Text(L10n.t("maker.cancelFree")).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .frame(height: Self.footerHeight)
         }
         .padding(Self.padding)
-        .frame(width: panel.width, height: min(panel.height, m.height), alignment: .topLeading)
-        .roomGlass(.rect(cornerRadius: 24, style: .continuous))
+        .frame(width: m.size.width, height: m.size.height, alignment: .leading)
+        .roomGlass(.rect(cornerRadius: 18, style: .continuous))
         .animation(CreationLayout.panelSpring, value: picker.tiles.map(\.id))
         .animation(CreationLayout.panelSpring, value: picker.finished)
     }
 
-    @ViewBuilder private func header(_ picker: AppUIModel.VariantPickerState) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(L10n.t(picker.finished ? "maker.variants.pick" : "maker.variants.creating"))
-                .font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+    @ViewBuilder private func info(_ picker: AppUIModel.VariantPickerState, compact: Bool) -> some View {
+        let title = L10n.t(picker.finished ? "maker.variants.pick" : "maker.variants.creating")
+        VStack(alignment: .leading, spacing: compact ? 2 : 4) {
+            Text(title)
+                .font(.system(size: compact ? 11.5 : 12.5, weight: .semibold)).lineLimit(compact ? 1 : 2).minimumScaleFactor(0.75)
+                .fixedSize(horizontal: false, vertical: true)
                 .contentTransition(.opacity)
-            Text(L10n.t(picker.finished ? "maker.variants.pickHint" : "maker.variants.wait"))
-                .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
-            if !picker.finished {
-                ProgressView(value: model.creationFraction ?? 0)        // thin and native (L020)
-                    .progressViewStyle(.linear).controlSize(.mini)
-                    .padding(.top, 2)
+            if !compact {
+                Text(L10n.t(picker.finished ? "maker.variants.pickHint" : "maker.variants.wait"))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                if !picker.finished {
+                    ProgressView(value: model.creationFraction ?? 0)    // thin and native (L020)
+                        .progressViewStyle(.linear).controlSize(.mini)
+                        .padding(.top, 2)
+                }
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                Button(L10n.t("maker.cancel")) { model.cancelRoomCreation() }
+                    .buttonStyle(SecondaryCapsule(height: compact ? 22 : 24, fontSize: 12))
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(L10n.t("maker.cancel") + ". " + L10n.t("maker.cancelFree"))
+                Text(L10n.t("maker.cancelFree")).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.75)
             }
         }
     }
@@ -1267,13 +1297,15 @@ private struct VariantTileView: View {
                     Rectangle().fill(.white.opacity(0.08))
                 }
                 LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(tile.localizedTitle).font(.system(size: 11.5, weight: .semibold)).lineLimit(2).minimumScaleFactor(0.85)
-                    if size.width >= 110 { Text(tile.localizedSubtitle).font(.system(size: 10)).lineLimit(1).opacity(0.9) }
+                if size.height >= 56 {                            // a smaller tile keeps its name in the tooltip and for VoiceOver
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(tile.localizedTitle).font(.system(size: 11.5, weight: .semibold)).lineLimit(2).minimumScaleFactor(0.85)
+                        if size.width >= 150, size.height >= 96 { Text(tile.localizedSubtitle).font(.system(size: 10)).lineLimit(1).opacity(0.9) }
+                    }
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
+                    .padding(.horizontal, 7).padding(.bottom, 6)
                 }
-                .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
-                .padding(.horizontal, 7).padding(.bottom, 6)
             }
             .frame(width: size.width, height: size.height)
             .clipShape(shape)
@@ -1284,6 +1316,7 @@ private struct VariantTileView: View {
         .disabled(!pickable)
         .onHover { hovered = $0 }                         // only the ring: the live room never changes under the pointer (L020)
         .animation(.easeOut(duration: 0.15), value: hovered)
+        .help(tile.localizedTitle)
         .accessibilityLabel(tile.localizedTitle)
         .accessibilityHint(tile.localizedSubtitle)
     }
