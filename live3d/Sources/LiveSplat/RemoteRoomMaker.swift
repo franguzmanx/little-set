@@ -146,6 +146,7 @@ struct VisionPhotoPersonDetector: LocalPhotoPersonDetector {
 final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     struct Configuration: Sendable {
         let apiBase: URL
+        let extraHeaders: [String: String]
         let roomsDirectory: URL
         let accountState: @Sendable () async -> RemoteRoomAccountState
         let sessionConfiguration: URLSessionConfiguration
@@ -156,6 +157,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
 
         init(
             apiBase: URL = AccountConfig.littleSet.baseURL,
+            extraHeaders: [String: String] = [:],
             roomsDirectory: URL = RoomCatalog.userRoomsURL,
             accountState: @escaping @Sendable () async -> RemoteRoomAccountState,
             sessionConfiguration: URLSessionConfiguration = .ephemeral,
@@ -165,6 +167,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             onRoomsUpdated: (@Sendable (Int) -> Void)? = nil
         ) {
             self.apiBase = apiBase
+            self.extraHeaders = Self.sanitizedHeaders(extraHeaders)
             self.roomsDirectory = roomsDirectory
             self.accountState = accountState
             self.sessionConfiguration = sessionConfiguration
@@ -177,6 +180,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         /// Backwards-compatible initializer accepting onCreditsUpdated.
         init(
             apiBase: URL = AccountConfig.littleSet.baseURL,
+            extraHeaders: [String: String] = [:],
             roomsDirectory: URL = RoomCatalog.userRoomsURL,
             accountState: @escaping @Sendable () async -> RemoteRoomAccountState,
             sessionConfiguration: URLSessionConfiguration = .ephemeral,
@@ -187,6 +191,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         ) {
             self.init(
                 apiBase: apiBase,
+                extraHeaders: extraHeaders,
                 roomsDirectory: roomsDirectory,
                 accountState: accountState,
                 sessionConfiguration: sessionConfiguration,
@@ -195,6 +200,61 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
                 maxPollAttempts: maxPollAttempts,
                 onRoomsUpdated: onCreditsUpdated
             )
+        }
+
+        /// Resolves the rooms server base URL: LITTLESET_ROOMS_API env override, then Info.plist
+        /// LittleSetRoomsAPIBaseURL (used only by internal test bundles), defaulting to https://littleset.com.
+        static func resolvedAPIBase(
+            environment: [String: String] = ProcessInfo.processInfo.environment,
+            infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
+            fallback: URL = AccountConfig.littleSet.baseURL
+        ) -> URL {
+            let candidates = [
+                environment["LITTLESET_ROOMS_API"],
+                infoDictionary?["LittleSetRoomsAPIBaseURL"] as? String,
+            ]
+            for raw in candidates {
+                guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty,
+                      let url = URL(string: trimmed),
+                      let scheme = url.scheme?.lowercased(),
+                      let host = url.host?.lowercased(),
+                      !host.isEmpty else {
+                    continue
+                }
+                if scheme == "https" { return url }
+                if scheme == "http" && (host == "127.0.0.1" || host == "localhost") { return url }
+            }
+            return fallback
+        }
+
+        /// Optional custom headers from Info.plist LittleSetRoomsExtraHeaders (sent only to apiBase).
+        /// Always empty in shipped builds.
+        static func resolvedExtraHeaders(
+            infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+        ) -> [String: String] {
+            guard let raw = infoDictionary?["LittleSetRoomsExtraHeaders"] as? [String: Any] else {
+                return [:]
+            }
+            var parsed: [String: String] = [:]
+            for (k, v) in raw {
+                if let s = v as? String {
+                    parsed[k] = s
+                }
+            }
+            return sanitizedHeaders(parsed)
+        }
+
+        private static func sanitizedHeaders(_ raw: [String: String]) -> [String: String] {
+            let reserved: Set<String> = ["authorization", "host", "content-length", "content-type", "accept", "user-agent"]
+            var cleaned: [String: String] = [:]
+            for (k, v) in raw {
+                let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, !val.isEmpty, !reserved.contains(key.lowercased()) else { continue }
+                cleaned[key] = val
+            }
+            return cleaned
         }
     }
 
@@ -931,6 +991,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
         var req = URLRequest(url: configuration.apiBase.appendingPathComponent(clean))
         req.httpMethod = method
+        for (header, value) in configuration.extraHeaders.sorted(by: { $0.key < $1.key }) {
+            req.setValue(value, forHTTPHeaderField: header)
+        }
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("mac-app", forHTTPHeaderField: "User-Agent")
@@ -1200,8 +1263,11 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("mac-app", forHTTPHeaderField: "User-Agent")
-        // Never send the user's signed plan token to third-party storage hosts (for example signed blob URLs).
+        // Never send the user's signed plan token or extra API headers to third-party storage hosts.
         if url.host == configuration.apiBase.host && url.scheme == configuration.apiBase.scheme {
+            for (header, value) in configuration.extraHeaders.sorted(by: { $0.key < $1.key }) {
+                req.setValue(value, forHTTPHeaderField: header)
+            }
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         let (data, http) = try await send(req, token: token)
@@ -1311,6 +1377,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     }
 
     private func log(_ line: String, secrets: [String]) {
-        RoomMakerLog.write(SecretScrubber.scrub(line, secrets: secrets))
+        let allSecrets = secrets + Array(configuration.extraHeaders.values)
+        RoomMakerLog.write(SecretScrubber.scrub(line, secrets: allSecrets))
     }
 }

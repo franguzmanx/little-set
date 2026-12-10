@@ -801,6 +801,69 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertNil(ui.remotePreview)
     }
 
+    func testInfoPlistAPIBaseAndExtraHeadersDefaultCleanlyAndStayScopedToAPIBase() async throws {
+        // Default shipped configuration always targets https://littleset.com with empty extra headers.
+        let defaultURL = RemoteRoomMaker.Configuration.resolvedAPIBase(environment: [:], infoDictionary: [:])
+        XCTAssertEqual(defaultURL.absoluteString, "https://littleset.com")
+        XCTAssertEqual(RemoteRoomMaker.Configuration.resolvedExtraHeaders(infoDictionary: [:]), [:])
+
+        // Info.plist override applies HTTPS URL; non-localhost HTTP is rejected cleanly.
+        let plistURL = RemoteRoomMaker.Configuration.resolvedAPIBase(
+            environment: [:],
+            infoDictionary: ["LittleSetRoomsAPIBaseURL": "https://preview.example.test"]
+        )
+        XCTAssertEqual(plistURL.absoluteString, "https://preview.example.test")
+
+        let insecureRejected = RemoteRoomMaker.Configuration.resolvedAPIBase(
+            environment: [:],
+            infoDictionary: ["LittleSetRoomsAPIBaseURL": "http://evil.example.test"]
+        )
+        XCTAssertEqual(insecureRejected.absoluteString, "https://littleset.com")
+
+        // Environment override takes precedence over Info.plist.
+        let envWins = RemoteRoomMaker.Configuration.resolvedAPIBase(
+            environment: ["LITTLESET_ROOMS_API": "http://127.0.0.1:4321"],
+            infoDictionary: ["LittleSetRoomsAPIBaseURL": "https://preview.example.test"]
+        )
+        XCTAssertEqual(envWins.absoluteString, "http://127.0.0.1:4321")
+
+        // Extra headers strip reserved names and are sent ONLY to apiBase.
+        let headers = RemoteRoomMaker.Configuration.resolvedExtraHeaders(infoDictionary: [
+            "LittleSetRoomsExtraHeaders": [
+                "x-custom-preview-gate": "gate-token-abc",
+                "Authorization": "Bearer spoofed",
+                "Host": "evil.example.test",
+            ],
+        ])
+        XCTAssertEqual(headers, ["x-custom-preview-gate": "gate-token-abc"])
+
+        MockRoomURLProtocol.reset { _ in
+            .json(200, [
+                "roomsRemaining": 3,
+                "roomsReserved": 0,
+                "totalPurchased": 3,
+                "totalSpent": 0,
+                "packs": [],
+            ])
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockRoomURLProtocol.self]
+        let tok = testToken
+        let maker = RemoteRoomMaker(configuration: .init(
+            apiBase: apiBase,
+            extraHeaders: headers,
+            roomsDirectory: roomsDir,
+            accountState: { RemoteRoomAccountState(plan: .pro(email: "buyer@example.com", confidence: .purchased), signedPlanToken: tok, roomsRemaining: nil) },
+            sessionConfiguration: cfg,
+            personDetector: StubPersonDetector(result: false)
+        ))
+        let balance = try await maker.fetchBalance()
+        XCTAssertEqual(balance.roomsRemaining, 3)
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+        XCTAssertEqual(MockRoomURLProtocol.requests[0].headers["x-custom-preview-gate"], "gate-token-abc")
+        XCTAssertEqual(MockRoomURLProtocol.requests[0].headers["Authorization"], "Bearer \(testToken)")
+    }
+
     // MARK: 6. Hygiene: zero hardcoded secrets, paths, team IDs, em-dashes; logs scrubbed
 
     func testLogsNeverContainSignedPlanTokenAndSourceHasNoSecretsOrHardcodedPaths() async throws {

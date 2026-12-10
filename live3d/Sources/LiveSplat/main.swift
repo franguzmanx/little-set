@@ -32,9 +32,12 @@ let developmentRooms = [Bundle.main.bundleURL, URL(fileURLWithPath: FileManager.
     .compactMap { RoomCatalog.developmentPlaces(from: $0) }.first
 let defaultRoomMaker: any RoomMaker = {
     let env = ProcessInfo.processInfo.environment
-    let apiBase = env["LITTLESET_ROOMS_API"].flatMap(URL.init(string:)) ?? AccountConfig.littleSet.baseURL
+    let info = Bundle.main.infoDictionary
+    let apiBase = RemoteRoomMaker.Configuration.resolvedAPIBase(environment: env, infoDictionary: info)
+    let extraHeaders = RemoteRoomMaker.Configuration.resolvedExtraHeaders(infoDictionary: info)
     let remote = RemoteRoomMaker.Configuration(
         apiBase: apiBase,
+        extraHeaders: extraHeaders,
         roomsDirectory: RoomCatalog.userRoomsURL,
         accountState: {
             await MainActor.run {
