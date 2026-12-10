@@ -1255,7 +1255,12 @@ final class Stage {
                     if let p = (f["person"] as? String).flatMap({ load(file($0, "")) }) {
                         let px = average(p), l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
                         mean.append(l / CGFloat(max(px[3], 1e-4))); col.append(l > 1e-6 ? [CGFloat(px[0]) / l, CGFloat(px[1]) / l, CGFloat(px[2]) / l] : [1, 1, 1])
-                    } else { mean.append(0); col.append([1, 1, 1]); sx.noPerson.insert(nm) }          // it lights nothing at the seat (the view through the window)
+                    } else {
+                        if let declared = (f["person"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !declared.isEmpty {
+                            logLine("stage: fixture \(nm) person pass \(declared) is missing")
+                        }
+                        mean.append(0); col.append([1, 1, 1]); sx.noPerson.insert(nm)
+                    }          // it lights nothing at the seat (the view through the window)
                     let rp = average(b); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
                     at = bg.count; bg.append(b); w.append(0); target.append(0); lightNames.append(nm)
                     sx.moreDirs.append(source?.direction ?? .zero)

@@ -100,7 +100,7 @@ def validate_room(room_dir: Path) -> tuple[list[str], list[str]]:
             if not _has_plate(room_dir, base):
                 errors.append(f"Missing required pass: {base}.exr (or .heic)")
 
-    # Extra fixtures declared in set.json
+    # Fixtures declared in set.json (both base and extra fixtures)
     fixtures = spec.get("fixtures")
     if isinstance(fixtures, list):
         for fx in fixtures:
@@ -109,14 +109,23 @@ def validate_room(room_dir: Path) -> tuple[list[str], list[str]]:
             name = fx.get("name")
             if not isinstance(name, str) or not name:
                 continue
-            if name not in BASE_LIGHTS:
-                bg_name = fx.get("pass") or f"bg_{name}"
+            if "pass" in fx and fx["pass"] is not None:
+                bg_name = fx["pass"]
+                if not isinstance(bg_name, str) or not bg_name.strip():
+                    errors.append(f"Fixture '{name}' has an invalid 'pass' field: {bg_name!r}")
+                elif not _has_plate(room_dir, bg_name.strip()):
+                    errors.append(f"Fixture '{name}' is missing pass: {bg_name.strip()}")
+            elif name not in BASE_LIGHTS:
+                bg_name = f"bg_{name}"
                 if not _has_plate(room_dir, bg_name):
                     errors.append(f"Fixture '{name}' is missing pass: {bg_name}")
-                person_name = fx.get("person")
-                if isinstance(person_name, str) and person_name:
-                    if not _has_plate(room_dir, person_name):
-                        errors.append(f"Fixture '{name}' is missing person pass: {person_name}")
+
+            if "person" in fx and fx["person"] is not None:
+                person_name = fx["person"]
+                if not isinstance(person_name, str) or not person_name.strip():
+                    errors.append(f"Fixture '{name}' has an invalid 'person' field: {person_name!r}")
+                elif not _has_plate(room_dir, person_name.strip()):
+                    errors.append(f"Fixture '{name}' is missing person pass: {person_name.strip()}")
 
     # Extra lights declared in set.json
     lights = spec.get("lights")
@@ -127,10 +136,19 @@ def validate_room(room_dir: Path) -> tuple[list[str], list[str]]:
             name = light.get("name")
             if not isinstance(name, str) or not name:
                 continue
-            for kind in ("bg", "person"):
-                base = f"{kind}_{name}"
-                if not _has_plate(room_dir, base):
-                    errors.append(f"Extra light '{name}' is missing: {base}.exr (or .heic)")
+            bg_base = light.get("pass") if isinstance(light.get("pass"), str) and light.get("pass").strip() else f"bg_{name}"
+            if not _has_plate(room_dir, bg_base):
+                errors.append(f"Extra light '{name}' is missing: {bg_base}.exr (or .heic)")
+            person_declared = light.get("person")
+            if person_declared is not None:
+                if not isinstance(person_declared, str) or not person_declared.strip():
+                    errors.append(f"Extra light '{name}' has an invalid 'person' field: {person_declared!r}")
+                elif not _has_plate(room_dir, person_declared.strip()):
+                    errors.append(f"Extra light '{name}' is missing person pass: {person_declared.strip()}")
+            else:
+                person_base = f"person_{name}"
+                if not _has_plate(room_dir, person_base):
+                    errors.append(f"Extra light '{name}' is missing: {person_base}.exr (or .heic)")
 
     # Suns declared in set.json
     suns = spec.get("suns")

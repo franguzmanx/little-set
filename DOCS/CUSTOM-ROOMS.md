@@ -46,7 +46,7 @@ my-office/
 
 - **Background passes (`bg_*`)** can be linear OpenEXR (`.exr`) or 10-bit HDR ITU-R BT.2100 PQ HEIF (`.heic`).
 - **Foreground (`fg_*`)** and **person probe (`person_*`)** passes should stay lossless `.exr` (alpha and probe precision).
-- **Additional lights / fixtures / states** declared in `set.json` (under `extra`, `fixtures`, or `states`) must also have matching `.exr` or `.heic` files in the same folder.
+- **Additional lights / fixtures / states** declared in `set.json` (under `lights`, `fixtures`, or `states`) must also have matching `.exr` or `.heic` files in the same folder. Entries in `fixtures` may map to explicit `"pass"` and `"person"` filenames (for example, a `"sky"` fixture using `"pass": "bg_key.exr"` and `"person": "person_key.exr"`), or omit `"person"` for camera-only background passes that do not light the seat. Every declared `"person"` file must exist in the room folder.
 
 ### Minimal `set.json`
 
