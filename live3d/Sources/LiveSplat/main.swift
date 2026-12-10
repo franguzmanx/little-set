@@ -13,6 +13,7 @@ import MetalSplatter
 import SplatIO
 import simd
 import CoreML
+import LittleSetAccount
 
 let flags = Set(CommandLine.arguments.filter { $0.hasPrefix("--") })
 // --splat <room.lroom>: the same room as Gaussian splats (SplatRoom.swift). Its path is the flag's value, not a positional argument.
@@ -29,7 +30,25 @@ let specifiedSet = args.count > 1 ? URL(fileURLWithPath: args[1]).standardizedFi
 // Finder and the command line can start with different working directories.
 let developmentRooms = [Bundle.main.bundleURL, URL(fileURLWithPath: FileManager.default.currentDirectoryPath)]
     .compactMap { RoomCatalog.developmentPlaces(from: $0) }.first
-let defaultRoomMaker = RoomMakerFactory.makeDefault()
+let defaultRoomMaker: any RoomMaker = {
+    let env = ProcessInfo.processInfo.environment
+    let apiBase = env["LITTLESET_ROOMS_API"].flatMap(URL.init(string:)) ?? AccountConfig.littleSet.baseURL
+    let remote = RemoteRoomMaker.Configuration(
+        apiBase: apiBase,
+        roomsDirectory: RoomCatalog.userRoomsURL,
+        accountState: {
+            await MainActor.run {
+                let account = AppAccount.shared
+                return RemoteRoomAccountState(
+                    plan: account.plan,
+                    signedPlanToken: account.signedPlanToken,
+                    creditsRemaining: nil
+                )
+            }
+        }
+    )
+    return RoomMakerFactory.makeDefault(environment: env, remote: remote)
+}()
 let userRooms = (defaultRoomMaker as? LocalScriptRoomMaker)?.configuration.output ?? RoomCatalog.userRoomsURL
 func discoverInstalledRooms() -> [RoomInfo] {
     RoomCatalog.discover(bundled: bundledRooms, user: UIShot.active ? nil : userRooms, development: developmentRooms, explicit: specifiedSet, packaged: isPackagedApp)

@@ -513,6 +513,9 @@ private struct NoticeCard: View {
         case .person: return "person.crop.rectangle"
         case .photo: return "photo"
         case .wording, .tooLong, .empty: return "text.bubble"
+        case .upgrade: return "sparkles"
+        case .signIn: return "person.crop.circle"
+        case .rateLimit: return "clock"
         default: return "exclamationmark.circle"
         }
     }

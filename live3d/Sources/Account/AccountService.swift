@@ -20,6 +20,8 @@ public final class AccountService {
 
     public private(set) var plan: EffectivePlan = .anonymousFree
     public private(set) var claims: EntitlementClaims?
+    /// The verified signed plan token (JWT) on disk, or nil when signed out or unverified. Never write this to logs.
+    public private(set) var signedPlanToken: String?
     public private(set) var isWorking = false
     public private(set) var message: String?
     public private(set) var isSignedIn = false
@@ -70,10 +72,12 @@ public final class AccountService {
         let couldUseCallCamera = mayUseCallCamera
         isSignedIn = ((try? store.read(Key.credential)) ?? nil) != nil
         claims = nil
+        signedPlanToken = nil
         if let data = (try? store.read(Key.entitlement)) ?? nil,
            let jwt = String(data: data, encoding: .utf8),
            let verified = try? verifier?.verify(jwt) {
             claims = verified
+            if isSignedIn { signedPlanToken = jwt }
         }
         plan = isSignedIn ? PlanResolver.resolve(claims: claims, now: clock()) : .anonymousFree
         if mayUseCallCamera != couldUseCallCamera { onCallCameraChange(mayUseCallCamera) }

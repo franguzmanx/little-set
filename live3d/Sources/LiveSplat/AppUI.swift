@@ -374,6 +374,14 @@ extension Engine: RoomSwitching {}
             openComposer(.create, keepDraft: true)
             draft.photo = nil
             chooseRoomPhoto()
+        case .upgrade:
+            creationNotice = nil
+            guard !readOnly else { return }
+            if let url = AppAccount.shared.accountPageURL { NSWorkspace.shared.open(url) }
+        case .signIn:
+            creationNotice = nil
+            guard !readOnly else { return }
+            SettingsWindow.show(model: self)
         }
     }
 
@@ -448,17 +456,21 @@ extension Engine: RoomSwitching {}
                     result = try await maker.editRoom(sourceRoomURL: source, prompt: prompt, progress: progress)
                 case .create:
                     if let input {
-                        // A photo of the owner's room: first the versions to pick from (pickVariant builds the chosen one).
-                        let manifest = try await makeVariants(photoURL: input, hint: prompt, job: job, progress: progress)
-                        try Task.checkCancellation()
-                        guard credits.pending?.id == job.id else { return }
-                        // The session holds roomgen's cleaned copy now: a raw camera frame or dropped picture is not kept.
-                        if let captured = job.tempPhoto { try? FileManager.default.removeItem(at: captured) }
-                        showVariants(manifest)
-                        creationTask = nil
-                        return
+                        if maker.supportsPhotoVariants {
+                            // A photo of the owner's room: first the versions to pick from (pickVariant builds the chosen one).
+                            let manifest = try await makeVariants(photoURL: input, hint: prompt, job: job, progress: progress)
+                            try Task.checkCancellation()
+                            guard credits.pending?.id == job.id else { return }
+                            // The session holds roomgen's cleaned copy now: a raw camera frame or dropped picture is not kept.
+                            if let captured = job.tempPhoto { try? FileManager.default.removeItem(at: captured) }
+                            showVariants(manifest)
+                            creationTask = nil
+                            return
+                        }
+                        result = try await maker.createRoom(photoURL: input, hint: prompt.isEmpty ? nil : prompt, progress: progress)
+                    } else {
+                        result = try await maker.createRoom(prompt: prompt, progress: progress)
                     }
-                    result = try await maker.createRoom(prompt: prompt, progress: progress)
                 }
                 try Task.checkCancellation()
                 guard try await installCreatedRoom(result, job: job) else { return }

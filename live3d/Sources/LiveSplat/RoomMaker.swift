@@ -39,6 +39,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
     case personInPhoto(String), policyRefused(String), promptTooLong(maxCharacters: Int), emptyPrompt
     case networkUnavailable(String), cancelled, generationFailed(String), noCreditsRemaining, comingSoon
     case photoUnusable(String)
+    case upgradeRequired, signInRequired, rateLimited
 
     var chargesCredit: Bool { false }
     var errorDescription: String? {
@@ -53,6 +54,9 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .noCreditsRemaining: return L10n.t("maker.exhausted")
         case .comingSoon: return L10n.t("maker.soon")
         case .photoUnusable: return L10n.t("maker.photoBad")
+        case .upgradeRequired: return L10n.t("maker.upgrade")
+        case .signInRequired: return L10n.t("maker.signIn")
+        case .rateLimited: return L10n.t("maker.rateLimit")
         }
     }
 
@@ -76,6 +80,8 @@ typealias RoomProgressHandler = @Sendable (RoomCreationProgress) -> Void
 typealias VariantHandler = @Sendable (RoomVariant) -> Void
 
 protocol RoomMaker: Sendable {
+    /// True when "Use a photo" uses the two-step variant picker before building; false for single-job remote photo creation.
+    var supportsPhotoVariants: Bool { get }
     func createRoom(prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult
     func createRoom(photoURL: URL, hint: String?, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult
     func editRoom(sourceRoomURL: URL, prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult
@@ -85,6 +91,10 @@ protocol RoomMaker: Sendable {
     /// Delete a versions session that the owner closed without choosing (it holds a cleaned copy of the photo).
     func discardVariants(sessionDir: String)
     func cancelCurrentJob()
+}
+
+extension RoomMaker {
+    var supportsPhotoVariants: Bool { true }
 }
 
 struct ComingSoonRoomMaker: RoomMaker {
@@ -300,15 +310,21 @@ enum RoomMakerFactory {
     }
 
     static func makeDefault(environment: [String: String] = ProcessInfo.processInfo.environment,
-                            configURL: URL = configFile) -> any RoomMaker {
+                            configURL: URL = configFile,
+                            remote: RemoteRoomMaker.Configuration? = nil) -> any RoomMaker {
         if let path = environment["LITTLESET_ROOMGEN"], !path.isEmpty {
             return LocalScriptRoomMaker(configuration: .init(executable: path, python: environment["LITTLESET_ROOMGEN_PYTHON"],
                                                               rooms_dir: environment["LITTLESET_ROOMGEN_ROOMS_DIR"]))
         }
-        guard let data = try? Data(contentsOf: configURL),
-              let configuration = try? JSONDecoder().decode(RoomGeneratorConfiguration.self, from: data),
-              !configuration.executable.isEmpty else { return ComingSoonRoomMaker() }
-        return LocalScriptRoomMaker(configuration: configuration)
+        if let data = try? Data(contentsOf: configURL),
+           let configuration = try? JSONDecoder().decode(RoomGeneratorConfiguration.self, from: data),
+           !configuration.executable.isEmpty {
+            return LocalScriptRoomMaker(configuration: configuration)
+        }
+        if let remote {
+            return RemoteRoomMaker(configuration: remote)
+        }
+        return ComingSoonRoomMaker()
     }
 }
 
@@ -712,8 +728,8 @@ final class RoomCameraPhoto: @unchecked Sendable {
 /// What the window says after room making stops, or after a rename or delete fails: a short title, one line that says what to do,
 /// and the buttons that do it. A failed creation always says that nothing was charged.
 struct CreationNotice: Equatable {
-    enum Action: String, Equatable { case retry, editDescription, choosePhoto, openLog, dismiss }
-    enum Cause: String, Equatable { case connection, person, photo, wording, tooLong, empty, generator, noCredits, comingSoon, other }
+    enum Action: String, Equatable { case retry, editDescription, choosePhoto, openLog, upgrade, signIn, dismiss }
+    enum Cause: String, Equatable { case connection, person, photo, wording, tooLong, empty, generator, noCredits, upgrade, signIn, rateLimit, comingSoon, other }
 
     let cause: Cause
     let title: String
@@ -746,6 +762,9 @@ struct CreationNotice: Equatable {
         case .emptyPrompt: return make(.empty, "empty", L10n.t("maker.empty"), [.editDescription])
         case .generationFailed: return make(.generator, "generator", L10n.t("maker.failed"), [.retry, .openLog])
         case .noCreditsRemaining: return make(.noCredits, "credits", L10n.t("maker.exhausted"), [])
+        case .upgradeRequired: return make(.upgrade, "upgrade", L10n.t("maker.upgrade"), [.upgrade])
+        case .signInRequired: return make(.signIn, "signIn", L10n.t("maker.signIn"), [.signIn])
+        case .rateLimited: return make(.rateLimit, "rateLimit", L10n.t("maker.rateLimit"), [.retry])
         case .comingSoon: return CreationNotice(cause: .comingSoon, title: L10n.t("maker.soon"), detail: nil, actions: [.dismiss])
         }
     }
