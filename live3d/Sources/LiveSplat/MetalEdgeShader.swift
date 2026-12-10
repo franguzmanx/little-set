@@ -87,8 +87,32 @@ typedef float4 vec4;
 \(SubjectEdge.backlitRim)
 \(SubjectEdge.residualRim)
 \(SubjectEdge.photographicRim(samplerType: "SampledTex"))
-float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, float4 outer, float4 history,
-                float4 traced, float2 pos) {
+float coloredBackdropShadow(float3 p, float3 bg, float a, float solidInterior) {
+    float3 w = float3(0.2126, 0.7152, 0.0722);
+    float bgLum = dot(bg, w);
+    float bgSat = (max(bg.r, max(bg.g, bg.b)) - min(bg.r, min(bg.g, bg.b))) / max(bgLum, 0.08);
+    float isColBg = smoothstep(0.18, 0.38, bgSat);
+    if (isColBg <= 0.001) { return 0.0; }
+    float bgMean = (bg.r + bg.g + bg.b) / 3.0;
+    float pMean = (p.r + p.g + p.b) / 3.0;
+    float3 bgChr = bg - float3(bgMean);
+    float3 pChr = p - float3(pMean);
+    float bgChr2 = dot(bgChr, bgChr);
+    float sLum = pMean / max(bgMean, 0.02);
+    float chrRatio = dot(pChr, bgChr) / max(sLum * bgChr2, 0.00001);
+    float sVec = dot(p, bg) / max(dot(bg, bg), 0.00001);
+    float3 dpBg = (p + 0.025) / (dot(p, w) + 0.025) - (bg + 0.025) / (bgLum + 0.025);
+    float dp2Bg = dot(dpBg, dpBg);
+    return isColBg
+        * smoothstep(0.90, 0.99, chrRatio)
+        * (1.0 - smoothstep(0.05, 0.14, dp2Bg))
+        * smoothstep(0.42, 0.56, sVec)
+        * (1.0 - smoothstep(1.04, 1.18, sVec))
+        * (1.0 - solidInterior)
+        * (1.0 - smoothstep(0.90, 0.96, a));
+}
+float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, float4 outer,
+                float4 wideOuter, float4 history, float4 traced, float2 pos) {
     float4 native = at(alpha, pos), p = at(photo, pos);
     float a = clamp(native.r, 0.0, 1.0);
     // Pixels well inside Vision's opaque mask (>=3 px from the silhouette) must never
@@ -139,7 +163,10 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
             }
         }
     }
-    float3 old = outer.rgb / max(outer.a, 0.001), own = inner.rgb / max(inner.a, 0.001);
+    float tightMin = min(inner.a, outer.a);
+    float wideZone = (1.0 - smoothstep(0.015, 0.065, tightMin)) * (1.0 - solidInterior) * smoothstep(0.02, 0.10, a);
+    float4 effOuter = mix(outer, wideOuter, max(1.0 - smoothstep(0.015, 0.065, outer.a), wideZone) * (1.0 - solidInterior));
+    float3 old = effOuter.rgb / max(effOuter.a, 0.001), own = inner.rgb / max(inner.a, 0.001);
     float3 w = float3(0.2126, 0.7152, 0.0722);
     float3 dp = (p.rgb + 0.025) / (dot(p.rgb, w) + 0.025) - (old + 0.025) / (dot(old, w) + 0.025);
     float chroma = smoothstep(0.012, 0.10, dot(dp, dp));
@@ -148,8 +175,9 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
     float projection = dot(p.rgb - old, axis) / max(contrast, 0.0001);
     float fit = clamp(projection, 0.0, 1.0);
     float3 residual = p.rgb - mix(old, own, fit);
+    float resSq = dot(residual, residual);
     float confidence =
-        smoothstep(0.002, 0.026, contrast) * (1.0 - smoothstep(0.002, 0.025, dot(residual, residual)));
+        smoothstep(0.002, 0.026, contrast) * (1.0 - smoothstep(0.002, 0.025, resSq));
     // Hair can be darker than the local inner average. On the foreground
     // side of the colour line, let the native coverage protect that strand
     // even when erosion has pulled the compositing matte past it.
@@ -178,6 +206,42 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
         * smoothstep(0.02, 0.12, inner.a)
         * smoothstep(0.14, 0.38, native.r);
     inferred = max(inferred, minimum * exterior);
+    // In wide fast-motion semi-alpha zones where tight seeds decay to zero,
+    // use wide-reach backdrop samples to cap inflated coverage without ghost
+    // foreground stencils or over-subtracting solid high-chroma fingertips.
+    // Verified pixel-exact temporal history takes priority over spatial widening.
+    float hasHist = smoothstep(0.51, 0.72, history.a);
+    float wideTrust = wideZone * smoothstep(0.008, 0.040, effOuter.a) * (1.0 - hasHist);
+    float dp2 = dot(dp, dp);
+    float wideShad = coloredBackdropShadow(p.rgb, old, a, solidInterior);
+    float sVecOld = dot(p.rgb, old) / max(dot(old, old), 0.00001);
+    float farFromOwn = mix(1.0, smoothstep(0.004, 0.016, dot(p.rgb - own, p.rgb - own)), smoothstep(0.02, 0.10, inner.a));
+    float neutralShad = (1.0 - smoothstep(0.001, 0.006, dp2))
+        * smoothstep(0.45, 0.60, sVecOld)
+        * (1.0 - smoothstep(1.04, 1.18, sVecOld))
+        * farFromOwn
+        * (1.0 - solidInterior)
+        * (1.0 - smoothstep(0.90, 0.97, a));
+    float effShad = max(wideShad, neutralShad);
+    float effMin = minimum * (1.0 - effShad);
+    float strictConf = smoothstep(0.004, 0.028, contrast)
+        * (1.0 - smoothstep(0.001, 0.015, resSq))
+        * smoothstep(0.02, 0.10, inner.a);
+    float solidChroma = smoothstep(0.05, 0.18, dp2);
+    float ownMatch = (1.0 - smoothstep(0.002, 0.007, dot(p.rgb - own, p.rgb - own)))
+        * smoothstep(0.02, 0.08, inner.a)
+        * smoothstep(0.55, 0.85, a);
+    float chromaBoost = 0.65 * smoothstep(0.03, 0.14, effMin) * smoothstep(0.004, 0.020, dp2);
+    float softMin = min(a, max(clamp(effMin * (1.0 + chromaBoost), 0.0, 1.0),
+                               max(solidChroma, ownMatch) * a * (1.0 - effShad)));
+    float wideCov = min(a, max(softMin, mix(softMin, fit, strictConf * (1.0 - effShad))));
+    float colShadEdge = wideShad * smoothstep(0.008, 0.040, effOuter.a) * (1.0 - hasHist);
+    float wideOverest = max(wideTrust * smoothstep(0.06, 0.18, a - wideCov), colShadEdge);
+    float wideUnmix = wideZone * smoothstep(0.008, 0.040, effOuter.a)
+        * (1.0 - max(solidChroma, ownMatch))
+        * (1.0 - solidInterior)
+        * (1.0 - smoothstep(0.86, 0.96, a));
+    inferred = mix(inferred, max(wideCov * (1.0 - colShadEdge), protectOpaque * a), wideOverest);
     float3 premul = clamp(p.rgb - old * (1.0 - inferred), float3(0.0), float3(inferred));
     float3 replaced = room.rgb * (1.0 - inferred) + premul;
     // The native mask can label a strip of the old wall as fully opaque.
@@ -187,10 +251,12 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
     band *= 1.0 - smoothstep(0.80, 0.98, native.r) * smoothstep(0.55, 0.92, fit);
     band *= (1.0 - solidInterior);
     band = max(band, exterior * smoothstep(0.05, 0.30, minimum - a));
+    band = max(band, max(wideOverest, wideUnmix));
     // The old wall can have a dark stripe next to a pale stripe. A change
     // in brightness alone is weak foreground evidence in a low-confidence matte.
     float support = max(smoothstep(0.15, 0.70, a), chroma);
-    float weight = mix(1.0, support, smoothstep(0.008, 0.055, outer.a));
+    float wideAct = max(wideOverest, wideUnmix);
+    float weight = mix(1.0, support, smoothstep(0.008, 0.055, max(outer.a, wideAct)));
     float opacity = weight * mix(a, inferred, band);
     float3 c = mix(room.rgb, mix(normal, replaced, band), weight);
     // Replacing a brighter wall by a darker one cannot make a mixed
@@ -199,7 +265,7 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
     // A dark line in the old wall also satisfies this bound. Require
     // foreground colour or enough native coverage before applying it.
     float trust = smoothstep(0.035, 0.12, roomChange) * max(chroma, smoothstep(0.12, 0.45, a)) *
-                  smoothstep(0.012, 0.055, outer.a);
+                  smoothstep(0.012, 0.055, max(outer.a, wideAct));
     // The camera can bound a mixed hair pixel only where the presenter mask has coverage.
     trust *= smoothstep(0.0, 0.10, a);
     float3 bound = p.rgb + max(room.rgb - old, float3(0.0)) * (1.0 - minimum);
@@ -208,10 +274,9 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
     // background B. On a verified observation replace just that contribution.
     if (history.a > 0.51 && a > 0.0 && a < 0.995) {
         float3 b = history.rgb / history.a;
-        float3 bound =
-            max((b - p.rgb) / max(b, float3(0.00001)), (p.rgb - b) / max(1.0 - b, float3(0.00001)));
-        float lower = clamp(max(max(bound.r, bound.g), bound.b), 0.0, 1.0);
-        float3 target = clamp(p.rgb + min(1.0 - lower, 1.0 - a) * (room.rgb - b), float3(0.0), max(p.rgb, room.rgb) + 0.02);
+        float3 hBound =
+            max((b - p.rgb - 0.008) / max(b, float3(0.05)), (p.rgb - b - 0.008) / max(1.0 - b, float3(0.05)));
+        float lower = clamp(max(max(hBound.r, hBound.g), hBound.b), 0.0, 1.0);
         // Smooth camera sample slightly before comparing to recorded empty background so low-light
         // sensor noise never creates salt-and-pepper speckles on static background leaks.
         float3 pSmooth = (p.rgb * 2.0
@@ -223,11 +288,47 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
                              step(float3(0.0031308), b));
         float3 delta = 255.0 * abs(camCode - oldCode);
         float delta_max = max(max(delta.r, delta.g), delta.b);
-        float empty = (1.0 - smoothstep(6.0, 14.0, delta_max)) * (1.0 - smoothstep(0.15, 0.40, a));
+        float hWeight = smoothstep(0.51, 0.72, history.a);
+        float3 hAxis = own - b;
+        float hContrast = dot(hAxis, hAxis);
+        float hFit = clamp(dot(p.rgb - b, hAxis) / max(hContrast, 0.0001), 0.0, 1.0);
+        float3 hRes = p.rgb - mix(b, own, hFit);
+        float hConf = smoothstep(0.004, 0.028, hContrast)
+            * (1.0 - smoothstep(0.001, 0.015, dot(hRes, hRes)))
+            * smoothstep(0.02, 0.10, inner.a);
+        float hShad = coloredBackdropShadow(pSmooth, b, a, solidInterior);
+        float3 dpH = (p.rgb + 0.025) / (dot(p.rgb, w) + 0.025) - (b + 0.025) / (dot(b, w) + 0.025);
+        float dpH2 = dot(dpH, dpH);
+        float sVecH = dot(pSmooth, b) / max(dot(b, b), 0.00001);
+        float hNeutralShad = (1.0 - smoothstep(0.001, 0.006, dpH2))
+            * smoothstep(0.45, 0.60, sVecH)
+            * (1.0 - smoothstep(1.04, 1.18, sVecH))
+            * farFromOwn
+            * (1.0 - solidInterior)
+            * (1.0 - smoothstep(0.90, 0.97, a));
+        float hEffShad = max(hShad, hNeutralShad);
+        float effLower = lower * (1.0 - hEffShad);
+        float hSolidChroma = smoothstep(0.05, 0.18, dpH2);
+        float hChromaBoost = 0.65 * smoothstep(0.03, 0.14, effLower) * smoothstep(0.004, 0.020, dpH2);
+        float hSoftMin = min(a, max(clamp(effLower * (1.0 + hChromaBoost), 0.0, 1.0),
+                                    hSolidChroma * a * (1.0 - hEffShad)));
+        float hCov = min(a, max(hSoftMin, mix(hSoftMin, hFit, hConf * (1.0 - hEffShad))));
+        float3 hPremul = clamp(p.rgb - b * (1.0 - hCov), float3(0.0), float3(hCov));
+        float3 hTarget = room.rgb * (1.0 - hCov) + hPremul;
+        float3 occTarget = p.rgb + (room.rgb - b) * min(1.0 - lower, 1.0 - a);
+        float empty = max((1.0 - smoothstep(6.0, 14.0, delta_max)) * (1.0 - solidInterior) * (1.0 - smoothstep(0.92, 0.97, a)),
+                          hEffShad);
+        float overest = smoothstep(0.08, 0.20, a - hCov) * (1.0 - solidInterior);
         float occupied = smoothstep(32.0, 64.0, delta_max) * smoothstep(0.18, 0.50, a) * smoothstep(0.02, 0.12, inner.a);
-        float mixed = smoothstep(0.0, 0.055, a) * (1.0 - smoothstep(0.94, 0.995, a));
-        opacity += mixed * (occupied * (max(lower, a) - opacity) - empty * opacity);
-        c += mixed * (occupied * (target - c) + empty * (room.rgb - c));
+        float hUnmix = max(overest, wideZone * smoothstep(6.0, 16.0, delta_max) * (1.0 - max(hSolidChroma, ownMatch)) * (1.0 - solidInterior) * (1.0 - smoothstep(0.86, 0.96, a))) * (1.0 - smoothstep(0.02, 0.10, hCov - opacity));
+        float mixed = hWeight * smoothstep(0.0, 0.055, a) * (1.0 - smoothstep(0.94, 0.995, a));
+        float occMix = mixed * occupied * (1.0 - overest);
+        opacity = mix(opacity, max(lower, a), occMix);
+        c = mix(c, occTarget, occMix);
+        opacity = mix(opacity, hCov, mixed * hUnmix);
+        c = mix(c, hTarget, mixed * hUnmix);
+        opacity *= 1.0 - mixed * empty;
+        c = mix(c, room.rgb, mixed * empty);
     }
     // A weak residual is already fading with the native matte. Erasing
     // it outright can put a one-frame step at the end of that fade.
@@ -469,6 +570,47 @@ kernel void blurSeed(Tex a [[texture(9)]], Tex b [[texture(10)]],
     oa.write(i, h);
     ob.write(o, h);
 }
+float4 widenSeed(Tex seed, float2 coord, float4 base, float3 targetRgb) {
+    float3 accRgb = float3(0.0f);
+    float accW = 0.0f;
+    float accA = base.a;
+    if (base.a > 0.005f) {
+        float3 bRgb = base.rgb / base.a;
+        float3 db = bRgb - targetRgb;
+        float bPurity = smoothstep(0.20f, 0.65f, base.a);
+        float bw = base.a * mix(0.001f, exp(-dot(db, db) / 0.0030f) + 0.001f, bPurity);
+        accRgb += bRgb * bw;
+        accW += bw;
+    }
+    const float2 dirs[8] = {
+        float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f),
+        float2(0.70710678f, 0.70710678f), float2(-0.70710678f, 0.70710678f),
+        float2(0.70710678f, -0.70710678f), float2(-0.70710678f, -0.70710678f)
+    };
+    const float radii[4] = { 6.0f, 14.0f, 26.0f, 40.0f };
+    for (int ri = 0; ri < 4; ri++) {
+        float r = radii[ri];
+        float distW = 1.0f / (1.0f + 0.06f * r);
+        float ringA = 0.0f;
+        for (int di = 0; di < 8; di++) {
+            float4 s = seed.sample(border, coord + dirs[di] * r);
+            if (s.a > 0.005f) {
+                float3 sRgb = s.rgb / s.a;
+                float3 ds = sRgb - targetRgb;
+                float purity = smoothstep(0.20f, 0.65f, s.a);
+                float colorW = mix(0.001f, exp(-dot(ds, ds) / 0.0030f) + 0.001f, purity);
+                float sw = distW * (s.a * 0.125f) * colorW;
+                accRgb += sRgb * sw;
+                accW += sw;
+                ringA += s.a;
+            }
+        }
+        accA += distW * (ringA * 0.125f);
+    }
+    if (accW <= 1e-9f) return base;
+    float outA = clamp(accA, 0.0f, 1.0f);
+    return float4((accRgb / accW) * outA, outA);
+}
 kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
                   Tex inner [[texture(3)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
                   constant float4 *params [[buffer(9)]], Tex outer [[texture(4)]],
@@ -483,7 +625,8 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     SampledTex photoS = makePhoto(photo);
     SampledTex alphaS = makeMask(alpha, photo, maskParams);
     float2 q = float2(p) + 0.5;
-    if (at(alphaS, q).r == 0) {
+    float nativeA = at(alphaS, q).r;
+    if (nativeA == 0) {
         output.write(float4(0.0f), p);
         return;
     }
@@ -499,8 +642,13 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     float2 placed = clamp(q * placement.xy + placement.zw, float2(.5),
                           float2(room.get_width(),room.get_height()) - .5);
     float2 seedCoord = q * float2(inner.get_width(), inner.get_height()) / float2(photo.get_width(), photo.get_height());
+    float4 inSample = inner.sample(border, seedCoord);
+    float4 outSample = outer.sample(border, seedCoord);
+    float4 wideOut = (nativeA > 0.01f && nativeA < 0.985f && min(inSample.a, outSample.a) < 0.065f)
+        ? widenSeed(outer, seedCoord, outSample, at(photoS, q).rgb)
+        : outSample;
     output.write(boundary(roomPixel(room, prior, grain, placed, params), photoS, alphaS,
-                          inner.sample(border, seedCoord), outer.sample(border, seedCoord),
+                          inSample, outSample, wideOut,
                           at(history, q), traced, q), p);
 }
 kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],

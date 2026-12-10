@@ -265,10 +265,74 @@ final class SubjectEdge {
     \(backlitRim)
     \(residualRim)
     \(photographicRim(samplerType: "sampler"))
-    kernel vec4 boundary(__sample room, sampler photo, sampler alpha, __sample inner, __sample outer, __sample history, __sample traced, vec2 size) {
+    float coloredBackdropShadow(vec3 p, vec3 bg, float a, float solidInterior) {
+        vec3 w = vec3(0.2126, 0.7152, 0.0722);
+        float bgLum = dot(bg, w);
+        float bgSat = (max(bg.r, max(bg.g, bg.b)) - min(bg.r, min(bg.g, bg.b))) / max(bgLum, 0.08);
+        float isColBg = smoothstep(0.18, 0.38, bgSat);
+        if (isColBg <= 0.001) { return 0.0; }
+        float bgMean = (bg.r + bg.g + bg.b) / 3.0;
+        float pMean = (p.r + p.g + p.b) / 3.0;
+        vec3 bgChr = bg - vec3(bgMean);
+        vec3 pChr = p - vec3(pMean);
+        float bgChr2 = dot(bgChr, bgChr);
+        float sLum = pMean / max(bgMean, 0.02);
+        float chrRatio = dot(pChr, bgChr) / max(sLum * bgChr2, 0.00001);
+        float sVec = dot(p, bg) / max(dot(bg, bg), 0.00001);
+        vec3 dpBg = (p + vec3(0.025)) / (dot(p, w) + 0.025) - (bg + vec3(0.025)) / (bgLum + 0.025);
+        float dp2Bg = dot(dpBg, dpBg);
+        return isColBg
+            * smoothstep(0.90, 0.99, chrRatio)
+            * (1.0 - smoothstep(0.05, 0.14, dp2Bg))
+            * smoothstep(0.42, 0.56, sVec)
+            * (1.0 - smoothstep(1.04, 1.18, sVec))
+            * (1.0 - solidInterior)
+            * (1.0 - smoothstep(0.90, 0.96, a));
+    }
+    vec4 widenSeed(sampler img, vec2 pos, vec2 stepPx, vec4 base, vec3 targetRgb) {
+        vec3 accRgb = vec3(0.0);
+        float accW = 0.0;
+        float accA = base.a;
+        if (base.a > 0.005) {
+            vec3 bRgb = base.rgb / base.a;
+            vec3 db = bRgb - targetRgb;
+            float bPurity = smoothstep(0.20, 0.65, base.a);
+            float bw = base.a * mix(0.001, exp(-dot(db, db) / 0.0030) + 0.001, bPurity);
+            accRgb += bRgb * bw;
+            accW += bw;
+        }
+        for (int ring = 0; ring < 4; ring++) {
+            float r = (ring == 0) ? 6.0 : ((ring == 1) ? 14.0 : ((ring == 2) ? 26.0 : 40.0));
+            float distW = 1.0 / (1.0 + 0.06 * r);
+            vec2 d = stepPx * r;
+            float ringA = 0.0;
+            for (int k = 0; k < 8; k++) {
+                float angle = float(k) * 0.78539816;
+                vec2 off = vec2(cos(angle) * d.x, sin(angle) * d.y);
+                vec4 s = sample(img, samplerTransform(img, pos + off));
+                if (s.a > 0.005) {
+                    vec3 c = s.rgb / s.a;
+                    vec3 df = c - targetRgb;
+                    float purity = smoothstep(0.20, 0.65, s.a);
+                    float colorW = mix(0.001, exp(-dot(df, df) / 0.0030) + 0.001, purity);
+                    float w = distW * (s.a * 0.125) * colorW;
+                    accRgb += c * w;
+                    accW += w;
+                    ringA += s.a;
+                }
+            }
+            accA += distW * (ringA * 0.125);
+        }
+        if (accW <= 0.000000001) { return base; }
+        float outA = clamp(accA, 0.0, 1.0);
+        return vec4((accRgb / accW) * outA, outA);
+    }
+    kernel vec4 boundary(__sample room, sampler photo, sampler alpha, sampler innerTex, sampler outerTex, __sample history, __sample traced, vec2 size, vec2 seedStep) {
         vec2 pos=destCoord();
         vec4 native=sample(alpha,samplerCoord(alpha));
         vec4 p=sample(photo,samplerCoord(photo));
+        vec4 inner=sample(innerTex,samplerCoord(innerTex));
+        vec4 outer=sample(outerTex,samplerCoord(outerTex));
         float a = clamp(native.r,0.0,1.0);
         // Pixels well inside Vision's opaque mask (>=3 px from the silhouette) must never
         // be turned semi-transparent when backlit specular highlights resemble the bright window.
@@ -315,7 +379,11 @@ final class SubjectEdge {
                 }
             }
         }
-        vec3 old = outer.rgb/max(outer.a,0.001), own = inner.rgb/max(inner.a,0.001);
+        float tightMin = min(inner.a, outer.a);
+        float wideZone = (1.0 - smoothstep(0.015, 0.065, tightMin)) * (1.0 - solidInterior) * smoothstep(0.02, 0.10, a);
+        vec4 wideOuter = (a > 0.01 && a < 0.985 && tightMin < 0.065) ? widenSeed(outerTex, pos, seedStep, outer, p.rgb) : outer;
+        vec4 effOuter = mix(outer, wideOuter, max(1.0 - smoothstep(0.015, 0.065, outer.a), wideZone) * (1.0 - solidInterior));
+        vec3 old = effOuter.rgb/max(effOuter.a,0.001), own = inner.rgb/max(inner.a,0.001);
         vec3 w = vec3(0.2126,0.7152,0.0722);
         vec3 dp = (p.rgb + vec3(0.025)) / (dot(p.rgb,w) + 0.025) - (old + vec3(0.025)) / (dot(old,w) + 0.025);
         float chroma = smoothstep(0.012,0.10,dot(dp,dp));
@@ -324,7 +392,8 @@ final class SubjectEdge {
         float projection = dot(p.rgb-old,axis)/max(contrast,0.0001);
         float fit = clamp(projection,0.0,1.0);
         vec3 residual = p.rgb-mix(old,own,fit);
-        float confidence = smoothstep(0.002,0.026,contrast) * (1.0-smoothstep(0.002,0.025,dot(residual,residual)));
+        float resSq = dot(residual,residual);
+        float confidence = smoothstep(0.002,0.026,contrast) * (1.0-smoothstep(0.002,0.025,resSq));
         // Hair can be darker than the local inner average. On the foreground
         // side of the colour line, let the native coverage protect that strand
         // even when erosion has pulled the compositing matte past it.
@@ -350,6 +419,42 @@ final class SubjectEdge {
             * (1.0-max(darkMullion,traced.r));
         float exterior = smoothstep(0.008,0.045,outer.a)*smoothstep(0.02,0.12,inner.a)*smoothstep(0.14,0.38,native.r);
         inferred = max(inferred,minimum*exterior);
+        // In wide fast-motion semi-alpha zones where tight seeds decay to zero,
+        // use wide-reach backdrop samples to cap inflated coverage without ghost
+        // foreground stencils or over-subtracting solid high-chroma fingertips.
+        // Verified pixel-exact temporal history takes priority over spatial widening.
+        float hasHist = smoothstep(0.51, 0.72, history.a);
+        float wideTrust = wideZone * smoothstep(0.008,0.040,effOuter.a) * (1.0 - hasHist);
+        float dp2 = dot(dp, dp);
+        float wideShad = coloredBackdropShadow(p.rgb, old, a, solidInterior);
+        float sVecOld = dot(p.rgb, old) / max(dot(old, old), 0.00001);
+        float farFromOwn = mix(1.0, smoothstep(0.004, 0.016, dot(p.rgb - own, p.rgb - own)), smoothstep(0.02, 0.10, inner.a));
+        float neutralShad = (1.0 - smoothstep(0.001, 0.006, dp2))
+            * smoothstep(0.45, 0.60, sVecOld)
+            * (1.0 - smoothstep(1.04, 1.18, sVecOld))
+            * farFromOwn
+            * (1.0 - solidInterior)
+            * (1.0 - smoothstep(0.90, 0.97, a));
+        float effShad = max(wideShad, neutralShad);
+        float effMin = minimum * (1.0 - effShad);
+        float strictConf = smoothstep(0.004,0.028,contrast)
+            * (1.0-smoothstep(0.001,0.015,resSq))
+            * smoothstep(0.02,0.10,inner.a);
+        float solidChroma = smoothstep(0.05,0.18,dp2);
+        float ownMatch = (1.0 - smoothstep(0.002, 0.007, dot(p.rgb - own, p.rgb - own)))
+            * smoothstep(0.02, 0.08, inner.a)
+            * smoothstep(0.55, 0.85, a);
+        float chromaBoost = 0.65 * smoothstep(0.03,0.14,effMin) * smoothstep(0.004,0.020,dp2);
+        float softMin = min(a, max(clamp(effMin * (1.0 + chromaBoost), 0.0, 1.0),
+                                   max(solidChroma, ownMatch) * a * (1.0 - effShad)));
+        float wideCov = min(a, max(softMin, mix(softMin, fit, strictConf * (1.0 - effShad))));
+        float colShadEdge = wideShad * smoothstep(0.008, 0.040, effOuter.a) * (1.0 - hasHist);
+        float wideOverest = max(wideTrust * smoothstep(0.06, 0.18, a - wideCov), colShadEdge);
+        float wideUnmix = wideZone * smoothstep(0.008, 0.040, effOuter.a)
+            * (1.0 - max(solidChroma, ownMatch))
+            * (1.0 - solidInterior)
+            * (1.0 - smoothstep(0.86, 0.96, a));
+        inferred = mix(inferred, max(wideCov * (1.0 - colShadEdge), protectOpaque*a), wideOverest);
         vec3 premul = clamp(p.rgb-old*(1.0-inferred),vec3(0.0),vec3(inferred));
         vec3 replaced = room.rgb*(1.0-inferred)+premul;
         // The native mask can label a strip of the old wall as fully opaque.
@@ -359,10 +464,12 @@ final class SubjectEdge {
         band *= 1.0-smoothstep(0.80,0.98,native.r)*smoothstep(0.55,0.92,fit);
         band *= (1.0-solidInterior);
         band = max(band,exterior*smoothstep(0.05,0.30,minimum-a));
+        band = max(band,max(wideOverest,wideUnmix));
         // The old wall can have a dark stripe next to a pale stripe. A change
         // in brightness alone is weak foreground evidence in a low-confidence matte.
         float support = max(smoothstep(0.15,0.70,a),chroma);
-        float weight = mix(1.0,support,smoothstep(0.008,0.055,outer.a));
+        float wideAct = max(wideOverest,wideUnmix);
+        float weight = mix(1.0,support,smoothstep(0.008,0.055,max(outer.a,wideAct)));
         float coverage = weight * mix(a,inferred,band);
         vec3 c = mix(room.rgb,mix(normal,replaced,band),weight);
         // Replacing a brighter wall by a darker one cannot make a mixed
@@ -370,7 +477,7 @@ final class SubjectEdge {
         float roomChange = dot(old-room.rgb,w);
         // A dark line in the old wall also satisfies this bound. Require
         // foreground colour or enough native coverage before applying it.
-        float trust = smoothstep(0.035,0.12,roomChange) * max(chroma,smoothstep(0.12,0.45,a)) * smoothstep(0.012,0.055,outer.a);
+        float trust = smoothstep(0.035,0.12,roomChange) * max(chroma,smoothstep(0.12,0.45,a)) * smoothstep(0.012,0.055,max(outer.a,wideAct));
         // The camera can bound a mixed hair pixel only where the presenter mask has coverage.
         trust *= smoothstep(0.0,0.10,a);
         vec3 bound = p.rgb + max(room.rgb-old,vec3(0.0))*(1.0-minimum);
@@ -379,9 +486,8 @@ final class SubjectEdge {
         // background B. On a verified observation replace just that contribution.
         if (history.a > 0.51 && a > 0.0 && a < 0.995) {
             vec3 b = history.rgb/history.a;
-            vec3 bound = max((b-p.rgb)/max(b,vec3(0.00001)),(p.rgb-b)/max(1.0-b,vec3(0.00001)));
-            float lower = clamp(max(max(bound.r,bound.g),bound.b),0.0,1.0);
-            vec3 target = clamp(p.rgb + min(1.0-lower,1.0-a)*(room.rgb-b), vec3(0.0), max(p.rgb, room.rgb) + vec3(0.02));
+            vec3 hBound = max((b-p.rgb-0.008)/max(b,vec3(0.05)),(p.rgb-b-0.008)/max(1.0-b,vec3(0.05)));
+            float lower = clamp(max(max(hBound.r,hBound.g),hBound.b),0.0,1.0);
             vec3 pSmooth = (p.rgb*2.0
                 + rgbAt(photo,pos+vec2(1.5,0.0)) + rgbAt(photo,pos-vec2(1.5,0.0))
                 + rgbAt(photo,pos+vec2(0.0,1.5)) + rgbAt(photo,pos-vec2(0.0,1.5)))/6.0;
@@ -389,11 +495,47 @@ final class SubjectEdge {
             vec3 oldCode = mix(12.92*b,1.055*pow(max(b,vec3(0.0)),vec3(0.416667))-0.055,step(vec3(0.0031308),b));
             vec3 delta = 255.0*abs(camCode-oldCode);
             float error = max(max(delta.r,delta.g),delta.b);
-            float empty = (1.0-smoothstep(6.0,14.0,error))*(1.0-smoothstep(0.15,0.40,a));
+            float hWeight = smoothstep(0.51, 0.72, history.a);
+            vec3 hAxis = own - b;
+            float hContrast = dot(hAxis, hAxis);
+            float hFit = clamp(dot(p.rgb - b, hAxis) / max(hContrast, 0.0001), 0.0, 1.0);
+            vec3 hRes = p.rgb - mix(b, own, hFit);
+            float hConf = smoothstep(0.004, 0.028, hContrast)
+                * (1.0 - smoothstep(0.001, 0.015, dot(hRes, hRes)))
+                * smoothstep(0.02, 0.10, inner.a);
+            float hShad = coloredBackdropShadow(pSmooth, b, a, solidInterior);
+            vec3 dpH = (p.rgb + vec3(0.025)) / (dot(p.rgb, w) + 0.025) - (b + vec3(0.025)) / (dot(b, w) + 0.025);
+            float dpH2 = dot(dpH, dpH);
+            float sVecH = dot(pSmooth, b) / max(dot(b, b), 0.00001);
+            float hNeutralShad = (1.0 - smoothstep(0.001, 0.006, dpH2))
+                * smoothstep(0.45, 0.60, sVecH)
+                * (1.0 - smoothstep(1.04, 1.18, sVecH))
+                * farFromOwn
+                * (1.0 - solidInterior)
+                * (1.0 - smoothstep(0.90, 0.97, a));
+            float hEffShad = max(hShad, hNeutralShad);
+            float effLower = lower * (1.0 - hEffShad);
+            float hSolidChroma = smoothstep(0.05, 0.18, dpH2);
+            float hChromaBoost = 0.65 * smoothstep(0.03, 0.14, effLower) * smoothstep(0.004, 0.020, dpH2);
+            float hSoftMin = min(a, max(clamp(effLower * (1.0 + hChromaBoost), 0.0, 1.0),
+                                        hSolidChroma * a * (1.0 - hEffShad)));
+            float hCov = min(a, max(hSoftMin, mix(hSoftMin, hFit, hConf * (1.0 - hEffShad))));
+            vec3 hPremul = clamp(p.rgb - b * (1.0 - hCov), vec3(0.0), vec3(hCov));
+            vec3 hTarget = room.rgb * (1.0 - hCov) + hPremul;
+            vec3 occTarget = p.rgb + (room.rgb - b) * min(1.0 - lower, 1.0 - a);
+            float empty = max((1.0-smoothstep(6.0,14.0,error))*(1.0-solidInterior)*(1.0-smoothstep(0.92,0.97,a)),
+                              hEffShad);
+            float overest = smoothstep(0.08,0.20,a-hCov)*(1.0-solidInterior);
             float occupied = smoothstep(32.0,64.0,error)*smoothstep(0.18,0.50,a)*smoothstep(0.02,0.12,inner.a);
-            float mixed = smoothstep(0.0,0.055,a)*(1.0-smoothstep(0.94,0.995,a));
-            coverage += mixed*(occupied*(max(lower,a)-coverage)-empty*coverage);
-            c += mixed*(occupied*(target-c)+empty*(room.rgb-c));
+            float hUnmix = max(overest, wideZone*smoothstep(6.0,16.0,error)*(1.0-max(hSolidChroma,ownMatch))*(1.0-solidInterior)*(1.0-smoothstep(0.86,0.96,a))) * (1.0 - smoothstep(0.02, 0.10, hCov - coverage));
+            float mixed = hWeight*smoothstep(0.0,0.055,a)*(1.0-smoothstep(0.94,0.995,a));
+            float occMix = mixed * occupied * (1.0 - overest);
+            coverage = mix(coverage, max(lower, a), occMix);
+            c = mix(c, occTarget, occMix);
+            coverage = mix(coverage, hCov, mixed * hUnmix);
+            c = mix(c, hTarget, mixed * hUnmix);
+            coverage *= 1.0 - mixed * empty;
+            c = mix(c, room.rgb, mixed * empty);
         }
         // A weak residual is already fading with the native matte. Erasing
         // it outright can put a one-frame step at the end of that fade.
@@ -476,7 +618,24 @@ final class SubjectEdge {
               let traced = Self.trace?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-52,dy:-52) },arguments:[lines]) else { return nil }
         if useMetal && hasOwnership { metalInputs?.preparedSeeds = (inside,outside) }
         let behind = room.clampedToExtent().transformed(by: placement.inverted())
-        guard let subject = Self.extractSubject?.apply(extent:ext,roiCallback:{ i,r in (i==1 || i==2) ? r.insetBy(dx:-23,dy:-23) : r },arguments:[behind,person,native,inside,outside,past,traced,CIVector(x:ext.width,y:ext.height)]) else { return nil }
+        let seedStepX = 2.0 / max(abs(cameraToMatte.a), 0.01)
+        let seedStepY = 2.0 / max(abs(cameraToMatte.d), 0.01)
+        let seedPad = max(40.0 * max(seedStepX, seedStepY), 84.0)
+        guard let subject = Self.extractSubject?.apply(
+            extent: ext,
+            roiCallback: { i, r in
+                if i == 1 || i == 2 { return r.insetBy(dx: -23, dy: -23) }
+                if i == 4 { return r.insetBy(dx: -seedPad, dy: -seedPad) }
+                return r
+            },
+            arguments: [
+                behind, person, native,
+                inside.clampedToExtent(), outside.clampedToExtent(),
+                past, traced,
+                CIVector(x: ext.width, y: ext.height),
+                CIVector(x: seedStepX, y: seedStepY)
+            ]
+        ) else { return nil }
         let placed = subject.clampedToExtent().transformed(by:placement).cropped(to:room.extent)
         return foreground.composited(over:placed.composited(over:room)).cropped(to:room.extent)
     }

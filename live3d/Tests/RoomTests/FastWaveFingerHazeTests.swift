@@ -1,0 +1,544 @@
+import CoreImage
+import Metal
+import XCTest
+@testable import LiveSplat
+
+final class FastWaveFingerHazeTests: XCTestCase {
+    private func renderComposite(
+        edge: SubjectEdge,
+        room: CIImage,
+        person: CIImage,
+        mask: CIImage,
+        frame: Int,
+        useMetal: Bool,
+        metalOutput: MetalRoomOutput? = nil,
+        explicitHistory: CIImage? = nil
+    ) throws -> [Float] {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.linearSRGB))
+        let extent = person.extent
+        let w = Int(extent.width), h = Int(extent.height)
+        var result = try XCTUnwrap(edge.compose(
+            room: room,
+            person: person,
+            native: mask,
+            foreground: CIImage(color: .clear).cropped(to: extent),
+            frame: frame,
+            pose: .zero,
+            cameraToMatte: .identity,
+            hasOwnership: false,
+            useMetal: useMetal
+        ))
+        if useMetal {
+            let output = try XCTUnwrap(metalOutput ?? MetalRoomOutput(width: w, height: h))
+            let buffer = try XCTUnwrap(BufPool(w, h, kCVPixelFormatType_32BGRA).make())
+            let complete = expectation(description: "Metal boundary frame \(frame)")
+            var inputs = try XCTUnwrap(edge.metalInputs)
+            if let explicitHistory {
+                var patched = BoundaryInputs(
+                    placement: inputs.placement,
+                    room: inputs.room,
+                    person: inputs.person,
+                    mask: inputs.mask,
+                    foreground: inputs.foreground,
+                    history: explicitHistory
+                )
+                patched.historyEmpty = false
+                patched.seedScale = inputs.seedScale
+                inputs = patched
+            }
+            XCTAssertTrue(output.submit(inputs, into: buffer) { ok, _ in
+                XCTAssertTrue(ok)
+                complete.fulfill()
+            })
+            wait(for: [complete], timeout: 5)
+            let display = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            result = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: display])
+        }
+        let context = CIContext(options: [.workingColorSpace: space])
+        var pixels = [Float](repeating: 0, count: w * h * 4)
+        context.render(result, toBitmap: &pixels, rowBytes: w * 16, bounds: extent,
+                       format: .RGBAf, colorSpace: space)
+        return pixels
+    }
+
+    private func makeImage(width w: Int, height h: Int, _ pixel: (Int, Int) -> SIMD4<Float>) throws -> CIImage {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.linearSRGB))
+        var pixels = [SIMD4<Float>]()
+        pixels.reserveCapacity(w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                pixels.append(pixel(x, y))
+            }
+        }
+        return pixels.withUnsafeBytes {
+            CIImage(bitmapData: Data($0), bytesPerRow: w * 16,
+                    size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: space)
+        }
+    }
+
+    private func rgb(_ pixels: [Float], width w: Int, x: Int, y: Int) -> SIMD3<Float> {
+        let i = (y * w + x) * 4
+        return SIMD3(pixels[i], pixels[i + 1], pixels[i + 2])
+    }
+
+    // Reproduces fast-wave wide semi-alpha finger haze WITHOUT prior background history.
+    // A wide 80px semi-transparent matte (a = 0.65) spans the gap between two waving fingers,
+    // causing tight sigma=4.5 seeds to decay to zero so raw old backdrop leaks into the room.
+    func testWideSemiAlphaFastWaveGapSuppressesBackdropBleedWithoutHistory() throws {
+        let w = 256, h = 192
+        let oldWall = SIMD3<Float>(0.22, 0.48, 0.30) // Pastel green source backdrop (linear)
+        let roomSky = SIMD3<Float>(0.72, 0.74, 0.72) // Bright room window (linear)
+        let skin = SIMD3<Float>(0.42, 0.22, 0.16)    // Warm skin tone (linear)
+
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(roomSky, 1) }
+
+        // Palm at bottom (y in 0..<48), two solid finger cores at x in 56..<70 and x in 186..<200,
+        // and a wide 116px semi-transparent wave fan (a = 0.65) spanning x in 70..<186, y in 48..<152.
+        // Inside the fan: x in 72..<90 is a 25% motion-blurred skin streak; x in 96..<178 is pure oldWall.
+        let mask = try makeImage(width: w, height: h) { x, y in
+            let a: Float
+            if y < 48 && x >= 44 && x < 212 {
+                a = 1.0
+            } else if y >= 48 && y < 152 {
+                if (x >= 56 && x < 70) || (x >= 186 && x < 200) {
+                    a = 1.0
+                } else if x >= 70 && x < 186 {
+                    a = 0.65
+                } else {
+                    a = 0.0
+                }
+            } else {
+                a = 0.0
+            }
+            return SIMD4(a, a, a, 1)
+        }
+
+        let person = try makeImage(width: w, height: h) { x, y in
+            let c: SIMD3<Float>
+            if y < 48 && x >= 44 && x < 212 {
+                c = skin
+            } else if y >= 48 && y < 152 && ((x >= 56 && x < 70) || (x >= 186 && x < 200)) {
+                c = skin
+            } else if y >= 48 && y < 152 && x >= 72 && x < 92 {
+                c = 0.25 * skin + 0.75 * oldWall
+            } else {
+                c = oldWall
+            }
+            return SIMD4(c, 1)
+        }
+
+        let backends: [Bool] = MTLCreateSystemDefaultDevice() == nil ? [false] : [false, true]
+        for useMetal in backends {
+            let edge = SubjectEdge()
+            let out = try renderComposite(edge: edge, room: room, person: person,
+                                          mask: mask, frame: 0, useMetal: useMetal)
+
+            // 1. Center gap (pure oldWall under a=0.65): old-backdrop green bleed must be >= 95% gone.
+            var gapTotal = 0
+            var gapBleed = 0
+            for y in 72..<132 {
+                for x in 108..<164 {
+                    gapTotal += 1
+                    let c = rgb(out, width: w, x: x, y: y)
+                    let greenExcess = c.y - max(c.x, c.z)
+                    let roomDiff = max(abs(c.x - roomSky.x), max(abs(c.y - roomSky.y), abs(c.z - roomSky.z)))
+                    if greenExcess > 0.025 || roomDiff > 0.05 {
+                        gapBleed += 1
+                    }
+                }
+            }
+            let bleedRatio = Float(gapBleed) / Float(max(gapTotal, 1))
+            XCTAssertLessThan(bleedRatio, 0.05,
+                              "useMetal=\(useMetal): expected <5% backdrop bleed in wide fast-wave gap, got \(gapBleed)/\(gapTotal)")
+
+            // 2. Solid finger cores must stay 100% intact (0 fingers lost).
+            var coreLost = 0
+            for y in 72..<132 {
+                for x in [62, 63, 64, 192, 193, 194] {
+                    let c = rgb(out, width: w, x: x, y: y)
+                    let err = max(abs(c.x - skin.x), max(abs(c.y - skin.y), abs(c.z - skin.z)))
+                    if err > 0.03 {
+                        coreLost += 1
+                    }
+                }
+            }
+            XCTAssertEqual(coreLost, 0, "useMetal=\(useMetal): solid finger cores must not lose any pixels")
+        }
+    }
+
+    // Reproduces fast-wave haze WITH recorded empty background history (both green studio
+    // and neutral grey kitchen wall). Verifies empty gaps drop to room cleanly and 25%
+    // motion-blurred finger streaks keep clean skin tone without green/grey wall bleed.
+    func testFastWaveWithRecordedHistoryRemovesGapHazeAndPreservesBlurredFingers() throws {
+        let w = 256, h = 192
+        let roomSky = SIMD3<Float>(0.72, 0.77, 0.76)
+        let skin = SIMD3<Float>(0.42, 0.22, 0.16)
+        let backdrops: [(String, SIMD3<Float>)] = [
+            ("green_studio", SIMD3<Float>(0.22, 0.48, 0.30)),
+            ("kitchen_wall", SIMD3<Float>(0.36, 0.35, 0.36)),
+        ]
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(roomSky, 1) }
+        let emptyMask = try makeImage(width: w, height: h) { _, y in
+            let a: Float = y < 24 ? 1.0 : 0.0
+            return SIMD4(a, a, a, 1)
+        }
+
+        let waveMask = try makeImage(width: w, height: h) { x, y in
+            let a: Float
+            if y < 48 && x >= 44 && x < 212 {
+                a = 1.0
+            } else if y >= 48 && y < 152 {
+                if (x >= 56 && x < 70) || (x >= 186 && x < 200) {
+                    a = 1.0
+                } else if x >= 70 && x < 186 {
+                    a = 0.78
+                } else {
+                    a = 0.0
+                }
+            } else {
+                a = 0.0
+            }
+            return SIMD4(a, a, a, 1)
+        }
+
+        let backends: [Bool] = MTLCreateSystemDefaultDevice() == nil ? [false] : [false, true]
+        for (label, oldWall) in backdrops {
+            let emptyPerson = try makeImage(width: w, height: h) { _, y in
+                SIMD4(y < 24 ? skin : oldWall, 1)
+            }
+            let wavePerson = try makeImage(width: w, height: h) { x, y in
+                let c: SIMD3<Float>
+                if y < 48 && x >= 44 && x < 212 {
+                    c = skin
+                } else if y >= 48 && y < 152 && ((x >= 56 && x < 70) || (x >= 186 && x < 200)) {
+                    c = skin
+                } else if y >= 48 && y < 152 && x >= 76 && x < 96 {
+                    c = 0.25 * skin + 0.75 * oldWall
+                } else {
+                    c = oldWall
+                }
+                return SIMD4(c, 1)
+            }
+
+            let recordedHistory = try makeImage(width: w, height: h) { _, y in
+                y < 32 ? SIMD4<Float>(0, 0, 0, 0) : SIMD4<Float>(oldWall, 1.0)
+            }
+
+            for useMetal in backends {
+                let edge = SubjectEdge()
+                let out: [Float]
+                if useMetal {
+                    let metalOut = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
+                    out = try renderComposite(edge: edge, room: room, person: wavePerson,
+                                              mask: waveMask, frame: 0, useMetal: true,
+                                              metalOutput: metalOut, explicitHistory: recordedHistory)
+                } else {
+                    // Record verified empty background (history.a == 1.0) across two %3==1 frames.
+                    _ = try renderComposite(edge: edge, room: room, person: emptyPerson,
+                                            mask: emptyMask, frame: 1, useMetal: false)
+                    _ = try renderComposite(edge: edge, room: room, person: emptyPerson,
+                                            mask: emptyMask, frame: 4, useMetal: false)
+                    out = try renderComposite(edge: edge, room: room, person: wavePerson,
+                                              mask: waveMask, frame: 5, useMetal: false)
+                }
+
+                // 1. Empty gap under inflated a=0.78 must match roomSky cleanly.
+                var gapBleed = 0
+                var gapTotal = 0
+                for y in 72..<132 {
+                    for x in 112..<168 {
+                        gapTotal += 1
+                        let c = rgb(out, width: w, x: x, y: y)
+                        let err = max(abs(c.x - roomSky.x), max(abs(c.y - roomSky.y), abs(c.z - roomSky.z)))
+                        if err > 0.04 {
+                            gapBleed += 1
+                        }
+                    }
+                }
+                XCTAssertLessThan(Float(gapBleed) / Float(max(gapTotal, 1)), 0.05,
+                                  "\(label) useMetal=\(useMetal): empty gap bleed \(gapBleed)/\(gapTotal)")
+
+                // 2. 25% motion-blurred finger streak must remain visible without green excess.
+                var streakSamples = 0
+                var streakVisible = 0
+                var streakGreen = 0
+                for y in 76..<128 {
+                    for x in 80..<92 {
+                        streakSamples += 1
+                        let c = rgb(out, width: w, x: x, y: y)
+                        if c.y - max(c.x, c.z) > 0.025 {
+                            streakGreen += 1
+                        }
+                        // Blurred skin (luma ~0.27) over bright sky (luma ~0.76) must visibly darken the sky.
+                        let luma = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+                        if luma < 0.72 {
+                            streakVisible += 1
+                        }
+                    }
+                }
+                XCTAssertEqual(streakGreen, 0, "\(label) useMetal=\(useMetal): blurred finger streak leaked green")
+                XCTAssertGreaterThan(Float(streakVisible) / Float(max(streakSamples, 1)), 0.90,
+                                     "\(label) useMetal=\(useMetal): blurred finger streak was erased")
+
+                // 3. Solid finger cores remain 100% intact.
+                for y in 76..<128 {
+                    for x in [62, 63, 192, 193] {
+                        let c = rgb(out, width: w, x: x, y: y)
+                        let err = max(abs(c.x - skin.x), max(abs(c.y - skin.y), abs(c.z - skin.z)))
+                        XCTAssertLessThanOrEqual(err, 0.03,
+                                                 "\(label) useMetal=\(useMetal): core finger degraded at (\(x),\(y))")
+                    }
+                }
+            }
+        }
+    }
+
+    // Verifies slow-motion sharp spread fingers preserve clean edges and Metal/CI parity.
+    func testSlowSharpSpreadFingersPreserveEdgesAndParity() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal hardware unavailable")
+        let w = 192, h = 160
+        let oldWall = SIMD3<Float>(0.62, 0.62, 0.63)
+        let roomSky = SIMD3<Float>(0.30, 0.34, 0.40)
+        let skin = SIMD3<Float>(0.44, 0.24, 0.18)
+
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(roomSky, 1) }
+
+        // Three spread sharp fingers with 3px antialiased silhouettes (no wide semi-alpha haze).
+        let fingerCenters = [48, 96, 144]
+        func fingerAlpha(_ x: Int, _ y: Int) -> Float {
+            if y < 36 && x >= 28 && x < 164 { return 1.0 }
+            if y >= 136 { return 0.0 }
+            var best: Float = 0.0
+            for cx in fingerCenters {
+                let dx = abs(Float(x) - Float(cx))
+                let a = min(1.0, max(0.0, (9.5 - dx) / 3.0))
+                best = max(best, a)
+            }
+            return best
+        }
+
+        let mask = try makeImage(width: w, height: h) { x, y in
+            let a = fingerAlpha(x, y)
+            return SIMD4(a, a, a, 1)
+        }
+        let person = try makeImage(width: w, height: h) { x, y in
+            let a = fingerAlpha(x, y)
+            return SIMD4(a * skin + (1.0 - a) * oldWall, 1)
+        }
+
+        let ref = try renderComposite(edge: SubjectEdge(), room: room, person: person,
+                                      mask: mask, frame: 0, useMetal: false)
+        let mtl = try renderComposite(edge: SubjectEdge(), room: room, person: person,
+                                      mask: mask, frame: 0, useMetal: true)
+
+        var maxParityDiff: Float = 0
+        for y in 44..<124 {
+            for x in 20..<172 {
+                let a = rgb(ref, width: w, x: x, y: y)
+                let b = rgb(mtl, width: w, x: x, y: y)
+                let d = max(abs(a.x - b.x), max(abs(a.y - b.y), abs(a.z - b.z)))
+                maxParityDiff = max(maxParityDiff, d)
+            }
+            // Every finger center remains pure skin; gaps between fingers remain pure room.
+            for cx in fingerCenters {
+                let c = rgb(mtl, width: w, x: cx, y: y)
+                XCTAssertEqual(c.x, skin.x, accuracy: 0.02)
+                XCTAssertEqual(c.y, skin.y, accuracy: 0.02)
+                XCTAssertEqual(c.z, skin.z, accuracy: 0.02)
+            }
+            for gx in [72, 120] {
+                let g = rgb(mtl, width: w, x: gx, y: y)
+                XCTAssertEqual(g.x, roomSky.x, accuracy: 0.02)
+                XCTAssertEqual(g.y, roomSky.y, accuracy: 0.02)
+                XCTAssertEqual(g.z, roomSky.z, accuracy: 0.02)
+            }
+        }
+        XCTAssertLessThan(maxParityDiff, 0.025, "Metal and CI reference diverged on sharp spread fingers")
+    }
+
+    // Verifies shadowed colored backdrop (e.g. hand shadow on green screen) is suppressed without
+    // over-subtracting solid skin fingertips or erasing dark foreground over a neutral grey wall.
+    func testShadowedColoredBackdropAndSolidFingertipPreservation() throws {
+        let w = 256, h = 192
+        let roomSky = SIMD3<Float>(0.74, 0.76, 0.74)
+        let greenBg = SIMD3<Float>(0.28, 0.58, 0.40)
+        let shadowedGreen = greenBg * 0.68
+        let skin = SIMD3<Float>(0.36, 0.20, 0.14)
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(roomSky, 1) }
+
+        // Wide semi-alpha band (a = 0.72) containing a solid skin fingertip (x in 80..<104) and a
+        // shadowed green screen zone (x in 128..<168), with recorded greenBg history.
+        let mask = try makeImage(width: w, height: h) { x, y in
+            let a: Float
+            if y < 40 && x >= 40 && x < 216 {
+                a = 1.0
+            } else if y >= 40 && y < 152 && x >= 60 && x < 196 {
+                a = 0.72
+            } else {
+                a = 0.0
+            }
+            return SIMD4(a, a, a, 1)
+        }
+        let person = try makeImage(width: w, height: h) { x, y in
+            let c: SIMD3<Float>
+            if y < 40 && x >= 40 && x < 216 {
+                c = skin
+            } else if y >= 40 && y < 152 && x >= 80 && x < 104 {
+                c = skin
+            } else if y >= 40 && y < 152 && x >= 128 && x < 168 {
+                c = shadowedGreen
+            } else {
+                c = greenBg
+            }
+            return SIMD4(c, 1)
+        }
+        let history = try makeImage(width: w, height: h) { _, y in
+            y < 32 ? SIMD4<Float>(0, 0, 0, 0) : SIMD4<Float>(greenBg, 1.0)
+        }
+
+        let backends: [Bool] = MTLCreateSystemDefaultDevice() == nil ? [false] : [false, true]
+        for useMetal in backends {
+            let edge = SubjectEdge()
+            let out: [Float]
+            if useMetal {
+                let metalOut = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
+                out = try renderComposite(edge: edge, room: room, person: person,
+                                          mask: mask, frame: 0, useMetal: true,
+                                          metalOutput: metalOut, explicitHistory: history)
+            } else {
+                let emptyMask = try makeImage(width: w, height: h) { _, y in
+                    let a: Float = y < 24 ? 1.0 : 0.0
+                    return SIMD4(a, a, a, 1)
+                }
+                let emptyPerson = try makeImage(width: w, height: h) { _, y in
+                    SIMD4(y < 24 ? skin : greenBg, 1)
+                }
+                _ = try renderComposite(edge: edge, room: room, person: emptyPerson,
+                                        mask: emptyMask, frame: 1, useMetal: false)
+                _ = try renderComposite(edge: edge, room: room, person: emptyPerson,
+                                        mask: emptyMask, frame: 4, useMetal: false)
+                out = try renderComposite(edge: edge, room: room, person: person,
+                                          mask: mask, frame: 5, useMetal: false)
+            }
+
+            // 1. Shadowed green screen must drop to roomSky with zero green bleed.
+            var shadBleed = 0
+            for y in 72..<128 {
+                for x in 136..<160 {
+                    let c = rgb(out, width: w, x: x, y: y)
+                    let greenExcess = c.y - max(c.x, c.z)
+                    let roomDiff = max(abs(c.x - roomSky.x), max(abs(c.y - roomSky.y), abs(c.z - roomSky.z)))
+                    if greenExcess > 0.025 || roomDiff > 0.05 {
+                        shadBleed += 1
+                    }
+                }
+            }
+            XCTAssertEqual(shadBleed, 0, "useMetal=\(useMetal): shadowed green backdrop leaked \(shadBleed) px")
+
+            // 2. Solid skin fingertip under a=0.72 must NOT turn red (green/blue channels must stay intact).
+            for y in 72..<128 {
+                for x in 86..<98 {
+                    let c = rgb(out, width: w, x: x, y: y)
+                    // Expected blend of skin over roomSky has G >= skin.y - 0.03 and B >= skin.z - 0.03.
+                    XCTAssertGreaterThan(c.y, skin.y - 0.03,
+                                         "useMetal=\(useMetal): fingertip green channel over-subtracted at (\(x),\(y)): \(c)")
+                    XCTAssertGreaterThan(c.z, skin.z - 0.03,
+                                         "useMetal=\(useMetal): fingertip blue channel over-subtracted at (\(x),\(y)): \(c)")
+                }
+            }
+        }
+
+        // 3. Dark hair / hoodie over a neutral grey wall must NOT be treated as a colored-backdrop shadow.
+        let greyWall = SIMD3<Float>(0.36, 0.36, 0.37)
+        let darkSleeve = SIMD3<Float>(0.09, 0.09, 0.095)
+        let greyPerson = try makeImage(width: w, height: h) { x, y in
+            let c: SIMD3<Float>
+            if y < 40 && x >= 40 && x < 216 {
+                c = darkSleeve
+            } else if y >= 40 && y < 152 && x >= 120 && x < 168 {
+                c = darkSleeve
+            } else {
+                c = greyWall
+            }
+            return SIMD4(c, 1)
+        }
+        let greyHistory = try makeImage(width: w, height: h) { _, y in
+            y < 32 ? SIMD4<Float>(0, 0, 0, 0) : SIMD4<Float>(greyWall, 1.0)
+        }
+        for useMetal in backends {
+            let edge = SubjectEdge()
+            let out: [Float]
+            if useMetal {
+                let metalOut = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
+                out = try renderComposite(edge: edge, room: room, person: greyPerson,
+                                          mask: mask, frame: 0, useMetal: true,
+                                          metalOutput: metalOut, explicitHistory: greyHistory)
+            } else {
+                let emptyMask = try makeImage(width: w, height: h) { _, y in
+                    let a: Float = y < 24 ? 1.0 : 0.0
+                    return SIMD4(a, a, a, 1)
+                }
+                let emptyPerson = try makeImage(width: w, height: h) { _, y in
+                    SIMD4(y < 24 ? darkSleeve : greyWall, 1)
+                }
+                _ = try renderComposite(edge: edge, room: room, person: emptyPerson,
+                                        mask: emptyMask, frame: 1, useMetal: false)
+                _ = try renderComposite(edge: edge, room: room, person: emptyPerson,
+                                        mask: emptyMask, frame: 4, useMetal: false)
+                out = try renderComposite(edge: edge, room: room, person: greyPerson,
+                                          mask: mask, frame: 5, useMetal: false)
+            }
+            // Dark sleeve must stay substantially darker than bright roomSky (luma ~0.75).
+            let c = rgb(out, width: w, x: 144, y: 96)
+            let luma = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+            XCTAssertLessThan(luma, 0.35, "useMetal=\(useMetal): dark sleeve over neutral wall was erased: \(c)")
+        }
+    }
+
+    // Verifies a semi-transparent Vision mask hole inside pure skin over a pastel green studio wall
+    // and dark replacement room never subtracts green wall from skin (no crimson/blood-red streak).
+    func testPureSkinMaskHoleOverDarkRoomNeverTurnsRed() throws {
+        let w = 256, h = 192
+        let pastelGreen = SIMD3<Float>(0.21, 0.46, 0.27)
+        let skin = SIMD3<Float>(0.16, 0.10, 0.05)
+        let darkRoom = SIMD3<Float>(0.04, 0.04, 0.03)
+
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(darkRoom, 1) }
+        // Wide forearm/wrist (x in 88..<168, y in 24..<176) surrounded by pastel green studio wall.
+        let person = try makeImage(width: w, height: h) { x, y in
+            let isArm = x >= 88 && x < 168 && y >= 24 && y < 176
+            return SIMD4(isArm ? skin : pastelGreen, 1)
+        }
+        // Vision mask drops to a=0.78 inside a vertical strip on the forearm (x in 116..<140, y in 64..<140)
+        // where tight outer seed is zero (28px from the wall) and inner seed is present.
+        let mask = try makeImage(width: w, height: h) { x, y in
+            let a: Float
+            if x >= 88 && x < 168 && y >= 24 && y < 176 {
+                a = (x >= 116 && x < 140 && y >= 64 && y < 140) ? 0.78 : 1.0
+            } else {
+                a = 0.0
+            }
+            return SIMD4(a, a, a, 1)
+        }
+
+        let backends: [Bool] = MTLCreateSystemDefaultDevice() != nil ? [false, true] : [false]
+        for useMetal in backends {
+            let edge = SubjectEdge()
+            let metalOut = useMetal ? try XCTUnwrap(MetalRoomOutput(width: w, height: h)) : nil
+            let out = try renderComposite(edge: edge, room: room, person: person,
+                                          mask: mask, frame: 0, useMetal: useMetal,
+                                          metalOutput: metalOut)
+            for y in 72..<132 {
+                for x in 120..<136 {
+                    let c = rgb(out, width: w, x: x, y: y)
+                    // Normal alpha blend of skin over darkRoom is ~[0.134, 0.087, 0.046].
+                    // Over-subtracting green wall would crush G below 0.03 and spike R - G > 0.08.
+                    XCTAssertGreaterThan(c.y, 0.065,
+                                         "useMetal=\(useMetal): forearm mask hole green channel over-subtracted at (\(x),\(y)): \(c)")
+                    XCTAssertLessThan(c.x - c.y, 0.075,
+                                      "useMetal=\(useMetal): forearm mask hole turned crimson at (\(x),\(y)): \(c)")
+                }
+            }
+        }
+    }
+}
