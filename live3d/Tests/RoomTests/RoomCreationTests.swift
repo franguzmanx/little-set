@@ -46,6 +46,9 @@ final class RoomCreationTests: XCTestCase {
     parser.add_argument("--prompt")
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--photo", type=pathlib.Path)
+    parser.add_argument("--variants", action="store_true")
+    parser.add_argument("--variant")
+    parser.add_argument("--variants-dir", type=pathlib.Path)
     parser.add_argument("--json-progress", action="store_true", required=True)
     a = parser.parse_args()
     root = a.out.parent
@@ -67,6 +70,29 @@ final class RoomCreationTests: XCTestCase {
     if a.photo and a.photo.name == "person.jpg": refuse("person_detected")
     if a.photo:
         assert a.photo.read_bytes()[:2] == b"\xff\xd8"
+    if a.variants:
+        # A photo: the versions to pick from (tools/roomgen variants.py), each a copy of the photo here.
+        session = a.out / ".roomgen-variants-fixture"
+        (session / "thumbs").mkdir(parents=True, exist_ok=True)
+        (session / "hint.txt").write_text(a.prompt or "")
+        def entry(vid):
+            shutil.copyfile(a.photo, session / (vid + ".png"))
+            shutil.copyfile(a.photo, session / "thumbs" / (vid + ".jpg"))
+            return {"id": vid, "kind": vid, "title": vid, "subtitle": "", "image_path": str(session / (vid + ".png")),
+                    "thumb_path": str(session / "thumbs" / (vid + ".jpg")), "identity_score": 1.0, "retried": False, "passed_gate": True}
+        versions = [entry(v) for v in ("best_day", "makeover", "study")]
+        for v in versions: emit(event="variant", **v)
+        emit(event="done", mode="variants", session_dir=str(session), original=entry("original"), aspect="4:5", variants=versions,
+             charge_credit=False, calls=3)
+        sys.exit(0)
+    if a.variant:
+        hint = (a.variants_dir / "hint.txt").read_text()
+        dest = a.out / "from-photo"
+        shutil.copytree(root / "included" / "original", dest)
+        (dest / "edit.txt").write_text(hint)
+        shutil.rmtree(a.variants_dir)
+        emit(event="done", room_dir=str(dest), room_id="from-photo", display_name="from-photo", charge_credit=True)
+        sys.exit(0)
     if a.prompt == "configured":
         assert os.environ.get("NB3_TOKEN_FILE") == str(root / "runtime-input")
     if a.prompt == "slow":
@@ -77,6 +103,12 @@ final class RoomCreationTests: XCTestCase {
     (dest / "edit.txt").write_text(a.prompt or "")
     emit(event="done", room_dir=str(dest), room_id=name, display_name=name, charge_credit=True)
     """#
+
+    /// A photo first brings the versions picker; a click on one builds the room.
+    @MainActor private func pickWhenReady(_ ui: AppUIModel, _ id: String = "original") async throws {
+        try await waitUntil("versions to pick") { ui.variantPicker?.finished == true }
+        ui.pickVariant(id)
+    }
 
     private func runner() -> LocalScriptRoomMaker {
         LocalScriptRoomMaker(configuration: .init(executable: cli.path, rooms_dir: personal.path))
@@ -156,6 +188,7 @@ final class RoomCreationTests: XCTestCase {
         let ui = model()
         ui.openComposer(.create)
         ui.submitRoom(prompt: "soft light", photo: .file(sample.appendingPathComponent("beauty.jpg")))
+        try await pickWhenReady(ui, "makeover")
         try await waitUntil("photo room") { ui.creationStatus == .ready("from-photo") }
         let source = try XCTUnwrap(ui.rooms.first { $0.id == "from-photo" })
         let dir = try XCTUnwrap(source.directory)
@@ -254,6 +287,9 @@ final class RoomCreationTests: XCTestCase {
         XCTAssertEqual(ui.creationStatus, .countdown(3))
         let temporary = try XCTUnwrap(ui.credits.pending?.tempPhoto)
         XCTAssertFalse(fm.fileExists(atPath: temporary.path))
+        try await waitUntil("versions to pick") { ui.variantPicker?.finished == true }
+        XCTAssertFalse(fm.fileExists(atPath: temporary.path), "the raw capture is gone once roomgen holds its cleaned copy")
+        ui.pickVariant("original")
         try await waitUntil("clean camera frame passed to the photo command") { ui.creationStatus == .ready("from-photo") }
         XCTAssertFalse(fm.fileExists(atPath: temporary.path))
         XCTAssertEqual(ui.credits.previewRoomCreditsRemaining, 4)
@@ -265,6 +301,7 @@ final class RoomCreationTests: XCTestCase {
         ui.openComposer(.create)
         ui.submitRoom(prompt: "", photo: .image(bytes))
         let temp = try XCTUnwrap(ui.credits.pending?.tempPhoto)
+        try await pickWhenReady(ui)
         try await waitUntil("drop delivered to photo command") { ui.creationStatus == .ready("from-photo") }
         XCTAssertFalse(fm.fileExists(atPath: temp.path))
         XCTAssertEqual(ui.credits.previewRoomCreditsRemaining, 4)
@@ -347,6 +384,13 @@ final class RoomCreationTests: XCTestCase {
         func editRoom(sourceRoomURL: URL, prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
             throw RoomMakerError.generationFailed("")
         }
+        func generateVariants(photoURL: URL, hint: String?, onVariant: @escaping VariantHandler, progress: @escaping RoomProgressHandler) async throws -> VariantManifest {
+            throw RoomMakerError.generationFailed("")
+        }
+        func buildVariant(id: String, sessionDir: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
+            throw RoomMakerError.generationFailed("")
+        }
+        func discardVariants(sessionDir: String) {}
         func cancelCurrentJob() {}
     }
 

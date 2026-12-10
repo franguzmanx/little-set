@@ -178,7 +178,7 @@ enum CreationLayout: String, CaseIterable {
     /// Clear of the `···` button and the update pill at the top right.
     static let topClearance: CGFloat = 56
 
-    enum Panel: CaseIterable { case rooms, composer, wait, notice, pill }
+    enum Panel: CaseIterable { case rooms, composer, wait, notice, pill, picker }
 
     /// Where a centred presenter's head and face are: the middle 44% of the width, the top 70% of the height. Nothing goes here.
     static func faceZone(in size: CGSize) -> CGRect {
@@ -191,6 +191,11 @@ enum CreationLayout: String, CaseIterable {
         let band = (H * 0.30 - m).rounded(.down)                    // under the chin: from 70% of the height down
         let pillHeight: CGFloat = 32, pillWidth = min(320, W - 2 * m)
         let centredPill = CGRect(x: (W - pillWidth) / 2, y: H - 14 - pillHeight, width: pillWidth, height: pillHeight)
+        // The right rail beside the face, from under `···` to the bottom. The versions picker always uses it: it needs height,
+        // and the band under the chin of the other two layouts has too little.
+        let railWidth = min(340, W * 0.28 - m).rounded(.down)
+        let rail = CGRect(x: W - m - railWidth, y: Self.topClearance, width: railWidth, height: H - Self.topClearance - m)
+        if panel == .picker { return rail }
         switch self {
         case .bottom:
             let dock = CGRect(x: m, y: H - m - band, width: W - 2 * m, height: band)
@@ -199,13 +204,12 @@ enum CreationLayout: String, CaseIterable {
             case .composer: return centred(min(720, dock.width), in: dock)
             case .notice: return centred(min(600, dock.width), in: dock)
             case .wait: return CGRect(x: m, y: H - m - 64, width: W - 2 * m, height: 64)
-            case .pill: return centredPill
+            case .pill, .picker: return centredPill
             }
         case .side:
-            let w = min(340, W * 0.28 - m).rounded(.down), x = W - m - w
-            let tall = H - Self.topClearance - m
+            let w = rail.width, x = rail.minX, tall = rail.height
             switch panel {
-            case .rooms: return CGRect(x: x, y: Self.topClearance, width: w, height: tall)
+            case .rooms, .picker: return rail
             case .composer: let h = min(tall, 320); return CGRect(x: x, y: H - m - h, width: w, height: h)
             case .notice: let h = min(tall, 240); return CGRect(x: x, y: H - m - h, width: w, height: h)
             case .wait: let h = min(tall, 124); return CGRect(x: x, y: H - m - h, width: w, height: h)
@@ -217,7 +221,7 @@ enum CreationLayout: String, CaseIterable {
             switch panel {
             case .rooms, .composer, .notice: return sheet
             case .wait: return CGRect(x: x, y: H - m - 64, width: w, height: 64)
-            case .pill: return CGRect(x: W - m - pillWidth, y: H - m - pillHeight, width: pillWidth, height: pillHeight)
+            case .pill, .picker: return CGRect(x: W - m - pillWidth, y: H - m - pillHeight, width: pillWidth, height: pillHeight)
             }
         }
     }
@@ -353,9 +357,9 @@ private struct CreationPanels: View {
         let layout = model.creationLayout
         let ui = model.ui
         let composer = model.composer
-        let busy = model.creationStatus != .idle || model.creationNotice != nil
+        let busy = model.creationStatus != .idle || model.creationNotice != nil || model.variantPicker != nil
         ZStack {
-            if ui.stripOpen && composer == nil {
+            if ui.stripOpen && composer == nil && model.variantPicker == nil {
                 let r = layout.frame(.rooms, in: size)
                 RoomListPanel(layout: layout, size: r.size)
                     .place(r)
@@ -367,12 +371,18 @@ private struct CreationPanels: View {
                     .place(r, alignment: .bottom)
                     .transition(layout.transition)
             }
-            if composer == nil, let notice = model.creationNotice {
+            if model.variantPicker != nil && composer == nil {
+                let r = layout.frame(.picker, in: size)
+                VariantPickerCard(panel: r.size)
+                    .place(r, alignment: .bottom)
+                    .transition(CreationLayout.side.transition)
+            }
+            if composer == nil, model.variantPicker == nil, let notice = model.creationNotice {
                 let r = layout.frame(.notice, in: size)
                 NoticeCard(notice: notice, layout: layout, width: r.width)
                     .place(r, alignment: layout == .side ? .bottom : (layout == .corner ? .bottomTrailing : .bottom))
                     .transition(layout.transition)
-            } else if composer == nil, model.creationStatus != .idle {
+            } else if composer == nil, model.variantPicker == nil, model.creationStatus != .idle {
                 let r = layout.frame(.wait, in: size)
                 CreationStatusCard(layout: layout, width: r.width)
                     .place(r, alignment: layout == .bottom ? .bottom : .bottomTrailing)
@@ -388,6 +398,7 @@ private struct CreationPanels: View {
         .animation(CreationLayout.panelSpring, value: composer)
         .animation(CreationLayout.panelSpring, value: model.creationNotice)
         .animation(CreationLayout.panelSpring, value: model.creationStatus)
+        .animation(CreationLayout.panelSpring, value: model.variantPicker == nil)
     }
 }
 
@@ -1128,4 +1139,158 @@ struct LiveBadgeView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text)
     }
+}
+
+// MARK: Versions picker
+
+/// "Use a photo of your room", step 2 of 3: the improved versions of the owner's own room and "Keep it as it is", as large tiles
+/// in the right rail (CreationLayout.Panel.picker), never over the face (L020). Only a click picks; the pointer only lights a tile.
+/// While the versions are made, a thin bar shows progress and empty tiles hold their places. Cancel returns the reservation and
+/// deletes the session with the cleaned photo.
+struct VariantPickerCard: View {
+    @Environment(AppUIModel.self) private var model
+    let panel: CGSize
+
+    nonisolated static let slots = 4, padding: CGFloat = 14, spacing: CGFloat = 8, headerHeight: CGFloat = 42, footerHeight: CGFloat = 30
+    nonisolated static let gap: CGFloat = 10                                          // between the header, the tiles and the footer
+
+    struct Metrics: Equatable {
+        let columns: Int
+        let tile: CGSize
+        let height: CGFloat
+    }
+
+    /// The tile grid that fills the panel best (1, 2 or 4 columns) with every slot visible. The card is never taller than the
+    /// panel, so it can never grow toward the face.
+    nonisolated static func metrics(panel: CGSize, aspect: CGFloat) -> Metrics {
+        let chrome = 2 * padding + headerHeight + footerHeight + 2 * gap
+        let availableWidth = panel.width - 2 * padding, availableHeight = panel.height - chrome
+        var best = Metrics(columns: 2, tile: .zero, height: chrome)
+        for columns in [1, 2, 4] {
+            let rows = (slots + columns - 1) / columns
+            var w = ((availableWidth - CGFloat(columns - 1) * spacing) / CGFloat(columns)).rounded(.down)
+            var h = (w / aspect).rounded(.down)
+            let maxH = ((availableHeight - CGFloat(rows - 1) * spacing) / CGFloat(rows)).rounded(.down)
+            if h > maxH { h = maxH; w = (h * aspect).rounded(.down) }
+            guard w > 0, h > 0, w * h > best.tile.width * best.tile.height else { continue }
+            best = Metrics(columns: columns, tile: CGSize(width: w, height: h),
+                           height: chrome + CGFloat(rows) * h + CGFloat(rows - 1) * spacing)
+        }
+        return best
+    }
+
+    var body: some View {
+        let _ = LanguageStore.shared.revision
+        let picker = model.variantPicker ?? .init()
+        let m = Self.metrics(panel: panel, aspect: picker.aspect)
+        let slots: [RoomVariant?] = picker.tiles.map { $0 } + Array(repeating: nil, count: max(0, Self.slots - picker.tiles.count))
+        let rows = stride(from: 0, to: slots.count, by: m.columns).map { Array(slots[$0..<min($0 + m.columns, slots.count)]) }
+        VStack(alignment: .leading, spacing: Self.gap) {
+            header(picker)
+                .frame(height: Self.headerHeight, alignment: .topLeading)
+            VStack(alignment: .leading, spacing: Self.spacing) {
+                ForEach(rows.indices, id: \.self) { r in
+                    HStack(spacing: Self.spacing) {
+                        ForEach(rows[r].indices, id: \.self) { c in
+                            if let tile = rows[r][c] {
+                                VariantTileView(tile: tile, size: m.tile, pickable: picker.finished)
+                                    .transition(.opacity)
+                            } else if !picker.finished {
+                                VariantPlaceholder(size: m.tile)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)                                   // a narrower grid (wide rooms) sits in the middle
+            HStack(spacing: 8) {
+                Button(L10n.t("maker.cancel")) { model.cancelRoomCreation() }
+                    .buttonStyle(SecondaryCapsule())
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(L10n.t("maker.cancel") + ". " + L10n.t("maker.cancelFree"))
+                Text(L10n.t("maker.cancelFree")).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(height: Self.footerHeight)
+        }
+        .padding(Self.padding)
+        .frame(width: panel.width, height: min(panel.height, m.height), alignment: .topLeading)
+        .roomGlass(.rect(cornerRadius: 24, style: .continuous))
+        .animation(CreationLayout.panelSpring, value: picker.tiles.map(\.id))
+        .animation(CreationLayout.panelSpring, value: picker.finished)
+    }
+
+    @ViewBuilder private func header(_ picker: AppUIModel.VariantPickerState) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(L10n.t(picker.finished ? "maker.variants.pick" : "maker.variants.creating"))
+                .font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                .contentTransition(.opacity)
+            Text(L10n.t(picker.finished ? "maker.variants.pickHint" : "maker.variants.wait"))
+                .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
+            if !picker.finished {
+                ProgressView(value: model.creationFraction ?? 0)        // thin and native (L020)
+                    .progressViewStyle(.linear).controlSize(.mini)
+                    .padding(.top, 2)
+            }
+        }
+    }
+}
+
+/// An empty place for a version that is still being made.
+private struct VariantPlaceholder: View {
+    let size: CGSize
+    var body: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(.white.opacity(0.07))
+            .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1) }
+            .overlay { Image(systemName: "photo").font(.system(size: 15)).foregroundStyle(.white.opacity(0.35)) }
+            .frame(width: size.width, height: size.height)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct VariantTileView: View {
+    @Environment(AppUIModel.self) private var model
+    let tile: RoomVariant
+    let size: CGSize
+    let pickable: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let lit = hovered && pickable
+        Button { model.pickVariant(tile.id) } label: {
+            ZStack(alignment: .bottomLeading) {
+                if let image = model.variantImages[tile.id] {
+                    Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+                        .frame(width: size.width, height: size.height).clipped()
+                } else {
+                    Rectangle().fill(.white.opacity(0.08))
+                }
+                LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(tile.localizedTitle).font(.system(size: 11.5, weight: .semibold)).lineLimit(2).minimumScaleFactor(0.85)
+                    if size.width >= 110 { Text(tile.localizedSubtitle).font(.system(size: 10)).lineLimit(1).opacity(0.9) }
+                }
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
+                .padding(.horizontal, 7).padding(.bottom, 6)
+            }
+            .frame(width: size.width, height: size.height)
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(.white.opacity(lit ? 0.75 : 0.22), lineWidth: lit ? 2 : 1) }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .disabled(!pickable)
+        .onHover { hovered = $0 }                         // only the ring: the live room never changes under the pointer (L020)
+        .animation(.easeOut(duration: 0.15), value: hovered)
+        .accessibilityLabel(tile.localizedTitle)
+        .accessibilityHint(tile.localizedSubtitle)
+    }
+}
+
+extension RoomVariant {
+    /// roomgen writes English titles; the app shows its own words for the versions it knows.
+    var localizedTitle: String { Self.buildableIDs.contains(id) ? L10n.t("maker.variant.\(id)") : title }
+    var localizedSubtitle: String { Self.buildableIDs.contains(id) ? L10n.t("maker.variant.\(id).detail") : subtitle }
 }

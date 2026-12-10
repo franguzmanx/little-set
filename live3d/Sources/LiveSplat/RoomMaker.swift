@@ -12,10 +12,10 @@ enum RoomCreationStage: String, Sendable, Equatable, CaseIterable, Comparable {
 
     init?(roomgen stage: String) {
         switch stage {
-        case "validate": self = .checking
-        case "day", "extend": self = .designing
-        case "night", "glass", "balls": self = .lighting
-        case "pack", "check": self = .finishing
+        case "validate", "person_check": self = .checking
+        case "day", "extend", "beauty": self = .designing
+        case "night", "glass", "balls", "lighting", "depth": self = .lighting
+        case "pack", "check", "package": self = .finishing
         default: return nil
         }
     }
@@ -73,11 +73,17 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
 }
 
 typealias RoomProgressHandler = @Sendable (RoomCreationProgress) -> Void
+typealias VariantHandler = @Sendable (RoomVariant) -> Void
 
 protocol RoomMaker: Sendable {
     func createRoom(prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult
     func createRoom(photoURL: URL, hint: String?, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult
     func editRoom(sourceRoomURL: URL, prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult
+    /// "Use a photo": step 1 makes the improved versions to pick from, step 2 builds the picked one (or the photo as it is).
+    func generateVariants(photoURL: URL, hint: String?, onVariant: @escaping VariantHandler, progress: @escaping RoomProgressHandler) async throws -> VariantManifest
+    func buildVariant(id: String, sessionDir: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult
+    /// Delete a versions session that the owner closed without choosing (it holds a cleaned copy of the photo).
+    func discardVariants(sessionDir: String)
     func cancelCurrentJob()
 }
 
@@ -85,6 +91,9 @@ struct ComingSoonRoomMaker: RoomMaker {
     func createRoom(prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult { throw RoomMakerError.comingSoon }
     func createRoom(photoURL: URL, hint: String?, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult { throw RoomMakerError.comingSoon }
     func editRoom(sourceRoomURL: URL, prompt: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult { throw RoomMakerError.comingSoon }
+    func generateVariants(photoURL: URL, hint: String?, onVariant: @escaping VariantHandler, progress: @escaping RoomProgressHandler) async throws -> VariantManifest { throw RoomMakerError.comingSoon }
+    func buildVariant(id: String, sessionDir: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult { throw RoomMakerError.comingSoon }
+    func discardVariants(sessionDir: String) {}
     func cancelCurrentJob() {}
 }
 
@@ -174,11 +183,66 @@ final class StderrTail: @unchecked Sendable {
     }
 }
 
+// MARK: Variant picker types
+
+/// One version of the owner's room from `roomgen new --photo P --variants` (a `variant` line, or `original` in the done line).
+/// A version that failed the architectural identity gate has no picture and is never shown.
+struct RoomVariant: Equatable, Sendable, Identifiable {
+    let id: String
+    let kind: String
+    let title: String
+    let subtitle: String
+    let imagePath: String?
+    let thumbPath: String?
+    let identityScore: Double?
+    let retried: Bool
+    let passedGate: Bool
+
+    /// The ids `roomgen new --variant` accepts, in the order the picker shows them ("Keep it as it is" last).
+    static let buildableIDs = ["best_day", "makeover", "study", "original"]
+    static let originalID = "original"
+
+    /// Shown only when it passed the gate and roomgen wrote its picture.
+    var pickable: Bool { passedGate && !(thumbPath ?? imagePath ?? "").isEmpty && Self.buildableIDs.contains(id) }
+
+    static func parse(_ json: [String: Any]) -> RoomVariant? {
+        guard let id = json["id"] as? String, !id.isEmpty else { return nil }
+        let kind = json["kind"] as? String ?? id
+        return RoomVariant(id: id, kind: kind, title: json["title"] as? String ?? id, subtitle: json["subtitle"] as? String ?? "",
+                           imagePath: json["image_path"] as? String, thumbPath: json["thumb_path"] as? String,
+                           identityScore: (json["identity_score"] as? NSNumber)?.doubleValue,
+                           retried: json["retried"] as? Bool ?? false,
+                           passedGate: json["passed_gate"] as? Bool ?? false)
+    }
+
+    /// Picker order: best day, makeover, study, then the photo as it is.
+    static func ordered(_ variants: [RoomVariant]) -> [RoomVariant] {
+        variants.sorted { (buildableIDs.firstIndex(of: $0.id) ?? .max) < (buildableIDs.firstIndex(of: $1.id) ?? .max) }
+    }
+}
+
+/// The `done` line of a `--variants` run (`"mode": "variants"`).
+struct VariantManifest: Equatable, Sendable {
+    let sessionDir: String
+    let aspect: String
+    let original: RoomVariant
+    let variants: [RoomVariant]
+    let chargeCredit: Bool
+    let calls: Int
+    let costUSD: Double
+    let seconds: Double
+
+    /// What the picker shows: every version that passed the gate, then "Keep it as it is" (always offered).
+    var tiles: [RoomVariant] { RoomVariant.ordered(variants.filter(\.pickable)) + [original] }
+}
+
 /// One JSON line of `roomgen --json-progress` (tools/roomgen README.md).
 enum RoomgenEvent: Equatable {
     case progress(stage: String?, fraction: Double?, message: String?)
     case done(roomDir: String, chargeCredit: Bool, calls: Int?, seconds: Double?)
     case error(code: String?, message: String?)
+    case variant(RoomVariant)
+    case variantsDone(VariantManifest)
 
     static func parse(_ line: Data) -> RoomgenEvent? {
         guard let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return nil }
@@ -187,12 +251,32 @@ enum RoomgenEvent: Equatable {
             return .progress(stage: json["stage"] as? String, fraction: (json["fraction"] as? Double).map { min(1, max(0, $0)) },
                              message: json["message"] as? String)
         case "done":
+            if json["mode"] as? String == "variants" { return parseVariantsDone(json) }
             guard let path = json["room_dir"] as? String, let charge = json["charge_credit"] as? Bool else { return nil }
             return .done(roomDir: path, chargeCredit: charge, calls: json["calls"] as? Int, seconds: json["seconds"] as? Double)
         case "error":
             return .error(code: json["code"] as? String, message: json["message"] as? String)
+        case "variant":
+            guard let v = RoomVariant.parse(json) else { return nil }
+            return .variant(v)
         default: return nil
         }
+    }
+
+    private static func parseVariantsDone(_ json: [String: Any]) -> RoomgenEvent? {
+        guard let sessionDir = json["session_dir"] as? String,
+              let originalJSON = json["original"] as? [String: Any],
+              let original = RoomVariant.parse(originalJSON),
+              let variantsJSON = json["variants"] as? [[String: Any]]
+        else { return nil }
+        guard original.id == RoomVariant.originalID, !sessionDir.isEmpty else { return nil }
+        let variants = variantsJSON.compactMap(RoomVariant.parse)
+        return .variantsDone(VariantManifest(
+            sessionDir: sessionDir, aspect: json["aspect"] as? String ?? "4:5",
+            original: original, variants: variants,
+            chargeCredit: json["charge_credit"] as? Bool ?? false,
+            calls: json["calls"] as? Int ?? 0, costUSD: (json["cost_usd"] as? NSNumber)?.doubleValue ?? 0,
+            seconds: (json["seconds"] as? NSNumber)?.doubleValue ?? 0))
     }
 }
 
@@ -283,6 +367,30 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
     }
 
     private func run(_ args: [String], kind: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
+        let output = configuration.output
+        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: output.path)) ?? [])
+        let created: Created = try await launch(args, kind: kind, progress: progress, finish: { created, elapsed in
+            "done \(created.room.directory.lastPathComponent) in \(elapsed)" + (created.calls.map { ", \($0) gateway calls" } ?? "")
+        }) { event in
+            guard case .done(let path, let charge, let calls, _) = event else { return nil }
+            let url = URL(fileURLWithPath: path, relativeTo: output.appendingPathComponent("", isDirectory: true)).standardizedFileURL
+            guard RoomCatalog.owns(url, under: output), !existing.contains(url.lastPathComponent), RoomCatalog.room(at: url) != nil else {
+                return .failure(.init(error: .generationFailed(""), code: "bad_room",
+                                      message: "roomgen reported \(url.lastPathComponent) but it is not a new, complete room in the rooms folder"))
+            }
+            return .success(Created(room: CreatedRoomResult(directory: url, chargesCredit: charge), calls: calls))
+        }
+        return created.room
+    }
+
+    struct Failure: Error { let error: RoomMakerError, code: String, message: String? }
+    struct Created: Sendable { let room: CreatedRoomResult, calls: Int? }
+
+    /// Runs roomgen with `--json-progress` and turns its JSON lines into a result. `progress` and `error` lines are handled here;
+    /// `decide` reads every other line and returns a result for the line that ends the run (nil: keep reading).
+    private func launch<T: Sendable>(_ args: [String], kind: String, progress: @escaping RoomProgressHandler,
+                                     finish: @escaping @Sendable (T, String) -> String,
+                                     decide: @escaping (RoomgenEvent) -> Result<T, Failure>?) async throws -> T {
         let process = Process()
         let pipe = Pipe(), errors = Pipe()
         let tail = StderrTail()
@@ -308,6 +416,7 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
         defer { lock.withLock { if active === process { active = nil } } }
         let started = Date()
         log("room maker: start \(kind) with \(process.executableURL?.path ?? "?") \(configuration.python == nil ? "" : configuration.executable)")
+        nonisolated(unsafe) let decide = decide
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
@@ -326,7 +435,6 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
                         return error
                     }
                     do {
-                        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: self.configuration.output.path)) ?? [])
                         do {
                             try self.lock.withLock {
                                 guard self.active === process else { throw RoomMakerError.cancelled }
@@ -340,7 +448,7 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
                         }
                         tail.drain(errors.fileHandleForReading)
                         defer { try? pipe.fileHandleForReading.close() }
-                        let outcome = self.readEvents(pipe.fileHandleForReading, existing: existing, progress: progress, log: { log($0 + " at " + elapsed()) })
+                        let outcome = Self.readEvents(pipe.fileHandleForReading, progress: progress, log: { log($0 + " at " + elapsed()) }, decide: decide)
                         process.waitUntilExit()
                         guard self.lock.withLock({ self.active === process }) else {
                             log("room maker: cancelled after \(elapsed()); roomgen stopped. Gateway calls already in flight may still be billed to us")
@@ -350,12 +458,12 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
                         case .failure(let failure):
                             if failure.error == .cancelled { log("room maker: roomgen reported cancelled after \(elapsed())"); throw RoomMakerError.cancelled }
                             throw fail(failure.error, code: failure.code, message: failure.message)
-                        case .success(let created):
+                        case .success(let value):
                             guard process.terminationStatus == 0, process.terminationReason == .exit else {
                                 throw fail(.generationFailed(""), code: "bad_exit", message: "roomgen reported done but did not exit cleanly")
                             }
-                            log("room maker: done \(created.room.directory.lastPathComponent) in \(elapsed())" + (created.calls.map { ", \($0) gateway calls" } ?? ""))
-                            continuation.resume(returning: created.room)
+                            log("room maker: " + finish(value, elapsed()))
+                            continuation.resume(returning: value)
                         }
                     } catch { continuation.resume(throwing: error as? RoomMakerError ?? .generationFailed("")) }
                 }
@@ -369,15 +477,14 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
         }
     }
 
-    struct Failure: Error { let error: RoomMakerError, code: String, message: String? }
-    struct Created { let room: CreatedRoomResult, calls: Int? }
-
-    private func readEvents(_ file: FileHandle, existing: Set<String>, progress: RoomProgressHandler,
-                            log: (String) -> Void) -> Result<Created, Failure> {
+    /// Reads JSON lines until roomgen closes stdout. The first `error` line or the first line `decide` settles is the result; a
+    /// rejected `done` is kept only as the reason when nothing better arrives.
+    static func readEvents<T>(_ file: FileHandle, progress: RoomProgressHandler, log: (String) -> Void,
+                              decide: (RoomgenEvent) -> Result<T, Failure>?) -> Result<T, Failure> {
         var buffer = Data()
-        var result: Result<Created, Failure>?
+        var result: Result<T, Failure>?
+        var rejected: Failure?
         var lastStage: String?
-        var rejectedDone: String?
         func consume(_ line: Data) {
             guard result == nil, let event = RoomgenEvent.parse(line) else { return }
             switch event {
@@ -389,14 +496,12 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
                 progress(.init(stage: stage.flatMap(RoomCreationStage.init(roomgen:)), fraction: fraction))
             case .error(let code, let message):
                 result = .failure(.init(error: .roomgen(code: code, message: message), code: code ?? "unknown", message: message))
-            case .done(let path, let charge, let calls, _):
-                let url = URL(fileURLWithPath: path, relativeTo: configuration.output.appendingPathComponent("", isDirectory: true)).standardizedFileURL
-                guard RoomCatalog.owns(url, under: configuration.output), !existing.contains(url.lastPathComponent),
-                      RoomCatalog.room(at: url) != nil else {
-                    rejectedDone = "roomgen reported \(url.lastPathComponent) but it is not a new, complete room in the rooms folder"
-                    return
+            default:
+                switch decide(event) {
+                case .success(let value)?: result = .success(value)
+                case .failure(let failure)?: rejected = failure
+                case nil: break
                 }
-                result = .success(.init(room: .init(directory: url, chargesCredit: charge), calls: calls))
             }
         }
         while true {
@@ -409,8 +514,75 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
             }
         }
         if !buffer.isEmpty { consume(buffer) }
-        return result ?? .failure(.init(error: .generationFailed(""), code: rejectedDone == nil ? "no_result" : "bad_room",
-                                        message: rejectedDone ?? "roomgen ended without a done or error event"))
+        return result ?? .failure(rejected ?? .init(error: .generationFailed(""), code: "no_result",
+                                                    message: "roomgen ended without a done or error event"))
+    }
+
+    // MARK: Variant picker flow
+
+    /// Step 1: `roomgen new --photo P --variants`. Each finished version arrives through `onVariant`; the run ends with the
+    /// session manifest. The session folder lives (hidden) in the rooms folder and holds a cleaned copy of the photo.
+    func generateVariants(photoURL: URL, hint: String?, onVariant: @escaping VariantHandler,
+                          progress: @escaping RoomProgressHandler) async throws -> VariantManifest {
+        var args = ["new", "--photo", photoURL.path, "--variants", "--out", configuration.output.path]
+        if let hint, !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { args += ["--prompt", try checked(hint)] }
+        let output = configuration.output
+        return try await launch(args, kind: "photo variants", progress: progress, finish: { manifest, elapsed in
+            "variants done session=\(URL(fileURLWithPath: manifest.sessionDir).lastPathComponent) tiles=\(manifest.tiles.map(\.id).joined(separator: ",")) in \(elapsed)"
+        }) { event in
+            switch event {
+            case .variant(let variant):
+                RoomMakerLog.write("room maker: variant \(variant.id) passed_gate=\(variant.passedGate)"
+                                   + (variant.identityScore.map { String(format: " identity=%.3f", $0) } ?? "") + (variant.retried ? " retried" : ""))
+                onVariant(variant)
+                return nil
+            case .variantsDone(let manifest):
+                guard Self.isVariantSession(URL(fileURLWithPath: manifest.sessionDir), under: output) else {
+                    return .failure(.init(error: .generationFailed(""), code: "bad_session",
+                                          message: "roomgen reported a variants session outside the rooms folder"))
+                }
+                return .success(manifest)
+            default: return nil
+            }
+        }
+    }
+
+    /// Step 2: `roomgen new --variant ID --variants-dir S`. roomgen deletes the session once the room exists.
+    func buildVariant(id: String, sessionDir: String, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
+        guard RoomVariant.buildableIDs.contains(id), Self.isVariantSession(URL(fileURLWithPath: sessionDir), under: configuration.output) else {
+            RoomMakerLog.write("room maker: refused build variant \(id): not a known version or session")
+            throw RoomMakerError.generationFailed("")
+        }
+        return try await run(["new", "--variant", id, "--variants-dir", sessionDir, "--out", configuration.output.path],
+                             kind: "build variant \(id)", progress: progress)
+    }
+
+    /// Removes a session folder the owner closed without choosing. Only a `.roomgen-variants-*` folder directly in this maker's
+    /// rooms folder is ever removed.
+    func discardVariants(sessionDir: String) {
+        let url = URL(fileURLWithPath: sessionDir)
+        guard Self.isVariantSession(url, under: configuration.output) else {
+            RoomMakerLog.write("room maker: kept \(url.lastPathComponent): not a variants session in the rooms folder")
+            return
+        }
+        do {
+            try FileManager.default.removeItem(at: url)
+            RoomMakerLog.write("room maker: deleted variants session \(url.lastPathComponent)")
+        } catch CocoaError.fileNoSuchFile {
+            RoomMakerLog.write("room maker: variants session \(url.lastPathComponent) was already gone")
+        } catch {
+            RoomMakerLog.write("room maker: could not delete variants session \(url.lastPathComponent): \(error.localizedDescription)")
+        }
+    }
+
+    static let variantSessionPrefix = ".roomgen-variants-"
+
+    static func isVariantSession(_ url: URL, under rooms: URL) -> Bool {
+        let session = url.standardizedFileURL.resolvingSymlinksInPath()
+        let parent = rooms.standardizedFileURL.resolvingSymlinksInPath()
+        return session.lastPathComponent.hasPrefix(variantSessionPrefix)
+            && session.lastPathComponent.count > variantSessionPrefix.count
+            && session.deletingLastPathComponent().path == parent.path
     }
 }
 

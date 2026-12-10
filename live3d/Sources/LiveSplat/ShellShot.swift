@@ -16,6 +16,8 @@
 //   UI_STATE=create|edit|photo|making|countdown|ready|failure   UI_PROMPT=<text> typed in the composer   UI_FOCUS=1 focus the field
 //   UI_STAGE=checking|designing|lighting|finishing   UI_FAILURE=connection|generator|photo|person|wording
 //   UI_CAMERA_FRAME=<image>   a real camera frame fills the picture instead of the set's still, so face clearance can be judged.
+//   UI_STATE=variants|variants-loading  UI_VARIANTS_DIR=<session>   the versions picker of "Use a photo of your room", from a
+//     roomgen session folder (manifest.json and thumbs/); variants-loading shows the first UI_VARIANTS_READY (default 2) versions.
 import SwiftUI
 import AppKit
 import AVFoundation
@@ -109,6 +111,17 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
             let stage = UIShot.env["UI_STAGE"].flatMap(RoomCreationStage.init(rawValue:)) ?? .lighting
             model.creationStatus = .working(editing: false, stage: stage, fraction: 0.5)
         case "countdown": model.creationStatus = .countdown(3)
+        case "variants", "variants-loading":
+            guard let dir = UIShot.env["UI_VARIANTS_DIR"], let manifest = VariantShot.manifest(in: URL(fileURLWithPath: dir)) else {
+                fail("UI_VARIANTS_DIR needs a roomgen session folder with manifest.json", 7)
+            }
+            let loading = UIShot.env["UI_STATE"] == "variants-loading"
+            let ready = loading ? Array(manifest.tiles.filter { $0.id != RoomVariant.originalID }.prefix(Int(UIShot.env["UI_VARIANTS_READY"] ?? "") ?? 2))
+                                : manifest.tiles
+            model.variantPicker = .init(tiles: ready, sessionDir: manifest.sessionDir, aspect: AppUIModel.aspect(manifest.aspect) ?? 0.8,
+                                        finished: !loading)
+            for tile in ready { if let path = tile.thumbPath, let image = NSImage(contentsOfFile: path) { model.variantImages[tile.id] = image } }
+            if loading { model.creationStatus = .working(editing: false, stage: .checking, fraction: 0.05 + 0.9 * Double(ready.count) / 3) }
         case "ready": model.creationStatus = .ready(model.roomID)
         case "failure":
             let errors: [String: RoomMakerError] = ["connection": .networkUnavailable(""), "photo": .photoUnusable(""),
@@ -197,6 +210,30 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
 
     private func fail(_ message: String, _ code: Int32) -> Never {
         FileHandle.standardError.write(Data("ui shot: \(message)\n".utf8)); exit(code)
+    }
+}
+
+/// A roomgen versions session for interface pictures. Paths in manifest.json are rebased onto the given folder, so a copied
+/// session works too.
+enum VariantShot {
+    static func manifest(in dir: URL) -> VariantManifest? {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
+              var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        func rebase(_ entry: [String: Any]) -> [String: Any] {
+            var e = entry
+            for key in ["image_path", "thumb_path"] {
+                guard let path = e[key] as? String else { continue }
+                let url = URL(fileURLWithPath: path)
+                let inThumbs = url.deletingLastPathComponent().lastPathComponent == "thumbs"
+                e[key] = (inThumbs ? dir.appendingPathComponent("thumbs") : dir).appendingPathComponent(url.lastPathComponent).path
+            }
+            return e
+        }
+        json["event"] = "done"; json["mode"] = "variants"; json["session_dir"] = dir.path
+        if let original = json["original"] as? [String: Any] { json["original"] = rebase(original) }
+        if let variants = json["variants"] as? [[String: Any]] { json["variants"] = variants.map(rebase) }
+        guard let line = try? JSONSerialization.data(withJSONObject: json), case .variantsDone(let m)? = RoomgenEvent.parse(line) else { return nil }
+        return m
     }
 }
 

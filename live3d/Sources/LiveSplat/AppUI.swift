@@ -128,6 +128,13 @@ extension Engine: RoomSwitching {}
     enum CreationStatus: Equatable {
         case idle, countdown(Int), working(editing: Bool, stage: RoomCreationStage?, fraction: Double?), ready(String)
     }
+    /// "Use a photo of your room": the versions to pick from (RoomsUI.swift VariantPickerCard).
+    struct VariantPickerState: Equatable {
+        var tiles: [RoomVariant] = []        // the versions that passed the identity gate so far; "Keep it as it is" comes at the end
+        var sessionDir = ""                  // known from the first version, confirmed by the done line
+        var aspect: CGFloat = 4.0 / 5.0      // the room's shape: 4:5 for a tall photo, 16:9 otherwise
+        var finished = false                 // all versions are in: a click now builds the room
+    }
     /// What the composer holds. It lives here, not in the view, so a failed or closed request can be edited and sent again.
     struct RoomDraft {
         var prompt = ""
@@ -140,7 +147,16 @@ extension Engine: RoomSwitching {}
     /// The last request sent, for Try again.
     @ObservationIgnored private var lastRequest: (mode: Composer, prompt: String, photo: RoomPhotoInput?)?
     var creationStatus: CreationStatus = .idle
+    var creationFraction: Double? {
+        if case .working(_, _, let fraction) = creationStatus { return fraction }
+        return nil
+    }
     var creationNotice: CreationNotice?
+    /// Non-nil from the moment a photo is sent until a version is clicked or the owner cancels.
+    var variantPicker: VariantPickerState?
+    var variantImages: [String: NSImage] = [:]
+    /// The session of the version being built. roomgen deletes it once the room exists; a failure or a cancel deletes it here.
+    @ObservationIgnored private var buildingVariantSession: String?
     /// Where the creation panels sit (RoomsUI.swift CreationLayout).
     var creationLayout = CreationLayout.current
     let credits: RoomCreationStore
@@ -431,31 +447,25 @@ extension Engine: RoomSwitching {}
                     guard let source = room.directory else { throw RoomMakerError.generationFailed("") }
                     result = try await maker.editRoom(sourceRoomURL: source, prompt: prompt, progress: progress)
                 case .create:
-                    if let input { result = try await maker.createRoom(photoURL: input, hint: prompt, progress: progress) }
-                    else { result = try await maker.createRoom(prompt: prompt, progress: progress) }
+                    if let input {
+                        // A photo of the owner's room: first the versions to pick from (pickVariant builds the chosen one).
+                        let manifest = try await makeVariants(photoURL: input, hint: prompt, job: job, progress: progress)
+                        try Task.checkCancellation()
+                        guard credits.pending?.id == job.id else { return }
+                        // The session holds roomgen's cleaned copy now: a raw camera frame or dropped picture is not kept.
+                        if let captured = job.tempPhoto { try? FileManager.default.removeItem(at: captured) }
+                        showVariants(manifest)
+                        creationTask = nil
+                        return
+                    }
+                    result = try await maker.createRoom(prompt: prompt, progress: progress)
                 }
                 try Task.checkCancellation()
-                guard credits.pending?.id == job.id else { return }
-                let catalog = readCatalog
-                let knownPictures = roomPictures
-                let (found, pictures) = await Task.detached(priority: .utility) {
-                    let found = catalog()
-                    let pictures = Dictionary(uniqueKeysWithValues: found.compactMap { room in
-                        (knownPictures[room.id] ?? RoomCatalog.picture(for: room)).map { (room.id, $0) }
-                    })
-                    return (found, pictures)
-                }.value
-                guard credits.pending?.id == job.id else { return }
-                applyCatalog(found, pictures: pictures)
-                guard let created = rooms.first(where: { $0.directory?.standardizedFileURL.path == result.directory.standardizedFileURL.path }) else {
-                    throw RoomMakerError.generationFailed("")
-                }
-                credits.finish(job.id, charge: result.chargesCredit)
-                draft = RoomDraft(); lastRequest = nil
-                creationStatus = .ready(created.id)
+                guard try await installCreatedRoom(result, job: job) else { return }
             } catch {
                 guard credits.pending?.id == job.id else { return }
                 credits.finish(job.id, charge: false)
+                closeVariants()
                 creationStatus = .idle
                 reportCreationError(error)
             }
@@ -463,16 +473,157 @@ extension Engine: RoomSwitching {}
         }
     }
 
-    /// The Cancel button of the wait card. The local generator stops at once and the reserved creation comes back. A gateway call
-    /// that was already sent may still be billed to Little Set; the owner is never charged.
+    /// Puts a room roomgen just made into the list and settles the reservation. False: the request was cancelled meanwhile.
+    @MainActor private func installCreatedRoom(_ result: CreatedRoomResult, job: PendingRoomCreation) async throws -> Bool {
+        guard credits.pending?.id == job.id else { return false }
+        let catalog = readCatalog
+        let knownPictures = roomPictures
+        let (found, pictures) = await Task.detached(priority: .utility) {
+            let found = catalog()
+            let pictures = Dictionary(uniqueKeysWithValues: found.compactMap { room in
+                (knownPictures[room.id] ?? RoomCatalog.picture(for: room)).map { (room.id, $0) }
+            })
+            return (found, pictures)
+        }.value
+        guard credits.pending?.id == job.id else { return false }
+        applyCatalog(found, pictures: pictures)
+        guard let created = rooms.first(where: { $0.directory?.standardizedFileURL.path == result.directory.standardizedFileURL.path }) else {
+            throw RoomMakerError.generationFailed("")
+        }
+        credits.finish(job.id, charge: result.chargesCredit)
+        draft = RoomDraft(); lastRequest = nil
+        creationStatus = .ready(created.id)
+        return true
+    }
+
+    /// The Cancel button of the wait card and of the versions picker. The local generator stops at once and the reserved creation
+    /// comes back; a versions session (it holds a cleaned copy of the photo) is deleted. A gateway call that was already sent may
+    /// still be billed to Little Set; the owner is never charged.
     func cancelRoomCreation() {
-        guard let job = credits.pending else { return }
-        RoomMakerLog.write(String(format: "room maker: owner pressed Cancel after %.1f s; reservation returned", Date().timeIntervalSince(job.startedAt)))
+        guard let job = credits.pending else { closeVariants(); return }
+        let choosing = variantPicker?.finished == true
+        RoomMakerLog.write(String(format: "room maker: owner pressed Cancel %@after %.1f s; reservation returned",
+                                  choosing ? "on the versions without choosing " : "", Date().timeIntervalSince(job.startedAt)))
         creationTask?.cancel()
         maker.cancelCurrentJob()
         credits.finish(job.id, charge: false)
         creationTask = nil
         creationStatus = .idle
+        closeVariants()
+    }
+
+    // MARK: Versions of the owner's room ("Use a photo of your room")
+
+    /// Step 1: roomgen checks the photo (nobody in it) and makes the improved versions. Each one appears in the picker as soon as
+    /// it passed the identity gate.
+    @MainActor private func makeVariants(photoURL: URL, hint: String, job: PendingRoomCreation,
+                                         progress: @escaping RoomProgressHandler) async throws -> VariantManifest {
+        withAnimation(CreationLayout.panelSpring) {
+            variantImages = [:]
+            variantPicker = VariantPickerState(aspect: Self.roomAspect(photoURL))
+        }
+        RoomMakerLog.write("room maker: versions requested for a photo" + (hint.isEmpty ? "" : " with a hint (\(hint.count) chars)"))
+        return try await maker.generateVariants(photoURL: photoURL, hint: hint, onVariant: { variant in
+            Task { @MainActor in self.addVariant(variant, job: job.id) }
+        }, progress: progress)
+    }
+
+    @MainActor private func addVariant(_ variant: RoomVariant, job: UUID) {
+        guard credits.pending?.id == job, var picker = variantPicker, !picker.finished else { return }
+        if picker.sessionDir.isEmpty, let image = variant.imagePath {          // <session>/<id>.png: Cancel can delete it now
+            picker.sessionDir = URL(fileURLWithPath: image).deletingLastPathComponent().path
+        }
+        if variant.pickable, variant.id != RoomVariant.originalID, !picker.tiles.contains(where: { $0.id == variant.id }) {
+            loadVariantImage(variant)
+            picker.tiles = RoomVariant.ordered(picker.tiles + [variant])
+        }
+        variantPicker = picker
+    }
+
+    @MainActor private func showVariants(_ manifest: VariantManifest) {
+        guard variantPicker != nil else { return }
+        let tiles = manifest.tiles
+        tiles.forEach(loadVariantImage)
+        var picker = VariantPickerState(tiles: tiles, sessionDir: manifest.sessionDir, finished: true)
+        if let aspect = Self.aspect(manifest.aspect) { picker.aspect = aspect }
+        variantPicker = picker
+        creationStatus = .idle
+        RoomMakerLog.write("room maker: versions ready to pick: \(tiles.map(\.id).joined(separator: ", ")) (session \(URL(fileURLWithPath: manifest.sessionDir).lastPathComponent), "
+                           + String(format: "%d calls, US$%.4f, %.1f s)", manifest.calls, manifest.costUSD, manifest.seconds))
+    }
+
+    @MainActor private func loadVariantImage(_ variant: RoomVariant) {
+        guard variantImages[variant.id] == nil, let path = variant.thumbPath ?? variant.imagePath,
+              let image = NSImage(contentsOfFile: path) else { return }
+        variantImages[variant.id] = image
+    }
+
+    /// Step 2: a click on a version builds the room from it (or from the photo as it is). Hover never gets here.
+    @MainActor func pickVariant(_ id: String) {
+        guard let picker = variantPicker, picker.finished, picker.tiles.contains(where: { $0.id == id }),
+              let job = credits.pending else { return }
+        let sessionDir = picker.sessionDir
+        RoomMakerLog.write("room maker: owner picked version \(id) (session \(URL(fileURLWithPath: sessionDir).lastPathComponent))")
+        buildingVariantSession = sessionDir
+        withAnimation(CreationLayout.panelSpring) {
+            variantPicker = nil
+            variantImages = [:]
+        }
+        creationStatus = .working(editing: false, stage: nil, fraction: nil)
+        creationTask = Task { @MainActor in
+            guard !Task.isCancelled, credits.pending?.id == job.id else { return }
+            do {
+                let progress: RoomProgressHandler = { update in
+                    Task { @MainActor in
+                        guard self.credits.pending?.id == job.id else { return }
+                        var shown: RoomCreationStage?
+                        if case .working(_, let stage, _) = self.creationStatus { shown = stage }
+                        let stage = [shown, update.stage].compactMap { $0 }.max()
+                        self.creationStatus = .working(editing: false, stage: stage, fraction: update.fraction)
+                    }
+                }
+                let result = try await maker.buildVariant(id: id, sessionDir: sessionDir, progress: progress)
+                try Task.checkCancellation()
+                buildingVariantSession = nil                                    // roomgen removed the session with the room in place
+                guard try await installCreatedRoom(result, job: job) else { return }
+                if case .ready(let created) = creationStatus {
+                    RoomMakerLog.write("room maker: room \(created) made from version \(id)")
+                }
+            } catch {
+                guard credits.pending?.id == job.id else { return }
+                credits.finish(job.id, charge: false)
+                closeVariants()
+                creationStatus = .idle
+                reportCreationError(error)
+            }
+            creationTask = nil
+        }
+    }
+
+    /// Closes the picker and deletes any versions session still on disk.
+    func closeVariants() {
+        let sessions = Set([variantPicker?.sessionDir, buildingVariantSession].compactMap { $0 }.filter { !$0.isEmpty })
+        if variantPicker != nil { withAnimation(CreationLayout.panelSpring) { variantPicker = nil } }
+        variantImages = [:]
+        buildingVariantSession = nil
+        for session in sessions { maker.discardVariants(sessionDir: session) }
+    }
+
+    /// The shape roomgen gives the room: a tall photo (width / height <= 0.9) stays 4:5, any other becomes 16:9.
+    static func roomAspect(_ photo: URL) -> CGFloat {
+        guard let source = CGImageSourceCreateWithURL(photo as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, w > 0, h > 0 else { return 4.0 / 5.0 }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let ratio = orientation >= 5 ? h / w : w / h                            // EXIF 5 to 8: the picture is turned a quarter
+        return ratio <= 0.9 ? 4.0 / 5.0 : 16.0 / 9.0
+    }
+
+    static func aspect(_ text: String) -> CGFloat? {
+        let parts = text.split(separator: ":").compactMap { Double($0) }
+        guard parts.count == 2, parts[0] > 0, parts[1] > 0 else { return nil }
+        return parts[0] / parts[1]
     }
 
     func tryCreatedRoom() {
@@ -1160,6 +1311,70 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
             }
             RoomMakerLog.write("room maker: dev-proof timed out after 420 s")
             NSApp.terminate(nil)
+        }
+    }
+    // Development proof of the photo flow (L019), off unless LITTLESET_DEV_PROOF_PHOTO is set: the real composer, RoomMaker and
+    // roomgen, photo -> versions -> LITTLESET_DEV_PROOF_VARIANT (default makeover) -> the new room selected. Every step goes to
+    // live.log; with LITTLESET_DEV_PROOF_DIR the window is captured at each step.
+    if let proofPhoto = ProcessInfo.processInfo.environment["LITTLESET_DEV_PROOF_PHOTO"], !proofPhoto.isEmpty {
+        let environment = ProcessInfo.processInfo.environment
+        let proofVariant = environment["LITTLESET_DEV_PROOF_VARIANT"].flatMap { RoomVariant.buildableIDs.contains($0) ? $0 : nil } ?? "makeover"
+        let proofDir = environment["LITTLESET_DEV_PROOF_DIR"]
+        Task { @MainActor in
+            func say(_ line: String) { RoomMakerLog.write("room maker: dev-proof-photo " + line) }
+            @MainActor func capture(_ name: String) {
+                guard let proofDir, !proofDir.isEmpty, let window = d.window else { return }
+                let out = URL(fileURLWithPath: proofDir).appendingPathComponent(name).path
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                proc.arguments = ["-x", "-o", "-l", String(window.windowNumber), out]
+                try? proc.run(); proc.waitUntilExit()
+                say("captured \(name) status=\(proc.terminationStatus)")
+            }
+            @MainActor func finish(_ line: String) { say(line); NSApp.terminate(nil) }
+            try? await Task.sleep(for: .seconds(4))
+            let photoURL = URL(fileURLWithPath: proofPhoto)
+            say("start photo=\(photoURL.lastPathComponent) variant=\(proofVariant)")
+            model.openComposer(.create)
+            model.draft.photo = .file(photoURL)
+            try? await Task.sleep(for: .seconds(1))
+            capture("photo-0-composer.png")
+            model.submitRoom(prompt: "", photo: .file(photoURL))
+            var shotLoading = false, picked = false, lastStage: RoomCreationStage?, lastTiles = 0
+            for _ in 0..<600 {
+                try? await Task.sleep(for: .seconds(1))
+                if case .working(_, let stage, _) = model.creationStatus, let stage, stage != lastStage {
+                    lastStage = stage; say("stage \(stage.rawValue)")
+                }
+                if let picker = model.variantPicker {
+                    if picker.tiles.count != lastTiles {
+                        lastTiles = picker.tiles.count
+                        say("tiles \(picker.tiles.map(\.id).joined(separator: ",")) session=\(picker.sessionDir)")
+                    }
+                    if !shotLoading, !picker.finished, !picker.tiles.isEmpty { capture("photo-1-loading.png"); shotLoading = true }
+                    if picker.finished, !picked {
+                        try? await Task.sleep(for: .seconds(1))
+                        capture("photo-2-picker.png")
+                        guard picker.tiles.contains(where: { $0.id == proofVariant }) else {
+                            return finish("failed: version \(proofVariant) is not offered (tiles \(picker.tiles.map(\.id)))")
+                        }
+                        say("session=\(picker.sessionDir) picking=\(proofVariant)")
+                        picked = true
+                        model.pickVariant(proofVariant)
+                    }
+                }
+                if case .ready(let createdID) = model.creationStatus {
+                    model.tryCreatedRoom()
+                    try? await Task.sleep(for: .seconds(6))
+                    capture("photo-3-selected.png")
+                    return finish("completed variant=\(proofVariant) room_id=\(createdID) selected=\(model.roomID)")
+                }
+                if model.variantPicker == nil, let notice = model.creationNotice, model.creationStatus == .idle {
+                    capture("photo-failed.png")
+                    return finish("failed cause=\(notice.cause.rawValue) title=\(notice.title)")
+                }
+            }
+            finish("timed out after 600 s")
         }
     }
     Task { @MainActor in
