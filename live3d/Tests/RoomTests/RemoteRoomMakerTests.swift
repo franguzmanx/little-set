@@ -117,6 +117,7 @@ final class RemoteRoomMakerTests: XCTestCase {
     }
     private let apiBase = URL(string: "https://api.littleset.test")!
     private let testToken = "signed-plan-token-demo-value-12345"
+    private let tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 
     override func setUpWithError() throws {
         base = fm.temporaryDirectory.appendingPathComponent("remote-room-tests-\(UUID().uuidString)", isDirectory: true)
@@ -144,13 +145,13 @@ final class RemoteRoomMakerTests: XCTestCase {
     private func makeMaker(
         plan: EffectivePlan = .pro(email: "buyer@example.com", confidence: .purchased),
         token: String? = nil,
-        creditsRemaining: Int? = 3,
+        roomsRemaining: Int? = 3,
         personDetector: any LocalPhotoPersonDetector = StubPersonDetector(result: false),
         pollInterval: Duration = .milliseconds(10),
-        onCreditsUpdated: (@Sendable (Int) -> Void)? = nil
+        onRoomsUpdated: (@Sendable (Int) -> Void)? = nil
     ) -> RemoteRoomMaker {
         let resolvedToken = token ?? testToken
-        let state = RemoteRoomAccountState(plan: plan, signedPlanToken: resolvedToken, creditsRemaining: creditsRemaining)
+        let state = RemoteRoomAccountState(plan: plan, signedPlanToken: resolvedToken, roomsRemaining: roomsRemaining)
         return RemoteRoomMaker(configuration: .init(
             apiBase: apiBase,
             roomsDirectory: roomsDir,
@@ -159,8 +160,33 @@ final class RemoteRoomMakerTests: XCTestCase {
             personDetector: personDetector,
             pollInterval: pollInterval,
             maxPollAttempts: 40,
-            onCreditsUpdated: onCreditsUpdated
+            onRoomsUpdated: onRoomsUpdated
         ))
+    }
+
+    private func makeInlineRoomPack(roomId: String = "oak-custom-101") throws -> [String: Any] {
+        var files: [String: [String: Any]] = [:]
+        let items = try fm.contentsOfDirectory(at: sampleRoom, includingPropertiesForKeys: [.isRegularFileKey])
+        for item in items {
+            let values = try item.resourceValues(forKeys: [.isRegularFileKey])
+            guard values.isRegularFile == true else { continue }
+            let data = try Data(contentsOf: item)
+            files[item.lastPathComponent] = [
+                "mimeType": "application/octet-stream",
+                "base64": data.base64EncodedString(),
+                "bytes": data.count,
+            ]
+        }
+        // Include nested roomgen/ aux assets just like the real server pack.
+        let tinyData = try XCTUnwrap(Data(base64Encoded: tinyPngBase64))
+        files["roomgen/normals_fused.png"] = ["mimeType": "image/png", "base64": tinyPngBase64, "bytes": tinyData.count]
+        files["roomgen/seg_classes.png"] = ["mimeType": "image/png", "base64": tinyPngBase64, "bytes": tinyData.count]
+        return [
+            "roomId": roomId,
+            "displayName": "Oak Custom",
+            "files": files,
+            "checkRoomPassed": true,
+        ]
     }
 
     private func makeSampleRoomZip(wrappedFolder: String = "rg-remote-room") throws -> Data {
@@ -208,7 +234,7 @@ final class RemoteRoomMakerTests: XCTestCase {
                 XCTFail("Free plan must not make HTTP calls")
                 return .json(500, [:])
             }
-            let maker = makeMaker(plan: freePlan, token: "free-token", creditsRemaining: 0)
+            let maker = makeMaker(plan: freePlan, token: "free-token", roomsRemaining: 0)
             do {
                 _ = try await maker.createRoom(prompt: "warm walnut study", progress: { _ in })
                 XCTFail("Expected upgradeRequired for \(freePlan)")
@@ -229,19 +255,19 @@ final class RemoteRoomMakerTests: XCTestCase {
         }
     }
 
-    func testPaidAccountWithZeroCreditsIsBlockedLocallyWithZeroHTTPCalls() async throws {
-        let maker = makeMaker(plan: .pro(email: "paid@example.com", confidence: .purchased), creditsRemaining: 0)
+    func testPaidAccountWithZeroRoomsIsBlockedLocallyWithZeroHTTPCalls() async throws {
+        let maker = makeMaker(plan: .pro(email: "paid@example.com", confidence: .purchased), roomsRemaining: 0)
         do {
             _ = try await maker.createRoom(prompt: "bright studio", progress: { _ in })
-            XCTFail("Expected upgradeRequired when creditsRemaining == 0")
+            XCTFail("Expected upgradeRequired when roomsRemaining == 0")
         } catch let error as RoomMakerError {
             XCTAssertEqual(error, .upgradeRequired)
         }
-        XCTAssertEqual(MockRoomURLProtocol.requests.count, 0, "0 credits must be blocked locally with 0 HTTP calls")
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 0, "0 rooms must be blocked locally with 0 HTTP calls")
     }
 
     func testMissingSignedPlanTokenIsBlockedLocallyWithZeroHTTPCalls() async throws {
-        let state = RemoteRoomAccountState(plan: .pro(email: "paid@example.com", confidence: .purchased), signedPlanToken: nil, creditsRemaining: 3)
+        let state = RemoteRoomAccountState(plan: .pro(email: "paid@example.com", confidence: .purchased), signedPlanToken: nil, roomsRemaining: 3)
         let maker = RemoteRoomMaker(configuration: .init(
             apiBase: apiBase,
             roomsDirectory: roomsDir,
@@ -259,108 +285,189 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertEqual(MockRoomURLProtocol.requests.count, 0)
     }
 
-    // MARK: 2. Bearer token, generate, polling, bundle unpack
+    // MARK: 2. Two-stage server contract: balance, preview, re-roll, still-edit, build, inline roomPack unpack
 
-    func testWordsGenerationSendsBearerTokenPollsProgressAndUnpacksBundle() async throws {
-        let zipData = try makeSampleRoomZip(wrappedFolder: "oak-custom")
-        let pollLock = NSLock()
+    func testFetchBalanceReportsRoomsRemainingAndPacks() async throws {
+        let token = testToken
+        MockRoomURLProtocol.reset { req in
+            XCTAssertEqual(req.method, "GET")
+            XCTAssertEqual(req.url.path, "/api/rooms/balance")
+            XCTAssertEqual(req.headers["Authorization"], "Bearer \(token)")
+            return .json(200, [
+                "roomsRemaining": 3,
+                "roomsReserved": 0,
+                "totalPurchased": 3,
+                "totalSpent": 0,
+                "packs": [
+                    ["id": "pack_5", "label": "5 more rooms", "rooms": 5, "priceUsd": 9.99],
+                    ["id": "pack_15", "label": "15 more rooms", "rooms": 15, "priceUsd": 24.99],
+                ],
+            ])
+        }
+        let maker = makeMaker(roomsRemaining: nil)
+        let balance = try await maker.fetchBalance()
+        XCTAssertEqual(balance.roomsRemaining, 3)
+        XCTAssertEqual(balance.roomsReserved, 0)
+        XCTAssertEqual(balance.totalPurchased, 3)
+        XCTAssertEqual(balance.packs.count, 2)
+        XCTAssertEqual(balance.packs[0].label, "5 more rooms")
+        XCTAssertEqual(balance.packs[1].label, "15 more rooms")
+        XCTAssertEqual(maker.lastKnownRoomsRemaining, 3)
+    }
+
+    func testTwoStagePreviewRerollEditAndInlinePackBuild() async throws {
+        let packData = try JSONSerialization.data(withJSONObject: try makeInlineRoomPack(roomId: "oak-custom-101"))
+        let png = tinyPngBase64
+        let previewLock = NSLock()
+        nonisolated(unsafe) var previewCount = 0
         nonisolated(unsafe) var pollCount = 0
-        let bundleURL = "https://cdn.storage.test/bundles/job-101.zip"
 
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/generate" {
-                return .json(202, [
-                    "jobId": "job-101",
-                    "status": "queued",
-                    "creditsRemaining": 2,
-                ])
-            }
-            if req.method == "GET" && req.url.path == "/api/rooms/jobs/job-101" {
-                let n = pollLock.withLock { () -> Int in pollCount += 1; return pollCount }
-                if n == 1 {
-                    return .json(200, ["jobId": "job-101", "status": "running", "stage": "day", "fraction": 0.35])
+            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+                let body = req.jsonBody ?? [:]
+                let n = previewLock.withLock { () -> Int in previewCount += 1; return previewCount }
+                if n > 2 && body["sessionId"] != nil && body["editPrompt"] == nil {
+                    return .json(409, [
+                        "error": "preview_cap_reached",
+                        "previewsUsed": 2,
+                        "maxPreviews": 2,
+                    ])
                 }
-                if n == 2 {
-                    return .json(200, ["jobId": "job-101", "status": "running", "stage": "lighting", "fraction": 0.72])
-                }
+                let pid = "pv-\(n)"
                 return .json(200, [
-                    "jobId": "job-101",
-                    "status": "completed",
-                    "stage": "pack",
-                    "fraction": 1.0,
-                    "roomId": "oak-custom-101",
-                    "bundleUrl": bundleURL,
-                    "chargesCredit": true,
-                    "creditsRemaining": 2,
+                    "sessionId": "rs-two-stage-1",
+                    "kind": body["kind"] as? String ?? "words",
+                    "previewsUsed": n,
+                    "maxPreviews": 2,
+                    "roomsRemaining": 2,
+                    "previewId": pid,
+                    "previewImageBase64": png,
+                    "previewMimeType": "image/png",
+                    "previews": [[
+                        "previewId": pid,
+                        "mimeType": "image/png",
+                        "imageBase64": png,
+                        "aspectRatio": "16:9",
+                    ]],
                 ])
             }
-            if req.method == "GET" && req.url.absoluteString == bundleURL {
-                return .binary(200, zipData)
+            if req.method == "POST" && req.url.path == "/api/rooms/build" {
+                let body = req.jsonBody ?? [:]
+                XCTAssertEqual(body["sessionId"] as? String, "rs-two-stage-1")
+                XCTAssertEqual(body["previewId"] as? String, "pv-2")
+                return .json(202, [
+                    "jobId": "job-inline-1",
+                    "sessionId": "rs-two-stage-1",
+                    "previewId": "pv-2",
+                    "status": "queued",
+                    "stage": "queued",
+                    "progress": 0.05,
+                    "roomsRemaining": 2,
+                ])
+            }
+            if req.method == "GET" && req.url.path == "/api/rooms/jobs/job-inline-1" {
+                let p = previewLock.withLock { () -> Int in pollCount += 1; return pollCount }
+                if p == 1 {
+                    return .json(200, ["jobId": "job-inline-1", "status": "running", "stage": "extend", "progress": 0.35])
+                }
+                if p == 2 {
+                    return .json(200, ["jobId": "job-inline-1", "status": "running", "stage": "depth_normals", "progress": 0.75])
+                }
+                let packObj = (try? JSONSerialization.jsonObject(with: packData)) as? [String: Any] ?? [:]
+                return .json(200, [
+                    "jobId": "job-inline-1",
+                    "status": "completed",
+                    "stage": "completed",
+                    "progress": 1.0,
+                    "roomCharged": true,
+                    "refunded": false,
+                    "roomsRemaining": 2,
+                    "roomPack": packObj,
+                ])
             }
             return .json(404, ["error": "not_found"])
         }
 
         let stageLock = NSLock()
         nonisolated(unsafe) var stages: [RoomCreationStage] = []
-        nonisolated(unsafe) var updatedCredits: Int?
-        let maker = makeMaker(onCreditsUpdated: { c in stageLock.withLock { updatedCredits = c } })
+        nonisolated(unsafe) var updatedRooms: Int?
+        let maker = makeMaker(onRoomsUpdated: { c in stageLock.withLock { updatedRooms = c } })
 
-        let result = try await maker.createRoom(prompt: "warm oak studio with plants") { update in
-            if let stage = update.stage {
-                stageLock.withLock { stages.append(stage) }
-            }
+        // 1. Preview
+        let s1 = try await maker.createPreview(prompt: "warm oak studio with plants")
+        XCTAssertEqual(s1.sessionId, "rs-two-stage-1")
+        XCTAssertEqual(s1.previewsUsed, 1)
+        XCTAssertEqual(s1.roomsRemaining, 2)
+        XCTAssertEqual(s1.latestPreview.previewId, "pv-1")
+
+        // 2. Typed still-edit on preview
+        let s2 = try await maker.editPreview(sessionId: s1.sessionId, basePreviewId: "pv-1", editPrompt: "warmer desk lamp")
+        XCTAssertEqual(s2.previewsUsed, 2)
+        XCTAssertEqual(s2.latestPreview.previewId, "pv-2")
+
+        // 3. Re-roll past cap returns previewLimitReached
+        do {
+            _ = try await maker.rerollPreview(sessionId: s1.sessionId)
+            XCTFail("Expected previewLimitReached")
+        } catch let error as RoomMakerError {
+            XCTAssertEqual(error, .previewLimitReached(used: 2, max: 2))
+            let notice = try XCTUnwrap(CreationNotice.failure(error))
+            XCTAssertEqual(notice.cause, .previewLimit)
+            XCTAssertFalse(notice.title.contains("\u{2014}"))
+            XCTAssertFalse((notice.detail ?? "").contains("\u{2014}"))
         }
 
-        XCTAssertTrue(result.chargesCredit)
-        XCTAssertEqual(result.directory.lastPathComponent, "oak-custom-101")
-        XCTAssertTrue(RoomCatalog.owns(result.directory, under: roomsDir))
-        XCTAssertNotNil(RoomCatalog.room(at: result.directory))
-        XCTAssertEqual(stageLock.withLock { updatedCredits }, 2)
-        XCTAssertEqual(maker.lastKnownCreditsRemaining, 2)
+        // 4. Build confirmed preview and unpack inline roomPack (including roomgen/ subdirectory)
+        let built = try await maker.buildRoom(sessionId: s1.sessionId, previewId: "pv-2") { update in
+            if let st = update.stage { stageLock.withLock { stages.append(st) } }
+        }
+        XCTAssertTrue(built.chargesCredit)
+        XCTAssertEqual(built.directory.lastPathComponent, "oak-custom-101")
+        XCTAssertTrue(RoomCatalog.owns(built.directory, under: roomsDir))
+        XCTAssertNotNil(RoomCatalog.room(at: built.directory))
+        XCTAssertTrue(fm.fileExists(atPath: built.directory.appendingPathComponent("roomgen/normals_fused.png").path))
+        XCTAssertTrue(fm.fileExists(atPath: built.directory.appendingPathComponent("roomgen/seg_classes.png").path))
+        XCTAssertEqual(stageLock.withLock { updatedRooms }, 2)
+        XCTAssertEqual(maker.lastKnownRoomsRemaining, 2)
 
         let seenStages = stageLock.withLock { stages }
         XCTAssertTrue(seenStages.contains(.checking))
         XCTAssertTrue(seenStages.contains(.designing))
         XCTAssertTrue(seenStages.contains(.lighting))
         XCTAssertTrue(seenStages.contains(.finishing))
-
-        let requests = MockRoomURLProtocol.requests
-        let genReq = try XCTUnwrap(requests.first { $0.url.path == "/api/rooms/generate" })
-        XCTAssertEqual(genReq.method, "POST")
-        XCTAssertEqual(genReq.headers["Authorization"], "Bearer \(testToken)")
-        let genJSON = try XCTUnwrap(genReq.jsonBody)
-        XCTAssertEqual(genJSON["mode"] as? String, "words")
-        XCTAssertEqual(genJSON["prompt"] as? String, "warm oak studio with plants")
-        XCTAssertNil(genJSON["photoBase64"])
-        XCTAssertNil(genJSON["baseRoomId"])
-
-        let pollReqs = requests.filter { $0.url.path == "/api/rooms/jobs/job-101" }
-        XCTAssertEqual(pollReqs.count, 3)
-        for p in pollReqs {
-            XCTAssertEqual(p.method, "GET")
-            XCTAssertEqual(p.headers["Authorization"], "Bearer \(testToken)")
-        }
-
-        let dlReq = try XCTUnwrap(requests.first { $0.url.absoluteString == bundleURL })
-        XCTAssertNil(dlReq.headers["Authorization"], "Bearer token must never be forwarded to third-party storage hosts")
     }
 
-    func testPhotoAndEditModesSendExpectedPayloads() async throws {
+    func testPhotoAndEditModesSendTwoStagePreviewAndBuildPayloads() async throws {
         let zipData = try makeSampleRoomZip(wrappedFolder: "photo-room")
+        let png = tinyPngBase64
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/generate" {
-                return .json(200, ["jobId": "job-mode", "status": "queued", "creditsRemaining": 1])
+            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+                let body = req.jsonBody ?? [:]
+                return .json(200, [
+                    "sessionId": "rs-mode-1",
+                    "kind": body["kind"] as? String ?? "photo",
+                    "previewsUsed": 1,
+                    "maxPreviews": 3,
+                    "roomsRemaining": 1,
+                    "previewId": "pv-mode-1",
+                    "previewImageBase64": png,
+                    "previewMimeType": "image/png",
+                ])
+            }
+            if req.method == "POST" && req.url.path == "/api/rooms/build" {
+                return .json(202, ["jobId": "job-mode", "status": "queued", "roomsRemaining": 1])
             }
             if req.method == "GET" && req.url.path == "/api/rooms/jobs/job-mode" {
                 return .json(200, [
                     "jobId": "job-mode",
                     "status": "completed",
                     "roomId": "mode-room",
-                    "bundleUrl": "https://api.littleset.test/bundles/job-mode.zip",
-                    "chargesCredit": true,
+                    "bundleUrl": "https://cdn.storage.test/bundles/job-mode.zip",
+                    "roomCharged": true,
+                    "roomsRemaining": 1,
                 ])
             }
-            if req.method == "GET" && req.url.path == "/bundles/job-mode.zip" {
+            if req.method == "GET" && req.url.absoluteString == "https://cdn.storage.test/bundles/job-mode.zip" {
                 return .binary(200, zipData)
             }
             return .json(404, [:])
@@ -371,37 +478,51 @@ final class RemoteRoomMakerTests: XCTestCase {
         let created = try await maker.createRoom(photoURL: photoURL, hint: "warmer lamp", progress: { _ in })
         XCTAssertNotNil(RoomCatalog.room(at: created.directory))
 
-        let photoGen = try XCTUnwrap(MockRoomURLProtocol.requests.first { $0.url.path == "/api/rooms/generate" })
-        let photoJSON = try XCTUnwrap(photoGen.jsonBody)
-        XCTAssertEqual(photoJSON["mode"] as? String, "photo")
+        let photoPrev = try XCTUnwrap(MockRoomURLProtocol.requests.first { $0.url.path == "/api/rooms/preview" })
+        let photoJSON = try XCTUnwrap(photoPrev.jsonBody)
+        XCTAssertEqual(photoJSON["kind"] as? String, "photo")
         XCTAssertEqual(photoJSON["prompt"] as? String, "warmer lamp")
         let b64 = try XCTUnwrap(photoJSON["photoBase64"] as? String)
         XCTAssertFalse(b64.isEmpty)
         XCTAssertNotNil(Data(base64Encoded: b64))
 
+        let dlReq = try XCTUnwrap(MockRoomURLProtocol.requests.first { $0.url.absoluteString == "https://cdn.storage.test/bundles/job-mode.zip" })
+        XCTAssertNil(dlReq.headers["Authorization"], "Bearer token must never be forwarded to third-party storage hosts")
+
         let edited = try await maker.editRoom(sourceRoomURL: created.directory, prompt: "add a plant", progress: { _ in })
         XCTAssertNotNil(RoomCatalog.room(at: edited.directory))
         XCTAssertNotEqual(edited.directory.lastPathComponent, created.directory.lastPathComponent, "Edit saves a separate copy")
 
-        let editGen = try XCTUnwrap(MockRoomURLProtocol.requests.last { $0.url.path == "/api/rooms/generate" })
-        let editJSON = try XCTUnwrap(editGen.jsonBody)
-        XCTAssertEqual(editJSON["mode"] as? String, "edit")
+        let editPrev = try XCTUnwrap(MockRoomURLProtocol.requests.last { $0.url.path == "/api/rooms/preview" })
+        let editJSON = try XCTUnwrap(editPrev.jsonBody)
+        XCTAssertEqual(editJSON["kind"] as? String, "edit")
         XCTAssertEqual(editJSON["prompt"] as? String, "add a plant")
-        XCTAssertEqual(editJSON["baseRoomId"] as? String, created.directory.lastPathComponent)
+        XCTAssertEqual(editJSON["sourceRoomId"] as? String, created.directory.lastPathComponent)
     }
 
-    // MARK: 3. Cancel triggers POST /api/rooms/jobs/<jobId>/cancel
+    // MARK: 3. Cancel & failure refund handling
 
-    func testCancelSendsCancelEndpointWithBearerToken() async throws {
+    func testCancelSendsCancelEndpointWithBearerTokenAndUpdatesRoomsRemaining() async throws {
         let cancelCalled = expectation(description: "POST /api/rooms/jobs/job-cancel-9/cancel called")
         let pollReached = expectation(description: "first poll reached")
         let onceLock = NSLock()
         nonisolated(unsafe) var fulfilledPoll = false
         nonisolated(unsafe) var fulfilledCancel = false
+        let png = tinyPngBase64
 
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/generate" {
-                return .json(202, ["jobId": "job-cancel-9", "status": "queued", "creditsRemaining": 2])
+            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+                return .json(200, [
+                    "sessionId": "rs-cancel-9",
+                    "previewsUsed": 1,
+                    "maxPreviews": 5,
+                    "roomsRemaining": 2,
+                    "previewId": "pv-cancel-9",
+                    "previewImageBase64": png,
+                ])
+            }
+            if req.method == "POST" && req.url.path == "/api/rooms/build" {
+                return .json(202, ["jobId": "job-cancel-9", "status": "queued", "roomsRemaining": 2])
             }
             if req.method == "GET" && req.url.path == "/api/rooms/jobs/job-cancel-9" {
                 let shouldFulfill = onceLock.withLock { () -> Bool in
@@ -409,7 +530,7 @@ final class RemoteRoomMakerTests: XCTestCase {
                     return false
                 }
                 if shouldFulfill { pollReached.fulfill() }
-                return .json(200, ["jobId": "job-cancel-9", "status": "running", "stage": "day", "fraction": 0.2])
+                return .json(200, ["jobId": "job-cancel-9", "status": "running", "stage": "night", "progress": 0.2])
             }
             if req.method == "POST" && req.url.path == "/api/rooms/jobs/job-cancel-9/cancel" {
                 let shouldFulfill = onceLock.withLock { () -> Bool in
@@ -417,7 +538,7 @@ final class RemoteRoomMakerTests: XCTestCase {
                     return false
                 }
                 if shouldFulfill { cancelCalled.fulfill() }
-                return .json(200, ["status": "cancelled", "refunded": true])
+                return .json(200, ["status": "cancelled", "refunded": true, "roomsRemaining": 3])
             }
             return .json(404, [:])
         }
@@ -445,6 +566,45 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertEqual(cancelReqs.first?.headers["Authorization"], "Bearer \(testToken)")
     }
 
+    func testBuildFailureRefundRestoresRoomsRemaining() async throws {
+        let png = tinyPngBase64
+        MockRoomURLProtocol.reset { req in
+            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+                return .json(200, [
+                    "sessionId": "rs-fail-1",
+                    "previewsUsed": 1,
+                    "maxPreviews": 5,
+                    "roomsRemaining": 2,
+                    "previewId": "pv-fail-1",
+                    "previewImageBase64": png,
+                ])
+            }
+            if req.method == "POST" && req.url.path == "/api/rooms/build" {
+                return .json(202, ["jobId": "job-fail-1", "status": "queued", "roomsRemaining": 2])
+            }
+            if req.method == "GET" && req.url.path == "/api/rooms/jobs/job-fail-1" {
+                return .json(200, [
+                    "jobId": "job-fail-1",
+                    "status": "failed",
+                    "errorCode": "gateway_error",
+                    "error": "Gateway temporary failure",
+                    "refunded": true,
+                    "roomsRemaining": 3,
+                ])
+            }
+            return .json(404, [:])
+        }
+
+        let maker = makeMaker()
+        do {
+            _ = try await maker.createRoom(prompt: "quiet study", progress: { _ in })
+            XCTFail("Expected generationFailed")
+        } catch let error as RoomMakerError {
+            XCTAssertFalse(error.chargesCredit)
+        }
+        XCTAssertEqual(maker.lastKnownRoomsRemaining, 3, "Failed build refund must restore cached roomsRemaining")
+    }
+
     // MARK: 4. 401 / 402 / 429 error mapping & crisp notices (zero em-dashes)
 
     func testHTTP401MapsToSignInRequiredWithCrispNotice() async throws {
@@ -464,9 +624,18 @@ final class RemoteRoomMakerTests: XCTestCase {
         }
     }
 
-    func testHTTP402MapsToUpgradeRequiredAndCachesZeroCredits() async throws {
-        MockRoomURLProtocol.reset { _ in .json(402, ["error": "insufficient_credits"]) }
-        let maker = makeMaker(creditsRemaining: nil)
+    func testHTTP402NoRoomsRemainingMapsToUpgradeRequiredAndCachesZeroRooms() async throws {
+        MockRoomURLProtocol.reset { _ in
+            .json(402, [
+                "error": "no_rooms_remaining",
+                "roomsRemaining": 0,
+                "packs": [
+                    ["id": "pack_5", "label": "5 more rooms", "rooms": 5, "priceUsd": 9.99],
+                    ["id": "pack_15", "label": "15 more rooms", "rooms": 15, "priceUsd": 24.99],
+                ],
+            ])
+        }
+        let maker = makeMaker(roomsRemaining: nil)
         do {
             _ = try await maker.createRoom(prompt: "minimal desk", progress: { _ in })
             XCTFail("Expected upgradeRequired")
@@ -481,6 +650,8 @@ final class RemoteRoomMakerTests: XCTestCase {
             XCTAssertFalse(detail.contains("\u{2014}"))
         }
         XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+        XCTAssertEqual(maker.lastKnownRoomsRemaining, 0)
+        XCTAssertEqual(maker.lastKnownPacks.count, 2)
 
         // Follow-up call with same token is now guarded locally with 0 additional HTTP calls.
         do {
@@ -489,7 +660,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         } catch let error as RoomMakerError {
             XCTAssertEqual(error, .upgradeRequired)
         }
-        XCTAssertEqual(MockRoomURLProtocol.requests.count, 1, "Second call after 402 should hit local 0-credit guard")
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 1, "Second call after 402 should hit local 0-room guard")
     }
 
     func testHTTP429MapsToRateLimitedWithCrispNotice() async throws {
@@ -516,7 +687,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         let remoteConfig = RemoteRoomMaker.Configuration(
             apiBase: apiBase,
             roomsDirectory: roomsDir,
-            accountState: { .init(plan: .anonymousFree, signedPlanToken: nil, creditsRemaining: 0) },
+            accountState: { .init(plan: .anonymousFree, signedPlanToken: nil, roomsRemaining: 0) },
             sessionConfiguration: makeSessionConfig()
         )
         let shipping = RoomMakerFactory.makeDefault(environment: [:], configURL: missingConfig, remote: remoteConfig)
@@ -526,6 +697,10 @@ final class RemoteRoomMakerTests: XCTestCase {
         try JSONEncoder().encode(["executable": "/usr/bin/true", "rooms_dir": roomsDir.path]).write(to: devConfig)
         let localDev = RoomMakerFactory.makeDefault(environment: [:], configURL: devConfig, remote: remoteConfig)
         XCTAssertTrue(localDev is LocalScriptRoomMaker)
+    }
+
+    private nonisolated static func makeCatalogReader(bundled: URL, user: URL) -> () -> [RoomInfo] {
+        { RoomCatalog.discover(bundled: bundled, user: user, development: nil, packaged: true) }
     }
 
     @MainActor func testAppUIModelWithRemoteRoomMakerBlocksPersonPhotoWithoutVariantPickerOrNetwork() async throws {
@@ -542,8 +717,9 @@ final class RemoteRoomMakerTests: XCTestCase {
             defaults: defaults,
             maker: maker,
             ownedRoot: roomsDir,
-            readCatalog: { RoomCatalog.discover(bundled: self.bundledDir, user: self.roomsDir, development: nil, packaged: true) }
+            readCatalog: Self.makeCatalogReader(bundled: bundledDir, user: roomsDir)
         )
+        ui.readOnly = true
         ui.openComposer(.create)
         ui.submitRoom(prompt: "", photo: .file(sampleRoom.appendingPathComponent("beauty.jpg")))
         let deadline = ContinuousClock.now + .seconds(4)
@@ -554,6 +730,75 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertNil(ui.variantPicker)
         XCTAssertNil(ui.credits.pending)
         XCTAssertEqual(MockRoomURLProtocol.requests.count, 0)
+    }
+
+    @MainActor func testAppUIModelPreviewFirstFlowUpdatesRoomsRemainingAndBuilds() async throws {
+        let original = bundledDir.appendingPathComponent("original", isDirectory: true)
+        try fm.copyItem(at: sampleRoom, to: original)
+        let packData = try JSONSerialization.data(withJSONObject: try makeInlineRoomPack(roomId: "preview-first-room"))
+        let png = tinyPngBase64
+        let suite = "RemoteRoomMakerTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        MockRoomURLProtocol.reset { req in
+            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+                let body = req.jsonBody ?? [:]
+                let isReroll = body["sessionId"] != nil
+                let pid = isReroll ? "pv-ui-2" : "pv-ui-1"
+                return .json(200, [
+                    "sessionId": "rs-ui-1",
+                    "kind": "words",
+                    "previewsUsed": isReroll ? 2 : 1,
+                    "maxPreviews": 5,
+                    "roomsRemaining": 2,
+                    "previewId": pid,
+                    "previewImageBase64": png,
+                ])
+            }
+            if req.method == "POST" && req.url.path == "/api/rooms/build" {
+                return .json(202, ["jobId": "job-ui-1", "status": "queued", "roomsRemaining": 2])
+            }
+            if req.method == "GET" && req.url.path == "/api/rooms/jobs/job-ui-1" {
+                let packObj = (try? JSONSerialization.jsonObject(with: packData)) as? [String: Any] ?? [:]
+                return .json(200, [
+                    "jobId": "job-ui-1",
+                    "status": "completed",
+                    "roomCharged": true,
+                    "roomsRemaining": 2,
+                    "roomPack": packObj,
+                ])
+            }
+            return .json(404, [:])
+        }
+
+        let maker = makeMaker()
+        let ui = AppUIModel(
+            engine: nil,
+            setDir: original.path,
+            defaults: defaults,
+            maker: maker,
+            ownedRoot: roomsDir,
+            readCatalog: Self.makeCatalogReader(bundled: bundledDir, user: roomsDir)
+        )
+        ui.readOnly = true
+        ui.openComposer(.create)
+        await ui.requestRemotePreview(prompt: "warm cedar desk")
+        XCTAssertEqual(ui.remoteRoomsRemaining, 2)
+        XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "pv-ui-1")
+
+        await ui.rerollRemotePreview()
+        XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "pv-ui-2")
+        XCTAssertEqual(ui.remotePreview?.previewsUsed, 2)
+
+        ui.confirmRemotePreviewBuild()
+        let deadline = ContinuousClock.now + .seconds(4)
+        while ui.creationStatus != .ready("preview-first-room"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(ui.creationStatus, .ready("preview-first-room"))
+        XCTAssertEqual(ui.remoteRoomsRemaining, 2)
+        XCTAssertNil(ui.remotePreview)
     }
 
     // MARK: 6. Hygiene: zero hardcoded secrets, paths, team IDs, em-dashes; logs scrubbed
@@ -582,7 +827,7 @@ final class RemoteRoomMakerTests: XCTestCase {
             (#"\bghp_[A-Za-z0-9]{20,}"#, "GitHub token literal"),
             (#"\beyJ[A-Za-z0-9_\-]{12,}\.[A-Za-z0-9_\-]{12,}\.[A-Za-z0-9_\-]{12,}"#, "JWT literal"),
         ]
-        for filename in ["RemoteRoomMaker.swift", "RoomMaker.swift"] {
+        for filename in ["RemoteRoomMaker.swift", "RoomMaker.swift", "L10n.swift", "AppUI.swift", "RoomsUI.swift"] {
             let content = try String(contentsOf: sourcesDir.appendingPathComponent(filename), encoding: .utf8)
             XCTAssertFalse(content.contains("/Users/"), "\(filename) must not contain hardcoded /Users/ paths")
             XCTAssertFalse(content.contains("\u{2014}"), "\(filename) must not contain em-dashes")

@@ -12,10 +12,10 @@ enum RoomCreationStage: String, Sendable, Equatable, CaseIterable, Comparable {
 
     init?(roomgen stage: String) {
         switch stage {
-        case "validate", "person_check": self = .checking
+        case "validate", "person_check", "queued": self = .checking
         case "day", "extend", "beauty": self = .designing
-        case "night", "glass", "balls", "lighting", "depth": self = .lighting
-        case "pack", "check", "package": self = .finishing
+        case "night", "glass", "balls", "lighting", "depth", "seg", "depth_normals": self = .lighting
+        case "pack", "check", "check_room", "package": self = .finishing
         default: return nil
         }
     }
@@ -40,6 +40,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
     case networkUnavailable(String), cancelled, generationFailed(String), noCreditsRemaining, comingSoon
     case photoUnusable(String)
     case upgradeRequired, signInRequired, rateLimited
+    case previewLimitReached(used: Int, max: Int)
 
     var chargesCredit: Bool { false }
     var errorDescription: String? {
@@ -57,6 +58,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .upgradeRequired: return L10n.t("maker.upgrade")
         case .signInRequired: return L10n.t("maker.signIn")
         case .rateLimited: return L10n.t("maker.rateLimit")
+        case .previewLimitReached(let used, let max): return L10n.f("maker.previewLimit", used, max)
         }
     }
 
@@ -729,7 +731,7 @@ final class RoomCameraPhoto: @unchecked Sendable {
 /// and the buttons that do it. A failed creation always says that nothing was charged.
 struct CreationNotice: Equatable {
     enum Action: String, Equatable { case retry, editDescription, choosePhoto, openLog, upgrade, signIn, dismiss }
-    enum Cause: String, Equatable { case connection, person, photo, wording, tooLong, empty, generator, noCredits, upgrade, signIn, rateLimit, comingSoon, other }
+    enum Cause: String, Equatable { case connection, person, photo, wording, tooLong, empty, generator, noCredits, upgrade, signIn, rateLimit, previewLimit, comingSoon, other }
 
     let cause: Cause
     let title: String
@@ -765,6 +767,8 @@ struct CreationNotice: Equatable {
         case .upgradeRequired: return make(.upgrade, "upgrade", L10n.t("maker.upgrade"), [.upgrade])
         case .signInRequired: return make(.signIn, "signIn", L10n.t("maker.signIn"), [.signIn])
         case .rateLimited: return make(.rateLimit, "rateLimit", L10n.t("maker.rateLimit"), [.retry])
+        case .previewLimitReached(let used, let max):
+            return CreationNotice(cause: .previewLimit, title: L10n.t("maker.fail.previewLimit"), detail: L10n.f("maker.previewLimit", used, max), actions: [.dismiss])
         case .comingSoon: return CreationNotice(cause: .comingSoon, title: L10n.t("maker.soon"), detail: nil, actions: [.dismiss])
         }
     }

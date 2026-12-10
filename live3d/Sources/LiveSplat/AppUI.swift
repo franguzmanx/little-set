@@ -155,6 +155,26 @@ extension Engine: RoomSwitching {}
     /// Non-nil from the moment a photo is sent until a version is clicked or the owner cancels.
     var variantPicker: VariantPickerState?
     var variantImages: [String: NSImage] = [:]
+    /// Server-side two-stage preview session state ("Preview First, Then Build") when using RemoteRoomMaker.
+    struct RemotePreviewUIState: Equatable {
+        var sessionId: String
+        var previews: [RemoteRoomPreviewItem]
+        var selectedPreviewId: String
+        var previewsUsed: Int
+        var maxPreviews: Int
+        var roomsRemaining: Int
+        var kind: String
+        var sourceRoomURL: URL?
+
+        var selectedPreview: RemoteRoomPreviewItem? {
+            previews.first(where: { $0.previewId == selectedPreviewId }) ?? previews.last
+        }
+        var canReroll: Bool { previewsUsed < maxPreviews }
+    }
+    var remoteRoomsRemaining: Int? = nil
+    var remotePacks: [RemoteRoomPackOption] = []
+    var remotePreview: RemotePreviewUIState? = nil
+    var displayedRoomsRemaining: Int { remoteRoomsRemaining ?? credits.previewRoomCreditsRemaining }
     /// The session of the version being built. roomgen deletes it once the room exists; a failure or a cancel deletes it here.
     @ObservationIgnored private var buildingVariantSession: String?
     /// Where the creation panels sit (RoomsUI.swift CreationLayout).
@@ -349,6 +369,10 @@ extension Engine: RoomSwitching {}
         if case .ready = creationStatus { creationStatus = .idle }
         creationNotice = nil
         creationStatus = .idle
+        syncRemoteRoomsRemaining()
+        if !readOnly, maker is RemoteRoomMaker {
+            Task { @MainActor [weak self] in await self?.refreshRemoteBalance() }
+        }
         withAnimation(CreationLayout.panelSpring) {
             ui.dismissAll()
             composer = mode
@@ -477,6 +501,7 @@ extension Engine: RoomSwitching {}
             } catch {
                 guard credits.pending?.id == job.id else { return }
                 credits.finish(job.id, charge: false)
+                syncRemoteRoomsRemaining()
                 closeVariants()
                 creationStatus = .idle
                 reportCreationError(error)
@@ -503,6 +528,7 @@ extension Engine: RoomSwitching {}
             throw RoomMakerError.generationFailed("")
         }
         credits.finish(job.id, charge: result.chargesCredit)
+        syncRemoteRoomsRemaining()
         draft = RoomDraft(); lastRequest = nil
         creationStatus = .ready(created.id)
         return true
@@ -512,16 +538,175 @@ extension Engine: RoomSwitching {}
     /// comes back; a versions session (it holds a cleaned copy of the photo) is deleted. A gateway call that was already sent may
     /// still be billed to Little Set; the owner is never charged.
     func cancelRoomCreation() {
-        guard let job = credits.pending else { closeVariants(); return }
+        guard let job = credits.pending else { closeVariants(); remotePreview = nil; return }
         let choosing = variantPicker?.finished == true
         RoomMakerLog.write(String(format: "room maker: owner pressed Cancel %@after %.1f s; reservation returned",
                                   choosing ? "on the versions without choosing " : "", Date().timeIntervalSince(job.startedAt)))
         creationTask?.cancel()
         maker.cancelCurrentJob()
         credits.finish(job.id, charge: false)
+        syncRemoteRoomsRemaining()
         creationTask = nil
         creationStatus = .idle
+        remotePreview = nil
         closeVariants()
+    }
+
+    // MARK: Two-stage remote room preview ("Preview First, Then Build")
+
+    func syncRemoteRoomsRemaining() {
+        guard let remote = maker as? RemoteRoomMaker else { return }
+        if let left = remote.lastKnownRoomsRemaining {
+            remoteRoomsRemaining = left
+        }
+        let packs = remote.lastKnownPacks
+        if !packs.isEmpty {
+            remotePacks = packs
+        }
+    }
+
+    @MainActor func refreshRemoteBalance() async {
+        guard let remote = maker as? RemoteRoomMaker else { return }
+        if let balance = try? await remote.fetchBalance() {
+            remoteRoomsRemaining = balance.roomsRemaining
+            if !balance.packs.isEmpty { remotePacks = balance.packs }
+        }
+    }
+
+    @MainActor func requestRemotePreview(prompt: String, photo: RoomPhotoInput? = nil, improved: Bool = false) async {
+        guard let remote = maker as? RemoteRoomMaker else { return }
+        creationNotice = nil
+        do {
+            let session: RemoteRoomPreviewSession
+            let sourceURL: URL?
+            if case .edit(let room) = composer, let dir = room.directory {
+                sourceURL = dir
+                session = try await remote.createEditPreview(sourceRoomURL: dir, prompt: prompt)
+            } else if case .file(let photoURL) = photo {
+                sourceURL = nil
+                session = try await remote.createPreview(
+                    photoURL: photoURL,
+                    hint: prompt.isEmpty ? nil : prompt,
+                    improved: improved
+                )
+            } else {
+                sourceURL = nil
+                session = try await remote.createPreview(prompt: prompt)
+            }
+            let remaining = session.roomsRemaining ?? remoteRoomsRemaining ?? displayedRoomsRemaining
+            remotePreview = RemotePreviewUIState(
+                sessionId: session.sessionId,
+                previews: session.previews,
+                selectedPreviewId: session.latestPreview.previewId,
+                previewsUsed: session.previewsUsed,
+                maxPreviews: session.maxPreviews,
+                roomsRemaining: remaining,
+                kind: session.kind,
+                sourceRoomURL: sourceURL
+            )
+            if let left = session.roomsRemaining { remoteRoomsRemaining = left }
+            syncRemoteRoomsRemaining()
+        } catch {
+            syncRemoteRoomsRemaining()
+            reportCreationError(error)
+        }
+    }
+
+    @MainActor func rerollRemotePreview(prompt: String? = nil) async {
+        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview else { return }
+        creationNotice = nil
+        do {
+            let session = try await remote.rerollPreview(sessionId: active.sessionId, prompt: prompt)
+            let remaining = session.roomsRemaining ?? active.roomsRemaining
+            remotePreview = RemotePreviewUIState(
+                sessionId: session.sessionId,
+                previews: session.previews,
+                selectedPreviewId: session.latestPreview.previewId,
+                previewsUsed: session.previewsUsed,
+                maxPreviews: session.maxPreviews,
+                roomsRemaining: remaining,
+                kind: session.kind,
+                sourceRoomURL: active.sourceRoomURL
+            )
+            if let left = session.roomsRemaining { remoteRoomsRemaining = left }
+            syncRemoteRoomsRemaining()
+        } catch {
+            syncRemoteRoomsRemaining()
+            reportCreationError(error)
+        }
+    }
+
+    @MainActor func editRemotePreview(instruction: String) async {
+        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview else { return }
+        creationNotice = nil
+        do {
+            let session = try await remote.editPreview(
+                sessionId: active.sessionId,
+                basePreviewId: active.selectedPreviewId,
+                editPrompt: instruction
+            )
+            let remaining = session.roomsRemaining ?? active.roomsRemaining
+            remotePreview = RemotePreviewUIState(
+                sessionId: session.sessionId,
+                previews: session.previews,
+                selectedPreviewId: session.latestPreview.previewId,
+                previewsUsed: session.previewsUsed,
+                maxPreviews: session.maxPreviews,
+                roomsRemaining: remaining,
+                kind: session.kind,
+                sourceRoomURL: active.sourceRoomURL
+            )
+            if let left = session.roomsRemaining { remoteRoomsRemaining = left }
+            syncRemoteRoomsRemaining()
+        } catch {
+            syncRemoteRoomsRemaining()
+            reportCreationError(error)
+        }
+    }
+
+    @MainActor func confirmRemotePreviewBuild() {
+        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview, credits.pending == nil else { return }
+        let job: PendingRoomCreation
+        do { job = try credits.reserve(capture: false) }
+        catch { reportCreationError(error); return }
+        let editing = active.kind == "edit"
+        let sessionId = active.sessionId
+        let previewId = active.selectedPreviewId
+        remotePreview = nil
+        withAnimation(CreationLayout.panelSpring) { composer = nil }
+        creationStatus = .working(editing: editing, stage: .checking, fraction: 0.05)
+        creationTask = Task { @MainActor in
+            guard !Task.isCancelled, credits.pending?.id == job.id else { return }
+            do {
+                let progress: RoomProgressHandler = { update in
+                    Task { @MainActor in
+                        guard self.credits.pending?.id == job.id else { return }
+                        var shown: RoomCreationStage?
+                        if case .working(_, let stage, _) = self.creationStatus { shown = stage }
+                        let stage = [shown, update.stage].compactMap { $0 }.max()
+                        self.creationStatus = .working(editing: editing, stage: stage, fraction: update.fraction)
+                    }
+                }
+                let result = try await remote.buildRoom(
+                    sessionId: sessionId,
+                    previewId: previewId,
+                    progress: progress
+                )
+                try Task.checkCancellation()
+                guard try await installCreatedRoom(result, job: job) else { return }
+            } catch {
+                guard credits.pending?.id == job.id else { return }
+                credits.finish(job.id, charge: false)
+                syncRemoteRoomsRemaining()
+                creationStatus = .idle
+                reportCreationError(error)
+            }
+            creationTask = nil
+        }
+    }
+
+    func dismissRemotePreview() {
+        remotePreview = nil
     }
 
     // MARK: Versions of the owner's room ("Use a photo of your room")

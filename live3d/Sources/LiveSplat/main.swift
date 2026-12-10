@@ -42,7 +42,7 @@ let defaultRoomMaker: any RoomMaker = {
                 return RemoteRoomAccountState(
                     plan: account.plan,
                     signedPlanToken: account.signedPlanToken,
-                    creditsRemaining: nil
+                    roomsRemaining: nil
                 )
             }
         }

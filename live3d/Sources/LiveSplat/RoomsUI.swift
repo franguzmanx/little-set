@@ -516,6 +516,7 @@ private struct NoticeCard: View {
         case .upgrade: return "sparkles"
         case .signIn: return "person.crop.circle"
         case .rateLimit: return "clock"
+        case .previewLimit: return "sparkles.rectangle.stack"
         default: return "exclamationmark.circle"
         }
     }
@@ -598,9 +599,16 @@ struct RoomComposer: View {
 
     var body: some View {
         let _ = LanguageStore.shared.revision
-        let left = model.credits.previewRoomCreditsRemaining
+        let left = model.displayedRoomsRemaining
         let total = model.credits.previewRoomCreditsTotal
-        let count = left == 0 ? L10n.f("maker.zero", total) : L10n.f("maker.count", total - left + 1, total)
+        let count: String = {
+            if let remoteLeft = model.remoteRoomsRemaining {
+                if remoteLeft <= 0 { return L10n.t("maker.roomsZero") }
+                if remoteLeft == 1 { return L10n.t("maker.roomsLeftOne") }
+                return L10n.f("maker.roomsLeft", remoteLeft)
+            }
+            return left == 0 ? L10n.f("maker.zero", total) : L10n.f("maker.count", total - left + 1, total)
+        }()
         let wide = Self.isWide(layout), narrow = Self.isNarrow(size), compact = Self.isCompact(layout, size)
         let titleRow = HStack(alignment: .center, spacing: 8) {
             Text(L10n.t(mode.editing ? "maker.title.edit" : "maker.title.new")).font(.system(size: 13, weight: .semibold))
@@ -729,7 +737,7 @@ struct RoomComposer: View {
     }
 
     private func submit() {
-        guard model.credits.previewRoomCreditsRemaining > 0 else { return }
+        guard model.displayedRoomsRemaining > 0 else { return }
         model.submitRoom(prompt: model.draft.prompt, photo: model.draft.photo)
     }
 }
