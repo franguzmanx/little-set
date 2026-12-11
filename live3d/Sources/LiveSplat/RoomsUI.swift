@@ -318,7 +318,7 @@ struct RoomsChrome: View {
 
                 if model.controlsVisible {
                     // Left and right arrows: on window hover, never with a panel open (the versions tray included).
-                    if hovering && ui.arrowsAllowed && model.composer == nil && model.variantPicker == nil {
+                    if hovering && ui.arrowsAllowed && model.composer == nil && model.variantPicker == nil && model.remotePreview == nil && !model.showBuyRooms {
                         HStack {
                             ArrowButton(delta: -1)
                             Spacer(minLength: 0)
@@ -369,18 +369,36 @@ private struct CreationPanels: View {
         let layout = model.creationLayout
         let ui = model.ui
         let composer = model.composer
-        let busy = model.creationStatus != .idle || model.creationNotice != nil || model.variantPicker != nil
-        let choosing = model.variantPicker != nil && composer == nil
+        let previewActive = model.remotePreview != nil
+        let buyOpen = model.showBuyRooms
+        let busy = model.creationStatus != .idle || model.creationNotice != nil || model.variantPicker != nil || previewActive || buyOpen
+        let choosing = model.variantPicker != nil && composer == nil && !previewActive && !buyOpen
         ZStack {
-            if ui.stripOpen && composer == nil && model.variantPicker == nil {
+            if ui.stripOpen && composer == nil && model.variantPicker == nil && !previewActive && !buyOpen {
                 let r = layout.frame(.rooms, in: size)
                 RoomListPanel(layout: layout, size: r.size)
                     .place(r)
                     .transition(layout.transition)
             }
-            if let composer {
+            if let composer, !previewActive, !buyOpen {
                 let r = layout.frame(.composer, in: size)
                 RoomComposer(mode: composer, layout: layout, size: r.size).id(composer.editing)
+                    .place(r, alignment: .bottom)
+                    .transition(layout.transition)
+            }
+            if let preview = model.remotePreview, !buyOpen {
+                let cardW = min(size.width - 28, 760)
+                let cardH = min(size.height - 84, 340)
+                let r = CGRect(x: (size.width - cardW) / 2, y: size.height - 14 - cardH, width: cardW, height: cardH)
+                RemotePreviewCard(preview: preview, width: r.width)
+                    .place(r, alignment: .bottom)
+                    .transition(layout.transition)
+            }
+            if buyOpen {
+                let cardW = min(size.width - 28, 660)
+                let cardH = min(size.height - 84, 340)
+                let r = CGRect(x: (size.width - cardW) / 2, y: size.height - 14 - cardH, width: cardW, height: cardH)
+                BuyRoomsCard(width: r.width)
                     .place(r, alignment: .bottom)
                     .transition(layout.transition)
             }
@@ -391,12 +409,12 @@ private struct CreationPanels: View {
                     .place(r, alignment: VariantPickerCard.alignment(layout))
                     .transition(CreationLayout.trayTransition)
             }
-            if composer == nil, model.variantPicker == nil, let notice = model.creationNotice {
+            if composer == nil, model.variantPicker == nil, !previewActive, !buyOpen, let notice = model.creationNotice {
                 let r = layout.frame(.notice, in: size)
                 NoticeCard(notice: notice, layout: layout, width: r.width)
                     .place(r, alignment: layout == .side ? .bottom : (layout == .corner ? .bottomTrailing : .bottom))
                     .transition(layout.transition)
-            } else if composer == nil, model.variantPicker == nil, model.creationStatus != .idle {
+            } else if composer == nil, model.variantPicker == nil, !previewActive, !buyOpen, model.creationStatus != .idle {
                 let r = layout.frame(.wait, in: size)
                 CreationStatusCard(layout: layout, width: r.width)
                     .place(r, alignment: layout == .bottom ? .bottom : .bottomTrailing)
@@ -413,6 +431,9 @@ private struct CreationPanels: View {
         .animation(CreationLayout.panelSpring, value: model.creationNotice)
         .animation(CreationLayout.panelSpring, value: model.creationStatus)
         .animation(CreationLayout.panelSpring, value: model.variantPicker == nil)
+        .animation(CreationLayout.panelSpring, value: previewActive)
+        .animation(CreationLayout.panelSpring, value: model.remotePreviewConfirming)
+        .animation(CreationLayout.panelSpring, value: buyOpen)
     }
 }
 
@@ -819,10 +840,31 @@ struct RoomListPanel: View {
     var body: some View {
         let _ = LanguageStore.shared.revision
         let tile = Self.tileSize(for: layout, panel: size)
+        let shownRooms = model.roomsFilter == .yours ? model.userOwnedRooms : model.rooms
+        let left = model.displayedRoomsRemaining
+        let roomsBadge: String = left <= 0 ? L10n.t("maker.roomsZero")
+            : (left == 1 ? L10n.t("maker.roomsLeftOne") : L10n.f("maker.roomsLeft", left))
         VStack(alignment: .leading, spacing: Self.gap) {
-            HStack {
-                Text(L10n.t("ui.rooms")).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    FilterTab(title: L10n.t("ui.all_rooms"), selected: model.roomsFilter == .all) {
+                        model.roomsFilter = .all
+                    }
+                    FilterTab(title: L10n.t("ui.your_rooms"), selected: model.roomsFilter == .yours) {
+                        model.roomsFilter = .yours
+                    }
+                }
                 Spacer(minLength: 6)
+                Button { model.openBuyRooms() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
+                        Text(roomsBadge).font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 9).frame(height: 20)
+                    .background(.white.opacity(0.14), in: .capsule)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("rooms.buy.title"))
                 Button(L10n.t("maker.done")) { model.closeStrip() }
                     .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
                     .keyboardShortcut(.cancelAction)
@@ -833,11 +875,19 @@ struct RoomListPanel: View {
                 ScrollView(layout == .side ? .vertical : .horizontal) {
                     let tiles = Group {
                         NewRoomTile(width: tile.width, height: tile.height)
-                        ForEach(model.rooms) { room in
-                            StripTile(room: room, picture: model.roomPictures[room.id], width: tile.width, height: tile.height,
-                                      selected: model.on && room.id == model.roomID,
-                                      loading: room.id == model.loadingRoomID)
-                            .id(room.id)
+                        if model.roomsFilter == .yours && shownRooms.isEmpty {
+                            Text(L10n.t("ui.your_rooms_empty"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .frame(height: tile.height, alignment: .center)
+                        } else {
+                            ForEach(shownRooms) { room in
+                                StripTile(room: room, picture: model.roomPictures[room.id], width: tile.width, height: tile.height,
+                                          selected: model.on && room.id == model.roomID,
+                                          loading: room.id == model.loadingRoomID)
+                                .id(room.id)
+                            }
                         }
                     }
                     if layout == .side { VStack(spacing: 10) { tiles }.padding(Self.ring) }
@@ -854,6 +904,230 @@ struct RoomListPanel: View {
         .onHover { inside in if !inside { model.hoverTile(nil) } }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.t("ui.rooms"))
+    }
+}
+
+private struct FilterTab: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? .primary : .secondary)
+                .padding(.horizontal, 9).frame(height: 20)
+                .background(selected ? .white.opacity(0.2) : .clear, in: .capsule)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: Two-stage remote preview & confirm ("Preview First, Then Build")
+
+struct RemotePreviewCard: View {
+    @Environment(AppUIModel.self) private var model
+    let preview: AppUIModel.RemotePreviewUIState
+    let width: CGFloat
+
+    private var selectedImage: NSImage? {
+        preview.selectedPreview.flatMap { NSImage(data: $0.imageData) }
+    }
+
+    var body: some View {
+        let _ = LanguageStore.shared.revision
+        @Bindable var model = model
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let triesText = L10n.f("maker.preview.tries", preview.previewsUsed, preview.maxPreviews)
+        let left = preview.roomsRemaining
+        let confirmCopy = left <= 1 ? L10n.t("maker.confirm.bodyOne") : L10n.f("maker.confirm.body", left)
+
+        HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack {
+                    if let img = selectedImage {
+                        Image(nsImage: img).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+                    } else {
+                        Rectangle().fill(.white.opacity(0.08))
+                    }
+                }
+                .frame(width: 288, height: 162)
+                .clipShape(shape)
+                .overlay { shape.strokeBorder(.white.opacity(0.25), lineWidth: 1) }
+
+                if !model.remotePreviewConfirming && preview.previews.count > 1 {
+                    HStack(spacing: 6) {
+                        ForEach(Array(preview.previews.enumerated()), id: \.element.previewId) { idx, item in
+                            let chosen = item.previewId == preview.selectedPreviewId
+                            Button {
+                                model.remotePreview?.selectedPreviewId = item.previewId
+                            } label: {
+                                ZStack(alignment: .bottomLeading) {
+                                    if let thumb = NSImage(data: item.imageData) {
+                                        Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill)
+                                    } else {
+                                        Rectangle().fill(.white.opacity(0.1))
+                                    }
+                                    Text("#\(idx + 1)")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4).padding(.vertical, 1)
+                                        .background(.black.opacity(0.55), in: .capsule)
+                                        .padding(3)
+                                }
+                                .frame(width: 64, height: 36)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(.white.opacity(chosen ? 0.95 : 0.25), lineWidth: chosen ? 2 : 1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(L10n.t(model.remotePreviewConfirming ? "maker.confirm.title" : "maker.preview.title"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Spacer(minLength: 4)
+                    Text(triesText)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(.white.opacity(0.12), in: .capsule)
+                }
+
+                if model.remotePreviewConfirming {
+                    Text(confirmCopy)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 8) {
+                        Button(L10n.t("maker.confirm.back")) {
+                            model.remotePreviewConfirming = false
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                        Spacer(minLength: 4)
+                        Button(L10n.t("maker.confirm.build")) {
+                            model.confirmRemotePreviewBuild()
+                        }
+                        .buttonStyle(PrimaryCapsule())
+                    }
+                } else {
+                    if !preview.canReroll {
+                        Text(L10n.f("maker.preview.capReached", preview.maxPreviews))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: 6) {
+                            TextField(L10n.t("maker.preview.editPlaceholder"), text: $model.remotePreviewEditPrompt)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5))
+                                .padding(.horizontal, 10).frame(height: 30)
+                                .background(.black.opacity(0.24), in: .rect(cornerRadius: 10, style: .continuous))
+                                .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1) }
+                            Button(L10n.t("maker.preview.edit")) {
+                                let text = model.remotePreviewEditPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !text.isEmpty else { return }
+                                Task { await model.editRemotePreview(instruction: text) }
+                            }
+                            .buttonStyle(SecondaryCapsule())
+                            .disabled(model.remotePreviewBusy || model.remotePreviewEditPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+                    HStack(spacing: 8) {
+                        Button(L10n.t("maker.cancel")) { model.dismissRemotePreview() }
+                            .buttonStyle(SecondaryCapsule())
+                        Text(L10n.t("maker.cancelFree"))
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button(L10n.t("maker.preview.tryAgain")) {
+                            Task { await model.rerollRemotePreview() }
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                        .disabled(model.remotePreviewBusy || !preview.canReroll)
+                        Button(L10n.t("maker.preview.continue")) {
+                            model.remotePreviewConfirming = true
+                        }
+                        .buttonStyle(PrimaryCapsule())
+                        .disabled(model.remotePreviewBusy)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .frame(width: width, alignment: .leading)
+        .roomGlass(.rect(cornerRadius: 24, style: .continuous))
+    }
+}
+
+// MARK: Buy more rooms card
+
+struct BuyRoomsCard: View {
+    @Environment(AppUIModel.self) private var model
+    let width: CGFloat
+
+    var body: some View {
+        let _ = LanguageStore.shared.revision
+        let left = model.displayedRoomsRemaining
+        let badge = left <= 0 ? L10n.t("maker.roomsZero")
+            : (left == 1 ? L10n.t("maker.roomsLeftOne") : L10n.f("maker.roomsLeft", left))
+        let packs = model.displayedRemotePacks
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "sparkles").font(.system(size: 14, weight: .semibold)).foregroundStyle(.yellow)
+                Text(L10n.t("rooms.buy.title")).font(.system(size: 15, weight: .semibold))
+                Spacer(minLength: 6)
+                Text(badge)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9).padding(.vertical, 3)
+                    .background(.white.opacity(0.14), in: .capsule)
+                Button(L10n.t("rooms.buy.close")) { model.dismissBuyRooms() }
+                    .buttonStyle(SecondaryCapsule(height: 24, fontSize: 12))
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L10n.t("rooms.buy.included")).font(.system(size: 12.5, weight: .medium))
+                Text(L10n.t("rooms.buy.subtitle")).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(packs, id: \.id) { pack in
+                    let detailKey = pack.rooms >= 15 ? "rooms.buy.pack15.detail" : "rooms.buy.pack5.detail"
+                    let priceText = String(format: "US$%.2f", pack.priceUsd)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(pack.label).font(.system(size: 13.5, weight: .semibold))
+                            Spacer(minLength: 4)
+                            Text(priceText).font(.system(size: 13, weight: .bold))
+                        }
+                        Text(L10n.t(detailKey)).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        Button(L10n.t("rooms.buy.buyPack")) {
+                            model.buyRoomPack(pack.id)
+                        }
+                        .buttonStyle(PrimaryCapsule())
+                        .padding(.top, 2)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.white.opacity(0.1), in: .rect(cornerRadius: 16, style: .continuous))
+                    .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1) }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: width, alignment: .leading)
+        .roomGlass(.rect(cornerRadius: 24, style: .continuous))
     }
 }
 

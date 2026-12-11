@@ -103,11 +103,72 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
             model.setForShot(rooms: demo.rooms, pictures: demo.pictures, committed: demo.rooms[min(1, n - 1)].id,
                              stripOpen: ["strip", "strip-end"].contains(state), menuOpen: state == "menu", pulling: state == "pull")
             stillPicture = demo.pictures[demo.rooms[min(1, n - 1)].id]
+        } else if ["strip", "strip-end", "your-rooms"].contains(UIShot.env["UI_STATE"] ?? "") {
+            if !model.ui.stripOpen { model.togglePill() }
+        } else if UIShot.env["UI_STATE"] == "menu" {
+            if !model.ui.menuOpen { model.toggleMenu() }
+        }
+        if let left = Int(UIShot.env["UI_ROOMS_LEFT"] ?? "") {
+            model.remoteRoomsRemaining = left
         }
         switch UIShot.env["UI_STATE"] {
         case "create", "photo": model.openComposer(.create)
         case "edit":
             if var room = model.room { room.isUserOwned = true; model.openComposer(.edit(room)) }
+        case "your-rooms":
+            model.roomsFilter = .yours
+            if model.userOwnedRooms.isEmpty {
+                var allRooms = model.rooms
+                var allPics = model.roomPictures
+                let sampleOwned = Array(model.rooms.prefix(2)).enumerated().map { idx, base in
+                    RoomInfo(id: "my-room-\(idx + 1)",
+                             name: idx == 0 ? "Warm Cedar Study" : "Sunlit Studio",
+                             detail: base.detail,
+                             symbol: base.symbol,
+                             directory: base.directory,
+                             isUserOwned: true)
+                }
+                for (idx, owned) in sampleOwned.enumerated() {
+                    if let pic = model.roomPictures[model.rooms[idx].id] {
+                        allPics[owned.id] = pic
+                    }
+                }
+                allRooms.append(contentsOf: sampleOwned)
+                model.setForShot(rooms: allRooms, pictures: allPics, committed: sampleOwned.first?.id ?? model.roomID,
+                                 stripOpen: true, menuOpen: false)
+            }
+        case "remote-preview", "remote-confirm":
+            let paths = (UIShot.env["UI_PREVIEW_IMAGES"] ?? "")
+                .split(separator: ":").map(String.init).filter { !$0.isEmpty }
+            let imagesData: [Data] = paths.compactMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+            let fallbackData = stillPicture?.tiffRepresentation
+                .flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) } ?? Data()
+            let payloads = imagesData.isEmpty ? [fallbackData, fallbackData] : imagesData
+            let items = payloads.enumerated().map { idx, bytes in
+                RemoteRoomPreviewItem(
+                    previewId: "pv-\(idx + 1)",
+                    variantId: nil,
+                    title: "Try \(idx + 1)",
+                    subtitle: nil,
+                    mimeType: "image/png",
+                    imageData: bytes,
+                    aspectRatio: "16:9"
+                )
+            }
+            let remaining = model.remoteRoomsRemaining ?? 3
+            model.remotePreview = .init(
+                sessionId: "shot-session-1",
+                previews: items,
+                selectedPreviewId: items.last?.previewId ?? "pv-1",
+                previewsUsed: items.count,
+                maxPreviews: 5,
+                roomsRemaining: remaining,
+                kind: "words",
+                sourceRoomURL: nil
+            )
+            model.remotePreviewConfirming = (UIShot.env["UI_STATE"] == "remote-confirm")
+        case "buy-rooms":
+            model.openBuyRooms()
         case "making":
             let stage = UIShot.env["UI_STAGE"].flatMap(RoomCreationStage.init(rawValue:)) ?? .lighting
             model.creationStatus = .working(editing: false, stage: stage, fraction: 0.5)

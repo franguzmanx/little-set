@@ -313,10 +313,16 @@ enum RoomMakerFactory {
 
     static func makeDefault(environment: [String: String] = ProcessInfo.processInfo.environment,
                             configURL: URL = configFile,
-                            remote: RemoteRoomMaker.Configuration? = nil) -> any RoomMaker {
+                            remote: RemoteRoomMaker.Configuration? = nil,
+                            infoDictionary: [String: Any]? = Bundle.main.infoDictionary) -> any RoomMaker {
         if let path = environment["LITTLESET_ROOMGEN"], !path.isEmpty {
             return LocalScriptRoomMaker(configuration: .init(executable: path, python: environment["LITTLESET_ROOMGEN_PYTHON"],
                                                               rooms_dir: environment["LITTLESET_ROOMGEN_ROOMS_DIR"]))
+        }
+        let explicitRemote = !(environment["LITTLESET_ROOMS_API"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !((infoDictionary?["LittleSetRoomsAPIBaseURL"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if explicitRemote, let remote {
+            return RemoteRoomMaker(configuration: remote)
         }
         if let data = try? Data(contentsOf: configURL),
            let configuration = try? JSONDecoder().decode(RoomGeneratorConfiguration.self, from: data),

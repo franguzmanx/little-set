@@ -50,6 +50,31 @@ enum L10n {
             "maker.roomsLeft": "%d rooms left",
             "maker.roomsLeftOne": "1 room left",
             "maker.roomsZero": "0 rooms left",
+            "maker.preview.title": "Preview your room",
+            "maker.preview.tries": "Try %d of %d",
+            "maker.preview.tryAgain": "Try again",
+            "maker.preview.edit": "Refine",
+            "maker.preview.editPlaceholder": "Optional tweak (for example: warmer lamp light)",
+            "maker.preview.continue": "Use this preview",
+            "maker.preview.capReached": "All %d tries used. Pick one to build or cancel.",
+            "maker.confirm.title": "Build this room?",
+            "maker.confirm.body": "Uses 1 of your %d rooms left. Usually takes 2 to 3 minutes. Refunded if it fails.",
+            "maker.confirm.bodyOne": "Uses your last room. Usually takes 2 to 3 minutes. Refunded if it fails.",
+            "maker.confirm.build": "Build room",
+            "maker.confirm.back": "Back to previews",
+            "ui.all_rooms": "Rooms",
+            "ui.your_rooms": "Your rooms",
+            "ui.your_rooms_empty": "Rooms you make from words or a photo appear here.",
+            "rooms.buy.title": "Buy more rooms",
+            "rooms.buy.included": "Little Set (US$29.95 once) includes 3 rooms of your own.",
+            "rooms.buy.subtitle": "Add a room pack whenever you want more custom rooms.",
+            "rooms.buy.pack5.title": "5 more rooms",
+            "rooms.buy.pack5.detail": "Great for trying new looks",
+            "rooms.buy.pack15.title": "15 more rooms",
+            "rooms.buy.pack15.detail": "Best value for frequent changes",
+            "rooms.buy.buyPack": "Buy pack",
+            "rooms.buy.getLittleSet": "Get Little Set (US$29.95)",
+            "rooms.buy.close": "Close",
             "maker.soon": "Creating rooms is coming soon.",
             "maker.refund": "Nothing was charged.",
             "maker.renameFailed": "The name could not be saved.",
@@ -327,6 +352,18 @@ enum L10n {
             "room.reading.detail": "Walnut shelves and morning sun",
             "room.den.name": "Green Den",
             "room.den.detail": "Deep green walls and lamplight",
+            "room.a1.name": "tower office",
+            "room.a1.detail": "Corner tower office with city view",
+            "room.a2.name": "tower clean",
+            "room.a2.detail": "Clean glass tower studio",
+            "room.a3.name": "river balcony",
+            "room.a3.detail": "Daylit balcony overlooking the river",
+            "room.a4.name": "glass meeting room",
+            "room.a4.detail": "Bright glass meeting room",
+            "room.a5.name": "warehouse",
+            "room.a5.detail": "Warm brick and timber loft",
+            "room.a6.name": "park corner glass room",
+            "room.a6.detail": "Corner glass room above the park",
             "room.loft.name": "Loft",
             "room.loft.detail": "Brick, steel and tall windows",
             "room.garden.name": "Garden",
@@ -352,6 +389,31 @@ enum L10n {
             "maker.roomsLeft": "Quedan %d cuartos",
             "maker.roomsLeftOne": "Queda 1 cuarto",
             "maker.roomsZero": "Quedan 0 cuartos",
+            "maker.preview.title": "Vista previa de tu cuarto",
+            "maker.preview.tries": "Intento %d de %d",
+            "maker.preview.tryAgain": "Probar otro",
+            "maker.preview.edit": "Ajustar",
+            "maker.preview.editPlaceholder": "Cambio opcional (por ejemplo: luz de lámpara más cálida)",
+            "maker.preview.continue": "Usar esta vista previa",
+            "maker.preview.capReached": "Usaste los %d intentos. Elegí uno para construirlo o cancelá.",
+            "maker.confirm.title": "¿Construir este cuarto?",
+            "maker.confirm.body": "Usa 1 de tus %d cuartos disponibles. Suele tardar 2 a 3 minutos. Se devuelve si falla.",
+            "maker.confirm.bodyOne": "Usa tu último cuarto disponible. Suele tardar 2 a 3 minutos. Se devuelve si falla.",
+            "maker.confirm.build": "Construir cuarto",
+            "maker.confirm.back": "Volver a vistas previas",
+            "ui.all_rooms": "Cuartos",
+            "ui.your_rooms": "Tus cuartos",
+            "ui.your_rooms_empty": "Los cuartos que crees con palabras o con una foto aparecen acá.",
+            "rooms.buy.title": "Sumar más cuartos",
+            "rooms.buy.included": "Little Set (US$29.95 una sola vez) incluye 3 cuartos propios.",
+            "rooms.buy.subtitle": "Sumá un paquete cuando quieras crear más cuartos propios.",
+            "rooms.buy.pack5.title": "5 cuartos más",
+            "rooms.buy.pack5.detail": "Ideal para probar nuevos estilos",
+            "rooms.buy.pack15.title": "15 cuartos más",
+            "rooms.buy.pack15.detail": "Mejor valor si cambiás seguido",
+            "rooms.buy.buyPack": "Comprar paquete",
+            "rooms.buy.getLittleSet": "Obtener Little Set (US$29.95)",
+            "rooms.buy.close": "Cerrar",
             "maker.soon": "Pronto vas a poder crear fondos.",
             "maker.refund": "No se cobró nada.",
             "maker.renameFailed": "No se pudo guardar el nombre.",
@@ -629,6 +691,18 @@ enum L10n {
             "room.reading.detail": "Estantería de nogal y sol de mañana",
             "room.den.name": "Estudio Verde",
             "room.den.detail": "Paredes verde profundo y luz de lámpara",
+            "room.a1.name": "tower office",
+            "room.a1.detail": "Oficina en esquina con vista a la ciudad",
+            "room.a2.name": "tower clean",
+            "room.a2.detail": "Estudio vidriado en torre",
+            "room.a3.name": "river balcony",
+            "room.a3.detail": "Balcón luminoso frente al río",
+            "room.a4.name": "glass meeting room",
+            "room.a4.detail": "Sala de reuniones vidriada",
+            "room.a5.name": "warehouse",
+            "room.a5.detail": "Loft cálido de ladrillo y madera",
+            "room.a6.name": "park corner glass room",
+            "room.a6.detail": "Sala vidriada en esquina sobre el parque",
             "room.loft.name": "Loft",
             "room.loft.detail": "Ladrillo, acero y ventanales altos",
             "room.garden.name": "Jardín",
@@ -647,6 +721,12 @@ enum L10n {
 
     static func roomName(id: String, fallback: String) -> String {
         switch id {
+        case "A1_tower_real": t("room.a1.name")
+        case "A2_tower_clean": t("room.a2.name")
+        case "A3_river_balcony": t("room.a3.name")
+        case "A4_glass_meeting": t("room.a4.name")
+        case "A5_warehouse": t("room.a5.name")
+        case "A6_corner_glass_park_tower": t("room.a6.name")
         case "b12_it20", "b12_it23": t("room.oak.name")
         case "b13_08_r8", "b13_08_r13": t("room.reading.name")
         case "b14_10_r8", "b14_10_r12": t("room.den.name")
@@ -658,6 +738,12 @@ enum L10n {
 
     static func roomDetail(id: String, fallback: String) -> String {
         switch id {
+        case "A1_tower_real": t("room.a1.detail")
+        case "A2_tower_clean": t("room.a2.detail")
+        case "A3_river_balcony": t("room.a3.detail")
+        case "A4_glass_meeting": t("room.a4.detail")
+        case "A5_warehouse": t("room.a5.detail")
+        case "A6_corner_glass_park_tower": t("room.a6.detail")
         case "b12_it20", "b12_it23": t("room.oak.detail")
         case "b13_08_r8", "b13_08_r13": t("room.reading.detail")
         case "b14_10_r8", "b14_10_r12": t("room.den.detail")

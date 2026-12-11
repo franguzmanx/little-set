@@ -890,12 +890,52 @@ final class RemoteRoomMakerTests: XCTestCase {
             (#"\bghp_[A-Za-z0-9]{20,}"#, "GitHub token literal"),
             (#"\beyJ[A-Za-z0-9_\-]{12,}\.[A-Za-z0-9_\-]{12,}\.[A-Za-z0-9_\-]{12,}"#, "JWT literal"),
         ]
-        for filename in ["RemoteRoomMaker.swift", "RoomMaker.swift", "L10n.swift", "AppUI.swift", "RoomsUI.swift"] {
+        for filename in ["RemoteRoomMaker.swift", "RoomMaker.swift", "L10n.swift", "AppUI.swift", "RoomsUI.swift", "RoomCatalog.swift", "ShellShot.swift"] {
             let content = try String(contentsOf: sourcesDir.appendingPathComponent(filename), encoding: .utf8)
             XCTAssertFalse(content.contains("/Users/"), "\(filename) must not contain hardcoded /Users/ paths")
             XCTAssertFalse(content.contains("\u{2014}"), "\(filename) must not contain em-dashes")
             for (pattern, label) in secretPatterns {
                 XCTAssertNil(content.range(of: pattern, options: .regularExpression), "\(filename) must not contain \(label)")
+            }
+        }
+    }
+
+    func testApprovedSixRoomsCatalogueNamesAndInfoPlistRemotePrecedenceAndCopyHygiene() throws {
+        let expected: [(String, String)] = [
+            ("A1_tower_real", "tower office"),
+            ("A2_tower_clean", "tower clean"),
+            ("A3_river_balcony", "river balcony"),
+            ("A4_glass_meeting", "glass meeting room"),
+            ("A5_warehouse", "warehouse"),
+            ("A6_corner_glass_park_tower", "park corner glass room"),
+        ]
+        for (id, name) in expected {
+            XCTAssertEqual(RoomCatalog.known[id]?.name, name)
+            XCTAssertEqual(L10n.roomName(id: id, fallback: id), name)
+        }
+
+        let devConfig = base.appendingPathComponent("roomgen-dev-precedence.json")
+        try JSONEncoder().encode(["executable": "/usr/bin/true", "rooms_dir": roomsDir.path]).write(to: devConfig)
+        let remoteConfig = RemoteRoomMaker.Configuration(
+            apiBase: apiBase,
+            roomsDirectory: roomsDir,
+            accountState: { .init(plan: .anonymousFree, signedPlanToken: nil, roomsRemaining: 0) },
+            sessionConfiguration: makeSessionConfig()
+        )
+        let remoteWins = RoomMakerFactory.makeDefault(
+            environment: [:],
+            configURL: devConfig,
+            remote: remoteConfig,
+            infoDictionary: ["LittleSetRoomsAPIBaseURL": "https://preview.example.test"]
+        )
+        XCTAssertTrue(remoteWins is RemoteRoomMaker)
+
+        let forbidden = try NSRegularExpression(pattern: #"\b(credits?|cr[eé]ditos?|unlimited|ilimitad[oa]s?)\b"#, options: [.caseInsensitive])
+        for (lang, table) in L10n.tables {
+            for (key, value) in table {
+                XCTAssertFalse(value.contains("\u{2014}"), "L10n \(lang) \(key) must not contain em-dash")
+                let range = NSRange(value.startIndex..<value.endIndex, in: value)
+                XCTAssertNil(forbidden.firstMatch(in: value, range: range), "L10n \(lang) \(key) has forbidden wording: \(value)")
             }
         }
     }

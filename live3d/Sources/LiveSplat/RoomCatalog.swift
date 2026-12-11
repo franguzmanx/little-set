@@ -71,11 +71,17 @@ struct RoomInfo: Identifiable, Equatable {
 enum RoomCatalog {
     static let names = ["window", "key", "lamp", "ambient"]
     private static let defaultID = "b12_it20"
-    /// Preferred default startup room for new installs: Reading Room first (when installed),
-    /// falling back to Oak Study for development/test fixtures that only bundle b12_it20.
-    private static let preferredDefaultIDs = ["b13_08_r13", "b13_08_r8", "b12_it20"]
+    /// Preferred default startup room for new installs: Tower Office first (when installed),
+    /// then Reading Room, falling back to Oak Study for development/test fixtures that only bundle b12_it20.
+    private static let preferredDefaultIDs = ["A1_tower_real", "b13_08_r13", "b13_08_r8", "b12_it20"]
     private static let selectionKey = "selectedRoom"
     static let known: [String: (name: String, detail: String)] = [
+        "A1_tower_real": ("tower office", "Corner tower office with city view"),
+        "A2_tower_clean": ("tower clean", "Clean glass tower studio"),
+        "A3_river_balcony": ("river balcony", "Daylit balcony overlooking the river"),
+        "A4_glass_meeting": ("glass meeting room", "Bright glass meeting room"),
+        "A5_warehouse": ("warehouse", "Warm brick and timber loft"),
+        "A6_corner_glass_park_tower": ("park corner glass room", "Corner glass room above the park"),
         defaultID: ("Oak Study", "Warm wood and soft daylight"),
         "b12_it23": ("Oak Study", "Warm wood and soft daylight"),
         "b13_08_r8": ("Reading Room", "Walnut shelves and morning sun"),
