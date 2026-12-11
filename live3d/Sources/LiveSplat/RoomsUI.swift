@@ -388,17 +388,19 @@ private struct CreationPanels: View {
             }
             if let preview = model.remotePreview, !buyOpen {
                 let cardW = min(size.width - 28, 760)
-                let cardH = min(size.height - 84, 340)
-                let r = CGRect(x: (size.width - cardW) / 2, y: size.height - 14 - cardH, width: cardW, height: cardH)
+                let cardH = min(size.height - 84, 320)
+                let r = CGRect(x: (size.width - cardW) / 2, y: size.height - 16 - cardH, width: cardW, height: cardH)
                 RemotePreviewCard(preview: preview, width: r.width)
+                    .fixedSize(horizontal: false, vertical: true)
                     .place(r, alignment: .bottom)
                     .transition(layout.transition)
             }
             if buyOpen {
                 let cardW = min(size.width - 28, 660)
-                let cardH = min(size.height - 84, 340)
-                let r = CGRect(x: (size.width - cardW) / 2, y: size.height - 14 - cardH, width: cardW, height: cardH)
+                let cardH = min(size.height - 84, 320)
+                let r = CGRect(x: (size.width - cardW) / 2, y: size.height - 16 - cardH, width: cardW, height: cardH)
                 BuyRoomsCard(width: r.width)
+                    .fixedSize(horizontal: false, vertical: true)
                     .place(r, alignment: .bottom)
                     .transition(layout.transition)
             }
@@ -420,7 +422,7 @@ private struct CreationPanels: View {
                     .place(r, alignment: layout == .bottom ? .bottom : .bottomTrailing)
                     .transition(layout.transition)
             }
-            if layout.showsPill(stripOpen: ui.stripOpen, composing: composer != nil, busy: busy, choosing: choosing) {
+            if !previewActive && !buyOpen && layout.showsPill(stripOpen: ui.stripOpen, composing: composer != nil, busy: busy, choosing: choosing) {
                 RoomPill()
                     .place(layout.frame(.pill, in: size), alignment: layout.pillAlignment)
                     .transition(.opacity)
@@ -845,36 +847,71 @@ struct RoomListPanel: View {
         let roomsBadge: String = left <= 0 ? L10n.t("maker.roomsZero")
             : (left == 1 ? L10n.t("maker.roomsLeftOne") : L10n.f("maker.roomsLeft", left))
         VStack(alignment: .leading, spacing: Self.gap) {
-            HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    FilterTab(title: L10n.t("ui.all_rooms"), selected: model.roomsFilter == .all) {
-                        model.roomsFilter = .all
+            if layout == .side {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            FilterTab(title: L10n.t("ui.all_rooms"), selected: model.roomsFilter == .all) {
+                                model.roomsFilter = .all
+                            }
+                            FilterTab(title: L10n.t("ui.your_rooms"), selected: model.roomsFilter == .yours) {
+                                model.roomsFilter = .yours
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Button(L10n.t("maker.done")) { model.closeStrip() }
+                            .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .keyboardShortcut(.cancelAction)
                     }
-                    FilterTab(title: L10n.t("ui.your_rooms"), selected: model.roomsFilter == .yours) {
-                        model.roomsFilter = .yours
+                    .frame(height: Self.header)
+                    Button { model.openBuyRooms() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold)).foregroundStyle(.yellow)
+                            Text(roomsBadge).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10).frame(maxWidth: .infinity).frame(height: 24)
+                        .background(.white.opacity(0.12), in: .capsule)
                     }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("rooms.buy.title"))
                 }
-                Spacer(minLength: 6)
-                Button { model.openBuyRooms() } label: {
+                .padding(.horizontal, 4)
+            } else {
+                HStack(spacing: 8) {
                     HStack(spacing: 4) {
-                        Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
-                        Text(roomsBadge).font(.system(size: 11, weight: .medium))
+                        FilterTab(title: L10n.t("ui.all_rooms"), selected: model.roomsFilter == .all) {
+                            model.roomsFilter = .all
+                        }
+                        FilterTab(title: L10n.t("ui.your_rooms"), selected: model.roomsFilter == .yours) {
+                            model.roomsFilter = .yours
+                        }
                     }
-                    .padding(.horizontal, 9).frame(height: 20)
-                    .background(.white.opacity(0.14), in: .capsule)
+                    Spacer(minLength: 6)
+                    Button { model.openBuyRooms() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold)).foregroundStyle(.yellow)
+                            Text(roomsBadge).font(.system(size: 11, weight: .medium)).fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 9).frame(height: 20)
+                        .background(.white.opacity(0.14), in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("rooms.buy.title"))
+                    Button(L10n.t("maker.done")) { model.closeStrip() }
+                        .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .keyboardShortcut(.cancelAction)
                 }
-                .buttonStyle(.plain)
-                .help(L10n.t("rooms.buy.title"))
-                Button(L10n.t("maker.done")) { model.closeStrip() }
-                    .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
-                    .keyboardShortcut(.cancelAction)
+                .frame(height: Self.header)
+                .padding(.horizontal, 4)
             }
-            .frame(height: Self.header)
-            .padding(.horizontal, 4)
             ScrollViewReader { proxy in
                 ScrollView(layout == .side ? .vertical : .horizontal) {
                     let tiles = Group {
-                        NewRoomTile(width: tile.width, height: tile.height)
+                        NewRoomTile(width: tile.width, height: layout == .side ? 42 : tile.height)
                         if model.roomsFilter == .yours && shownRooms.isEmpty {
                             Text(L10n.t("ui.your_rooms_empty"))
                                 .font(.system(size: 12))
@@ -917,6 +954,7 @@ private struct FilterTab: View {
             Text(title)
                 .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
                 .foregroundStyle(selected ? .primary : .secondary)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 9).frame(height: 20)
                 .background(selected ? .white.opacity(0.2) : .clear, in: .capsule)
         }
@@ -1061,7 +1099,7 @@ struct RemotePreviewCard: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: (!model.remotePreviewConfirming && preview.previews.count > 1) ? 206 : 162, maxHeight: (!model.remotePreviewConfirming && preview.previews.count > 1) ? 206 : 162, alignment: .topLeading)
         }
         .padding(14)
         .frame(width: width, alignment: .leading)
@@ -1138,9 +1176,18 @@ private struct NewRoomTile: View {
 
     var body: some View {
         Button { model.openComposer(.create) } label: {
-            VStack(spacing: 3) {
-                Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
-                Text(L10n.t("maker.new")).font(.system(size: 11.5, weight: .semibold))
+            Group {
+                if height < 64 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
+                        Text(L10n.t("maker.new")).font(.system(size: 12, weight: .semibold))
+                    }
+                } else {
+                    VStack(spacing: 3) {
+                        Image(systemName: "plus").font(.system(size: 16, weight: .semibold))
+                        Text(L10n.t("maker.new")).font(.system(size: 11.5, weight: .semibold))
+                    }
+                }
             }
             .frame(width: width, height: height)
             .background(.white.opacity(hovered ? 0.2 : 0.13), in: .rect(cornerRadius: 12, style: .continuous))
