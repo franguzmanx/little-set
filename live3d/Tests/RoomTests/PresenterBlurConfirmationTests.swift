@@ -214,4 +214,109 @@ final class PresenterBlurConfirmationTests: XCTestCase {
                              "Perpendicular denoising recovers true soft edge width instead of noise-spike false sharpness")
         XCTAssertGreaterThan(resilientMatch.camera, resilientMatch.room * 0.68)
     }
+
+    func testShallowDoFDetectionHandlesSoftPortraitPresentersWithoutFalseTriggeringWebcams() {
+        // Soft DSLR / portrait lens (e.g. presenter 2.48 px, defocused real kitchen 4.72 px)
+        let dslrPerson = (camera: 2.48, room: 1.58)
+        let dslrBehind = (camera: 4.72, room: 1.58)
+        XCTAssertTrue(LensEdges.isShallowBackground(onPerson: dslrPerson, behind: dslrBehind))
+        XCTAssertEqual(LensEdges.cameraResolution(onPerson: dslrPerson, behind: dslrBehind)?.camera, 4.72)
+
+        // Bright sharp MacBook webcam (presenter 2.47 px, crisp real room behind 1.64 px)
+        let webcamPerson = (camera: 2.47, room: 1.58)
+        let webcamBehind = (camera: 1.64, room: 1.58)
+        XCTAssertFalse(LensEdges.isShallowBackground(onPerson: webcamPerson, behind: webcamBehind))
+        XCTAssertEqual(LensEdges.cameraResolution(onPerson: webcamPerson, behind: webcamBehind)?.camera, 1.64)
+
+        // Bare soft skin (> 3.2 px) in front of blurred background still rejects shallow-DoF false trigger
+        let softSkin = (camera: 3.85, room: 1.74)
+        let blurredBg = (camera: 6.65, room: 1.74)
+        XCTAssertFalse(LensEdges.isShallowBackground(onPerson: softSkin, behind: blurredBg))
+        XCTAssertEqual(LensEdges.cameraResolution(onPerson: softSkin, behind: blurredBg)?.camera, 3.85)
+    }
+
+    func testPersonSharpnessCeilingPreventsRoomSharperThanPersonAndNeverDoubleCountsDSLR() throws {
+        let w = 256, h = 144, gw = 32, gh = 18
+        // Synthetic presenter on left half (soft edges) and crisp room on right half (sharp stripes)
+        var camLuma = [Float](repeating: 120, count: w * h)
+        var sharpRoomLuma = [Float](repeating: 120, count: w * h)
+        var softRoomLuma = [Float](repeating: 120, count: w * h)
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w {
+                // Soft presenter shading (gentle sinusoid, Sobel ~ 2.0)
+                camLuma[row + x] = 120 + 22 * sin(Float(x) * 0.14)
+                // Crisp high-contrast architectural mullions on bare room (Sobel ~ 9.0)
+                sharpRoomLuma[row + x] = (x % 8 < 4) ? 190 : 70
+                // Blurred room (gentle shading, Sobel ~ 0.8)
+                softRoomLuma[row + x] = 120 + 10 * sin(Float(x) * 0.08)
+            }
+        }
+        var cov = [Float](repeating: 0, count: 4 * gw * gh)
+        for gy in 0..<gh {
+            for gx in 0..<gw {
+                let isPerson: Float = gx < gw / 2 ? 1.0 : 0.0
+                let idx = 4 * (gy * gw + gx)
+                cov[idx] = isPerson; cov[idx + 1] = isPerson; cov[idx + 2] = isPerson; cov[idx + 3] = 1.0
+            }
+        }
+        let face = CGRect(x: 0.12, y: 0.35, width: 0.22, height: 0.30)
+        let person = try XCTUnwrap(PersonSharpnessCeiling.measurePerson(
+            luma: camLuma, width: w, height: h, coverage: cov, gridWidth: gw, gridHeight: gh, faceBox: face
+        ))
+        let sharpStats = try XCTUnwrap(PersonSharpnessCeiling.measureRoom(
+            luma: sharpRoomLuma, width: w, height: h, coverage: cov, gridWidth: gw, gridHeight: gh
+        ))
+        let softStats = try XCTUnwrap(PersonSharpnessCeiling.measureRoom(
+            luma: softRoomLuma, width: w, height: h, coverage: cov, gridWidth: gw, gridHeight: gh
+        ))
+        XCTAssertGreaterThan(sharpStats.mean, person.referenceMean * 2.0)
+        XCTAssertLessThan(softStats.mean, person.referenceMean * 0.6)
+
+        let profile = PersonSharpnessCeiling.RoomProfile(points: [
+            .init(blur: 0.70, mean: sharpStats.mean, rms: sharpStats.rms),
+            .init(blur: 2.00, mean: sharpStats.mean * 0.45, rms: sharpStats.rms * 0.45),
+            .init(blur: 4.50, mean: softStats.mean, rms: softStats.rms),
+        ])
+        let needed = profile.requiredBlur(for: person, baselineFloor: 0.70)
+        XCTAssertGreaterThan(needed, 1.5, "Crisp room must be blurred past baseline to stay softer than person")
+        XCTAssertLessThan(needed, 4.5)
+
+        // When the room is already softer than the person at floor, ceiling asks for 0 extra blur (Rule 5 floor holds).
+        let alreadySoftProfile = PersonSharpnessCeiling.RoomProfile(points: [
+            .init(blur: 0.70, mean: softStats.mean, rms: softStats.rms),
+            .init(blur: 2.00, mean: softStats.mean * 0.6, rms: softStats.rms * 0.6),
+        ])
+        XCTAssertEqual(alreadySoftProfile.requiredBlur(for: person, baselineFloor: 0.70), 0.0)
+
+        // Frame 0 cold start initializes immediately (no 5-second cold start!), and steady state resists single-frame spikes.
+        var tracker = PersonSharpnessCeiling.Tracker()
+        tracker.observe(person: person, profile: profile, baselineFloor: 0.70, dofFloor: 0.70,
+                        cameraResolutionSigma: 0, lowLightSigma: 0, addedGrainRMS: 0)
+        let frame0Blur = try XCTUnwrap(tracker.applied)
+        XCTAssertEqual(frame0Blur, needed, accuracy: 1e-6, "Frame 0 must initialize immediately with zero cold start")
+
+        // Single-frame outlier spike does not yank the settled blur target.
+        for _ in 0..<5 {
+            tracker.observe(person: person, profile: profile, baselineFloor: 0.70, dofFloor: 0.70,
+                            cameraResolutionSigma: 0, lowLightSigma: 0, addedGrainRMS: 0)
+            tracker.advance(seconds: 0.5)
+        }
+        let settled = try XCTUnwrap(tracker.applied)
+        let sharpSpike = PersonSharpnessCeiling.PersonReading(
+            fullMean: person.fullMean * 6.0, headMean: person.fullMean * 6.0,
+            fullRMS: person.fullRMS * 6.0, headRMS: person.fullRMS * 6.0,
+            referenceMean: person.referenceMean * 6.0, referenceRMS: person.referenceRMS * 6.0
+        )
+        tracker.observe(person: sharpSpike, profile: profile, baselineFloor: 0.70, dofFloor: 0.70,
+                        cameraResolutionSigma: 0, lowLightSigma: 0, addedGrainRMS: 0)
+        tracker.advance(seconds: 1.0 / 30.0)
+        XCTAssertEqual(try XCTUnwrap(tracker.applied), settled, accuracy: 0.02, "Single-frame outlier must not pump blur")
+
+        // Rule 5 floor & no double bokeh on DSLR sources:
+        XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 0.70, matched: nil, wall: nil, ceiling: 0), 0.70, accuracy: 1e-9)
+        XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 0.70, matched: 0.82, wall: nil, ceiling: 3.40), 3.40, accuracy: 1e-9)
+        XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 5.43, matched: 2.20, wall: 5.43, ceiling: 2.80), 5.43, accuracy: 1e-9,
+                       "DSLR bokeh (5.43 px) must never be double-counted with sharpness ceiling (2.80 px)")
+    }
 }

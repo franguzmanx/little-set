@@ -539,6 +539,24 @@ final class Stage {
         let finish: Bool
     }
     private var bareRoomLuma: (key: BareRoomKey, luma: [Float])?
+    private struct RoomSharpnessProfileKey: Equatable {
+        let directory: String
+        let mirror: Bool
+        let stateKey: String
+        let lightBucket: [Int]
+        let tiltBucket: Int
+        let zoomBucket: Int
+        let gainBucket: Int
+        let floorBucket: Int
+        let camCurve: Bool
+        let finish: Bool
+    }
+    private var roomSharpnessProfile: (key: RoomSharpnessProfileKey, profile: PersonSharpnessCeiling.RoomProfile)?
+    private var sharpnessCeiling = PersonSharpnessCeiling.Tracker()
+    private var nextCeilingTime = -Double.infinity
+    private var ceilingDue: Bool {
+        !sharpnessCeiling.hasReading || (toneOpening.validFrame && (lastCaptureTime ?? 0) >= nextCeilingTime)
+    }
     private struct GradedRoomKey: Equatable {
         let base: ObjectIdentifier
         let balance: SIMD3<Float>
@@ -603,7 +621,11 @@ final class Stage {
     }
     /// Actual Gaussian blur sigma applied to the room background (never 0 px).
     var effectiveLensSoftness: Double {
-        CameraLensFit.outputBlur(baseline: baselineLensSoftness, lens: lens.softness, matched: bandwidth.blur, wall: protectedWallBlur)
+        CameraLensFit.outputBlur(baseline: baselineLensSoftness,
+                                 lens: lens.softness,
+                                 matched: bandwidth.blur,
+                                 wall: protectedWallBlur,
+                                 ceiling: sharpnessCeiling.applied)
     }
     private var lastFitBaseline: Double?
     private var protectedWallBlur: Double?
@@ -617,6 +639,7 @@ final class Stage {
     private var plateCleanup = 0.0
     private var detailConfidence = RoomBandwidth.DetailConfidence()
     private var outputDetail: Double {
+        if protectedWallBlur != nil || sharpnessCeiling.isActive { return 0 }
         guard detailConfidence.value < 1, let camera = bandwidth.camera.median, camera.sharp > 0,
               let neutral = plateReference?.neutral(at: effectiveLensSoftness, noise: camera.noise)
         else { return bandwidth.detail }
@@ -625,6 +648,9 @@ final class Stage {
     var bandwidthTrace: [String: Double] {
         var values = ["detail": outputDetail, "plateCleanup": plateCleanup, "sensorEV": sensorFit.ev,
                       "sensorRed": sensorFit.white.x, "sensorBlue": sensorFit.white.z, "daylight": exteriorDaylight]
+        if let personSobel = sharpnessCeiling.lastPersonMean { values["personSobel"] = personSobel }
+        if let headSobel = sharpnessCeiling.lastHeadMean { values["headSobel"] = headSobel }
+        if let ceilingBlur = sharpnessCeiling.applied { values["roomCeilingBlur"] = ceilingBlur }
         if let camera = bandwidth.camera.median {
             values["cameraSharp"] = camera.sharp
             values["cameraResidual"] = camera.noise
@@ -691,7 +717,7 @@ final class Stage {
         let version = plateVersion, bounds = ext
         let padded = roomDetail(sharp, amount: lens.detail, sigma: lens.sigma).clampedToExtent()
         let levels = [(floor, 3.0), (floor, 1.0), (floor, 0.5), (floor, 0.0), (floor+0.45, 0.0),
-                      (floor+0.9, 0.0), (floor+1.7, 0.0), (floor+3, 0.0)]
+                      (floor+0.9, 0.0), (floor+1.7, 0.0), (floor+3.0, 0.0), (floor+5.5, 0.0)]
         var probe = grainCalibration
         let probeRMS = probe.referencePeak
         probe.amplitudeScale = Float(probeRMS) / probe.rms
@@ -758,7 +784,7 @@ final class Stage {
 
     func measureBandwidth(camera: CIImage, people: CIImage, time: Double, renderQueue: DispatchQueue) {
         recentPeople = people
-        guard finish, !meterBusy, time >= nextOutputMeasure, protectedWallBlur == nil,
+        guard finish, !meterBusy, time >= nextOutputMeasure,
               let sharp = lastSharp, admitsBandwidth || (plateReference == nil && !plateMeterBusy) else { return }
         nextOutputMeasure = time + (toneOpening.validFrame ? 0.12 : 0.18)
         let t = personTransform
@@ -837,6 +863,10 @@ final class Stage {
         bandwidth = previous.bandwidth
         bandwidth.interrupt()
         protectedWallBlur = previous.protectedWallBlur
+        sharpnessCeiling = previous.sharpnessCeiling
+        sharpnessCeiling.keepPersonHistoryForRoomSwitch()
+        roomSharpnessProfile = nil
+        nextCeilingTime = -.infinity
         lens = previous.lens
         lens.clearGoal()
         lensFace = previous.lensFace
@@ -861,7 +891,7 @@ final class Stage {
     // Prepare the incoming plate while the old room is still on screen. Both
     // rendering and metering use the same authored lights, framing and optics.
     func prepareRoomReference(on queue: DispatchQueue, completion: @escaping () -> Void) {
-        guard finish, protectedWallBlur == nil, bandwidth.camera.median != nil, grainCalibration.activeAtlasID != nil else { completion(); return }
+        guard finish, bandwidth.camera.median != nil, grainCalibration.activeAtlasID != nil else { completion(); return }
         if sx.on { stateStep() }
         let meanLight = max(zip(w, mean).map { $0 * $1 }.reduce(0,+), 1e-4)
         let expo = sx.driven ? (sx.seatOn ? m0 / meanLight : 1) : m0 / (0.6 * meanLight + 0.4 * m0)
@@ -876,7 +906,7 @@ final class Stage {
 
     func applyRoomReference(sameCamera: Bool) {
         guard sameCamera else { clearPlateReference(); return }
-        guard protectedWallBlur == nil, let reference = plateReference else { return }
+        guard let reference = plateReference else { return }
         bandwidth.aim(reference: reference, applied: effectiveLensSoftness,
                       appliedGrain: Double(grainCalibration.appliedRMS), roomChanged: true, carryGrain: realism.softness)
         matchPlateResidual()
@@ -898,6 +928,7 @@ final class Stage {
 
     func refitLens() {
         nextLensTime = -.infinity
+        nextCeilingTime = -.infinity
         meterGeneration += 1
         meterBusy = false
         nextOutputMeasure = -.infinity
@@ -917,6 +948,8 @@ final class Stage {
         shadowSide = 0
         bandwidth = RoomBandwidth.Fit()
         protectedWallBlur = nil
+        sharpnessCeiling.reset()
+        roomSharpnessProfile = nil
         lens = CameraLensFit()
         acceptedLowLight = nil
         lastCameraSize = nil
@@ -962,6 +995,8 @@ final class Stage {
         roomMaterial = nil
         roomMaterialKey = nil
         bareRoomLuma = nil
+        roomSharpnessProfile = nil
+        nextCeilingTime = -.infinity
         heldGradedB = nil
         heldGradedKey = nil
         realTint = [1,1,1]
@@ -1406,6 +1441,95 @@ final class Stage {
         return matchKernel.apply(extent: ext,arguments: [encoded,wide,CIVector(x: localNow,y: satNow)]) ?? image
     }
 
+    private func updateSharpnessCeiling(_ sharp: CIImage, fittedCamera: CIImage, people: CIImage,
+                                        covered cachedCoverage: [Float]? = nil,
+                                        camLuma cachedCamLuma: [Float]? = nil) {
+        guard ceilingDue else { return }
+        let time = lastCaptureTime ?? 0
+        let t = personTransform
+        let covered = cachedCoverage ?? grid(people.transformed(by: t).cropped(to: ext))
+        let face: CGRect? = lensFace.map { box in
+            let pixels = box.applying(CGAffineTransform(scaleX: W, y: H)).applying(t)
+            return pixels.applying(CGAffineTransform(scaleX: 1/W, y: 1/H))
+        }
+        let camLuma = cachedCamLuma ?? LensEdges.lumaMap(fittedCamera)
+        let noise = Double(grainCalibration.rms)
+        let width = Int(W), height = Int(H)
+        guard let person = PersonSharpnessCeiling.measurePerson(
+            luma: camLuma, width: width, height: height,
+            coverage: covered, gridWidth: GW, gridHeight: GH,
+            faceBox: face, noiseRMS: noise
+        ) else {
+            nextCeilingTime = time + 0.25
+            return
+        }
+
+        let gain = Double(setGain) * exp2(captureLuma.exposureEV)
+        let floor = naturalLensFloor
+        let resBlur = cameraResolutionBlur
+        let dimBlur = lowLightBlur
+        let baseline = CameraLensFit.combineBlur(dofFloor: floor, cameraResolutionSigma: resBlur, lowLightSigma: dimBlur)
+        let profileKey = RoomSharpnessProfileKey(
+            directory: directory,
+            mirror: mirror,
+            stateKey: dayKey + sx.key,
+            lightBucket: w.map { Int(($0 * 10).rounded()) },
+            tiltBucket: Int((tiltNow / 5.0).rounded()),
+            zoomBucket: Int((Double(zoom.scale) * 20).rounded()),
+            gainBucket: Int((log2(max(gain, 0.01)) * 4).rounded()),
+            floorBucket: Int((baseline * 10).rounded()),
+            camCurve: camCurve,
+            finish: finish
+        )
+        let profile: PersonSharpnessCeiling.RoomProfile
+        let roomSwitched: Bool
+        if let cached = roomSharpnessProfile, cached.key == profileKey {
+            profile = cached.profile
+            roomSwitched = false
+        } else {
+            let previousKey = roomSharpnessProfile?.key
+            let sigmas = PersonSharpnessCeiling.ladderSigmas(floor: baseline)
+            let padded = sharp.clampedToExtent()
+            var points = [PersonSharpnessCeiling.RoomPoint]()
+            points.reserveCapacity(sigmas.count)
+            for s in sigmas {
+                let blurred = padded.applyingGaussianBlur(sigma: s).cropped(to: ext)
+                var shown = lensReference(blurred, gain: gain)
+                if tonePlate != nil { shown = tone.apply(shown) }
+                let roomLuma = LensEdges.lumaMap(shown)
+                if let stats = PersonSharpnessCeiling.measureRoom(
+                    luma: roomLuma, width: width, height: height,
+                    coverage: covered, gridWidth: GW, gridHeight: GH
+                ) {
+                    points.append(.init(blur: s, mean: stats.mean, rms: stats.rms))
+                }
+            }
+            guard !points.isEmpty else {
+                nextCeilingTime = time + 0.25
+                return
+            }
+            profile = PersonSharpnessCeiling.RoomProfile(points: points)
+            roomSharpnessProfile = (profileKey, profile)
+            roomSwitched = previousKey.map { $0.directory != profileKey.directory || $0.mirror != profileKey.mirror } ?? false
+        }
+
+        let cold = !sharpnessCeiling.hasReading
+        sharpnessCeiling.observe(person: person,
+                                 profile: profile,
+                                 baselineFloor: baseline,
+                                 dofFloor: floor,
+                                 cameraResolutionSigma: resBlur,
+                                 lowLightSigma: dimBlur,
+                                 addedGrainRMS: Double(grainCalibration.appliedRMS),
+                                 roomChanged: roomSwitched && !cold)
+        nextCeilingTime = time + (cold ? 0.25 : 0.5)
+        if cold || roomSwitched {
+            let headStr = person.headMean.map { String(format: "%.2f", $0) } ?? "none"
+            logLine(String(format: "sharpness ceiling: person Sobel %.2f (head %@, ref %.2f) -> room ceiling %.2f px (effective %.2f px)",
+                           person.fullMean, headStr, person.referenceMean, sharpnessCeiling.applied ?? 0, effectiveLensSoftness))
+        }
+    }
+
     private func fitLens(_ sharp: CIImage, fittedCamera: CIImage, people: CIImage, sharpKey: String? = nil) {
         guard lensDue, let box = lensFace else { return }
         let started = CACurrentMediaTime()
@@ -1415,7 +1539,8 @@ final class Stage {
         let pixels = box.applying(CGAffineTransform(scaleX: W, y: H)).applying(t)
         let face = pixels.applying(CGAffineTransform(scaleX: 1/W, y: 1/H))
         let noise = Double(grainCalibration.rms)
-        let camera = LensEdges(fittedCamera, coverage: covered, region: .presenter(face), noiseRMS: noise)
+        let camLuma = LensEdges.lumaMap(fittedCamera)
+        let camera = LensEdges(luminance: camLuma, coverage: covered, region: .presenter(face), noiseRMS: noise)
         let plate: LensEdges
         if let sharpKey, !sharpKey.isEmpty {
             let cacheKey = BareRoomKey(heldKey: sharpKey, balance: roomBalance, setGain: setGain,
@@ -1434,13 +1559,16 @@ final class Stage {
         let disk = capturePhoto.diskPixels(focalPixels: measuredFX.map { $0 * zoom.scale }, distance: wallMetres)
         let onPerson = camera.match(plate)
         // Always scan the real background when EXIF defocus is absent and the presenter
-        // is sharp (to detect shallow-DoF lenses) OR when the presenter looks soft.
-        let checkBehind = onPerson == nil || disk != nil || (onPerson?.camera ?? 9) < 2.2 || CameraLensFit.required(
+        // is reasonably resolved (< 3.2 px, to detect shallow-DoF lenses) OR looks soft.
+        let checkBehind = onPerson == nil || disk != nil || (onPerson?.camera ?? 9) < 3.2 || CameraLensFit.required(
             target: CameraLensFit.targetWidth(presenter: onPerson!.camera, disk: disk),
             source: onPerson!.room, disk: disk
         )
-        let behindEdges = checkBehind ? LensEdges(fittedCamera, coverage: covered, region: .renderedRoom, noiseRMS: noise) : nil
+        let behindEdges = checkBehind ? LensEdges(luminance: camLuma, coverage: covered, region: .renderedRoom, noiseRMS: noise) : nil
         let behind = behindEdges?.match(plate)
+        if ceilingDue {
+            updateSharpnessCeiling(sharp, fittedCamera: fittedCamera, people: people, covered: covered, camLuma: camLuma)
+        }
         func text(_ v: Double?) -> String { v.map { String(format: "%.2f px", $0) } ?? "none" }
         if checkBehind {
             logLine("lens evidence: on the person \(text(onPerson?.camera)), real room behind \(text(behind?.camera))")
@@ -1456,18 +1584,26 @@ final class Stage {
             return
         }
         let referenceEdges = (onPerson != nil && observed.camera == onPerson!.camera) ? camera : (behindEdges ?? camera)
-        let shallowBackground = onPerson != nil && behind != nil && onPerson!.camera < 2.2 && behind!.camera > onPerson!.camera + 1.2
+        let shallowBackground = LensEdges.isShallowBackground(onPerson: onPerson, behind: behind)
         let measuredIncludesWallDoF = disk != nil || shallowBackground
         // The per-axis sigma of a uniform defocus disk is one quarter of its diameter.
+        // When both EXIF disk and a shallow-DoF real background exist, take the larger
+        // wall target rather than summing both so real DSLR bokeh is never double-counted.
         let source = observed.room
         let additionalDisk = shallowBackground ? nil : disk
-        var target = CameraLensFit.targetWidth(presenter: observed.camera, disk: additionalDisk)
-        let large = CameraLensFit.required(target: target, source: source, disk: disk)
+        var target: Double
+        if shallowBackground, let disk, let onPerson {
+            let diskTarget = CameraLensFit.targetWidth(presenter: onPerson.camera, disk: disk)
+            target = max(diskTarget, observed.camera)
+        } else {
+            target = CameraLensFit.targetWidth(presenter: observed.camera, disk: additionalDisk)
+        }
+        let large = !shallowBackground && CameraLensFit.required(target: target, source: source, disk: disk)
         let time = lastCaptureTime ?? 0
-        // Without focus metadata, a subpixel fit cannot distinguish optical
-        // blur from camera detail processing or texture in the sampled face.
+        // Without focus metadata or shallow-DoF background, a subpixel fit cannot distinguish
+        // optical blur from camera detail processing or texture in the sampled face.
         // Hold the physical baseline (wall DoF + resolution + low-light NR) instead of 0 px.
-        guard disk != nil || large else {
+        guard disk != nil || shallowBackground || large else {
             let cold = !lens.hasReading
             lens.discardSamples()
             protectedWallBlur = nil
@@ -1485,7 +1621,7 @@ final class Stage {
             }
             target = CameraLensFit.targetWidth(presenter: width, disk: additionalDisk)
         } else { lens.discardSamples() }
-        let blurTarget = CameraLensFit.blurTarget(target: target, source: source, disk: disk)
+        let blurTarget = shallowBackground ? target : CameraLensFit.blurTarget(target: target, source: source, disk: disk)
         let sigma = CGFloat(blurTarget / sqrt(2 * Double.pi))
         var desiredBlur = CGFloat(sqrt(max(0,blurTarget*blurTarget-source*source)/(2 * .pi)))
         // The analytic width describes an ideal edge. Measure the actual response
@@ -1538,6 +1674,8 @@ final class Stage {
         roomMaterial = nil
         roomMaterialKey = nil
         bareRoomLuma = nil
+        roomSharpnessProfile = nil
+        nextCeilingTime = -.infinity
         heldGradedB = nil
         heldGradedKey = nil
         tone.startRoom(from: tone)
@@ -1662,6 +1800,7 @@ final class Stage {
         calls += 1
         bandwidth.advance(seconds: captureInterval, at: lastCaptureTime ?? 0, valid: admitsBandwidth, settled: toneOpening.validFrame,
                           cameraGrain: realism.softness ? Double(grainCalibration.rms) : nil)
+        sharpnessCeiling.advance(seconds: captureInterval)
         matchPlateResidual()
         if toneOpening.validFrame {
             let dim = CameraLensFit.lowLightSigma(grainRMS: Double(grainCalibration.rms), lux: sx.lux, iso: capturePhoto.iso)
@@ -1761,19 +1900,27 @@ final class Stage {
             return view(metricDepth, sensor: roomTransform).cropped(to: setExt)
         }
         var canHold = still && key == heldKey && heldB != nil && heldGlow != nil
-        if canHold, lensDue, toneOpening.validFrame, let sharp = lastSharp {
+        if canHold, let sharp = lastSharp {
             let prevSoft = effectiveLensSoftness, prevDetail = lens.detail
-            fitLens(sharp, fittedCamera: fittedCamera, people: people, sharpKey: heldKey)
-            if effectiveLensSoftness != prevSoft || lens.detail != prevDetail { canHold = false }
+            if lensDue, toneOpening.validFrame {
+                fitLens(sharp, fittedCamera: fittedCamera, people: people, sharpKey: heldKey)
+            }
+            if ceilingDue {
+                updateSharpnessCeiling(sharp, fittedCamera: fittedCamera, people: people)
+            }
+            if abs(effectiveLensSoftness - prevSoft) >= 0.005 || lens.detail != prevDetail { canHold = false }
         }
         if canHold, let hb = heldB, let hg = heldGlow { B = hb; glow = hg; P = heldPlant; SF = heldSunFree; SH = heldShade; OV = heldOver; heldFrames += 1 }
         else {
             let (sharpWide, keep) = sharpRoom(exposure: expo)
-            lastSharp = sharpWide.cropped(to:ext)
-            if toneOpening.validFrame { fitLens(sharpWide.cropped(to:ext), fittedCamera: fittedCamera, people: people, sharpKey: still ? key : nil) }
+            let sharpCropped = sharpWide.cropped(to: ext)
+            lastSharp = sharpCropped
+            if toneOpening.validFrame { fitLens(sharpCropped, fittedCamera: fittedCamera, people: people, sharpKey: still ? key : nil) }
+            if ceilingDue { updateSharpnessCeiling(sharpCropped, fittedCamera: fittedCamera, people: people) }
             let appliedBlur = effectiveLensSoftness
             key = makeRoomKey(appliedBlur)
-            B = roomDetail(sharpWide,amount:lens.detail,sigma:lens.sigma).clampedToExtent().applyingGaussianBlur(sigma: appliedBlur).cropped(to: setExt)      // natural optical depth of field + real lens tracking
+            let appliedLensDetail: CGFloat = sharpnessCeiling.isActive ? 0 : lens.detail
+            B = roomDetail(sharpWide,amount:appliedLensDetail,sigma:lens.sigma).clampedToExtent().applyingGaussianBlur(sigma: appliedBlur).cropped(to: setExt)      // natural optical depth of field + real lens tracking
             if protectedWallBlur == nil {
                 B = roomTexture(B, amount: outputDetail)
                 B = roomTexture(B, amount: -plateCleanup)

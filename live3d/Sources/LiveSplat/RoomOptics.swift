@@ -166,8 +166,12 @@ struct CameraLensFit {
 
     /// A fitted wall plane is the complete optical measurement. Texture on a
     /// jacket must not add another defocus pass to a shallow-focus lens.
-    static func outputBlur(baseline: Double, lens: Double, matched: Double?, wall: Double?) -> Double {
-        max(baseline, wall ?? matched ?? lens)
+    /// When a live person-sharpness ceiling is supplied, enforce it monotonically
+    /// via max so the room never renders sharper than the person without double-counting bokeh.
+    static func outputBlur(baseline: Double, lens: Double, matched: Double?, wall: Double?, ceiling: Double? = nil) -> Double {
+        let optical = max(baseline, wall ?? matched ?? lens)
+        guard let ceiling, ceiling.isFinite, ceiling > 0 else { return optical }
+        return max(optical, ceiling)
     }
 
     /// A defocus disk has per-axis sigma diameter/4. The measured edge
@@ -395,14 +399,21 @@ struct LensEdges {
         return a.camera <= b.camera ? a : b
     }
 
+    /// Detect genuine shallow depth of field where the real background behind
+    /// the presenter is markedly softer than the presenter's own resolved edges.
+    static func isShallowBackground(onPerson: (camera: Double, room: Double)?,
+                                    behind: (camera: Double, room: Double)?) -> Bool {
+        guard let onPerson, let behind else { return false }
+        return onPerson.camera < 3.2 && behind.camera > max(onPerson.camera + 1.2, onPerson.camera * 1.45)
+    }
+
     /// Combine presenter and background edge widths: on a deep-DoF webcam the real
-    /// room behind can prove the lens is sharper than soft skin, whereas a sharp
-    /// presenter (< 2.2 px) in front of a clearly defocused background (> +1.2 px)
+    /// room behind can prove the lens is sharper than soft skin, whereas a presenter
+    /// (< 3.2 px) in front of a clearly defocused background (> max(+1.2 px, 1.45x))
     /// indicates genuine shallow depth of field (DSLR/mirrorless/fast portrait lens).
     static func cameraResolution(onPerson: (camera: Double, room: Double)?,
                                  behind: (camera: Double, room: Double)?) -> (camera: Double, room: Double)? {
-        if let onPerson, let behind,
-           onPerson.camera < 2.2, behind.camera > onPerson.camera + 1.2 {
+        if isShallowBackground(onPerson: onPerson, behind: behind) {
             return behind
         }
         return sharper(onPerson, behind)
@@ -420,5 +431,300 @@ struct LensEdges {
         }
         if weight >= 24 { return (camera/Double(weight),rendered/Double(weight)) }
         return nil
+    }
+}
+
+/// Measures live 3x3 Sobel gradient sharpness on the eroded presenter and face/head
+/// regions against the rendered room across candidate Gaussian blur sigmas, computing
+/// the minimum room blur so the virtual room never renders sharper than the person.
+struct PersonSharpnessCeiling {
+    /// Target room/person Sobel ratio sitting inside the natural photographic band
+    /// (0.5 to 0.8), leaving margin below 1.0 across frame-to-frame motion.
+    static let targetRatio = 0.66
+    /// Upper bound on room blur from the sharpness ceiling.
+    static let maxCeilingBlur = 8.5
+
+    struct PersonReading {
+        let fullMean: Double
+        let headMean: Double?
+        let fullRMS: Double
+        let headRMS: Double?
+        let referenceMean: Double
+        let referenceRMS: Double
+    }
+
+    struct RoomPoint {
+        let blur: Double
+        let mean: Double
+        let rms: Double
+    }
+
+    struct RoomProfile {
+        let points: [RoomPoint]
+
+        /// Returns the smallest Gaussian blur sigma >= baselineFloor such that
+        /// the rendered room's Sobel energy stays at or below targetRatio * person.
+        /// Returns 0 when the room at baselineFloor is already softer than the target.
+        func requiredBlur(for person: PersonReading,
+                          baselineFloor: Double,
+                          addedGrainRMS: Double = 0,
+                          targetRatio: Double = PersonSharpnessCeiling.targetRatio) -> Double {
+            guard !points.isEmpty, person.referenceMean > 1e-5 else { return 0 }
+            let targetMean = targetRatio * person.referenceMean
+            // Post-blur CMOS grain adds white-noise Sobel energy in quadrature.
+            let grainSobel = max(0, addedGrainRMS) * 0.543
+            func effectiveMean(_ p: RoomPoint) -> Double {
+                grainSobel > 0 ? hypot(p.mean, grainSobel) : p.mean
+            }
+            let sorted = points.sorted { $0.blur < $1.blur }
+            guard let first = sorted.first else { return 0 }
+            if effectiveMean(first) <= targetMean { return 0 }
+
+            var prev = first
+            var prevMean = effectiveMean(first)
+            for next in sorted.dropFirst() {
+                let nextMean = effectiveMean(next)
+                if nextMean <= targetMean {
+                    let hi = log(max(prevMean, 1e-6))
+                    let lo = log(max(nextMean, 1e-6))
+                    let tgt = log(max(targetMean, 1e-6))
+                    let denom = max(1e-9, hi - lo)
+                    let frac = min(1.0, max(0.0, (hi - tgt) / denom))
+                    let sigma = prev.blur + frac * (next.blur - prev.blur)
+                    return min(PersonSharpnessCeiling.maxCeilingBlur, max(baselineFloor, sigma))
+                }
+                prev = next
+                prevMean = nextMean
+            }
+            if sorted.count >= 2 {
+                let a = sorted[sorted.count - 2], b = sorted[sorted.count - 1]
+                let ma = effectiveMean(a), mb = effectiveMean(b)
+                if ma > mb + 1e-5, mb > targetMean {
+                    let slope = (log(ma) - log(mb)) / max(1e-6, b.blur - a.blur)
+                    let extra = (log(mb) - log(max(targetMean, 1e-6))) / max(0.05, slope)
+                    return min(PersonSharpnessCeiling.maxCeilingBlur, max(b.blur, b.blur + extra))
+                }
+            }
+            return min(PersonSharpnessCeiling.maxCeilingBlur, prev.blur)
+        }
+    }
+
+    /// Standard 5-point blur ladder used to profile a room plate once per room/state.
+    static func ladderSigmas(floor: Double) -> [Double] {
+        let s0 = max(0.45, floor)
+        return [s0, max(s0 + 0.7, 1.4), max(s0 + 1.8, 2.6), max(s0 + 3.4, 4.2), max(s0 + 5.5, 6.4)]
+    }
+
+    /// Measure 3x3 Sobel mean and RMS inside the eroded presenter core and head/face region
+    /// using an sRGB luminance buffer [0..255] and the 64x36 coverage grid.
+    static func measurePerson(luma: [Float], width: Int, height: Int,
+                              coverage: [Float], gridWidth: Int, gridHeight: Int,
+                              faceBox: CGRect?, noiseRMS: Double = 0) -> PersonReading? {
+        guard width >= 64, height >= 64, luma.count == width * height,
+              gridWidth > 2, gridHeight > 2, coverage.count >= 4 * gridWidth * gridHeight else { return nil }
+        let headRect: CGRect? = faceBox.map { box in
+            CGRect(x: box.minX - 0.35 * box.width,
+                   y: box.minY - 0.25 * box.height,
+                   width: 1.70 * box.width,
+                   height: 1.80 * box.height)
+        }
+        var fullSum = 0.0, fullSq = 0.0, fullCount = 0
+        var headSum = 0.0, headSq = 0.0, headCount = 0
+        let stridePx = 2
+        luma.withUnsafeBufferPointer { L in
+            coverage.withUnsafeBufferPointer { cov in
+                for y in stride(from: 2, to: height - 2, by: stridePx) {
+                    let my = y * gridHeight / height
+                    guard my > 0, my + 1 < gridHeight else { continue }
+                    let rowCell = my * gridWidth
+                    let row = y * width
+                    let ny = 1.0 - CGFloat(y) / CGFloat(height)
+                    let inHeadY = headRect.map { ny >= $0.minY && ny <= $0.maxY } ?? false
+                    for x in stride(from: 2, to: width - 2, by: stridePx) {
+                        let mx = x * gridWidth / width
+                        guard mx > 0, mx + 1 < gridWidth else { continue }
+                        let cell = rowCell + mx
+                        let mid = cov[4 * cell]
+                        if mid <= 0.97 { continue }
+                        let left = cov[4 * (cell - 1)], right = cov[4 * (cell + 1)]
+                        let up = cov[4 * (cell - gridWidth)], down = cov[4 * (cell + gridWidth)]
+                        if min(left, min(right, min(up, down))) <= 0.97 { continue }
+                        let i = row + x
+                        let gx = (-L[i - width - 1] + L[i - width + 1]
+                                  - 2 * L[i - 1] + 2 * L[i + 1]
+                                  - L[i + width - 1] + L[i + width + 1]) * 0.125
+                        let gy = (-L[i - width - 1] - 2 * L[i - width] - L[i - width + 1]
+                                  + L[i + width - 1] + 2 * L[i + width] + L[i + width + 1]) * 0.125
+                        let mag = Double(hypot(gx, gy))
+                        fullSum += mag
+                        fullSq += mag * mag
+                        fullCount += 1
+                        if inHeadY, let hr = headRect {
+                            let nx = CGFloat(x) / CGFloat(width)
+                            if nx >= hr.minX && nx <= hr.maxX {
+                                headSum += mag
+                                headSq += mag * mag
+                                headCount += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard fullCount >= 120 else { return nil }
+        let noise = noiseRMS.isFinite ? max(0, noiseRMS) : 0
+        let noiseMeanSq = (0.543 * noise) * (0.543 * noise)
+        let noiseRMSSq = (0.6124 * noise) * (0.6124 * noise)
+        func cleanMean(_ raw: Double) -> Double { sqrt(max(0, raw * raw - noiseMeanSq)) }
+        func cleanRMS(_ raw: Double) -> Double { sqrt(max(0, raw * raw - noiseRMSSq)) }
+
+        let fullMean = cleanMean(fullSum / Double(fullCount))
+        let fullRMS = cleanRMS(sqrt(fullSq / Double(fullCount)))
+        let headMean = headCount >= 60 ? cleanMean(headSum / Double(headCount)) : nil
+        let headRMS = headCount >= 60 ? cleanRMS(sqrt(headSq / Double(headCount))) : nil
+
+        let refMean: Double
+        let refRMS: Double
+        if let hm = headMean, hm > 1e-4 {
+            refMean = min(hm, max(fullMean, 0.55 * hm))
+        } else {
+            refMean = fullMean
+        }
+        if let hr = headRMS, hr > 1e-4 {
+            refRMS = min(hr, max(fullRMS, 0.55 * hr))
+        } else {
+            refRMS = fullRMS
+        }
+        return PersonReading(fullMean: fullMean, headMean: headMean, fullRMS: fullRMS, headRMS: headRMS,
+                             referenceMean: refMean, referenceRMS: refRMS)
+    }
+
+    /// Measure 3x3 Sobel mean and RMS inside the eroded rendered room background.
+    static func measureRoom(luma: [Float], width: Int, height: Int,
+                            coverage: [Float], gridWidth: Int, gridHeight: Int) -> (mean: Double, rms: Double)? {
+        guard width >= 64, height >= 64, luma.count == width * height,
+              gridWidth > 2, gridHeight > 2, coverage.count >= 4 * gridWidth * gridHeight else { return nil }
+        var sum = 0.0, sq = 0.0, count = 0
+        let stridePx = 2
+        luma.withUnsafeBufferPointer { L in
+            coverage.withUnsafeBufferPointer { cov in
+                for y in stride(from: 2, to: height - 2, by: stridePx) {
+                    let my = y * gridHeight / height
+                    guard my > 0, my + 1 < gridHeight else { continue }
+                    let rowCell = my * gridWidth
+                    let row = y * width
+                    for x in stride(from: 2, to: width - 2, by: stridePx) {
+                        let mx = x * gridWidth / width
+                        guard mx > 0, mx + 1 < gridWidth else { continue }
+                        let cell = rowCell + mx
+                        let mid = cov[4 * cell]
+                        if mid > 0.025 { continue }
+                        let left = cov[4 * (cell - 1)], right = cov[4 * (cell + 1)]
+                        let up = cov[4 * (cell - gridWidth)], down = cov[4 * (cell + gridWidth)]
+                        if max(left, max(right, max(up, down))) > 0.025 { continue }
+                        let i = row + x
+                        let gx = (-L[i - width - 1] + L[i - width + 1]
+                                  - 2 * L[i - 1] + 2 * L[i + 1]
+                                  - L[i + width - 1] + L[i + width + 1]) * 0.125
+                        let gy = (-L[i - width - 1] - 2 * L[i - width] - L[i - width + 1]
+                                  + L[i + width - 1] + 2 * L[i + width] + L[i + width + 1]) * 0.125
+                        let mag = Double(hypot(gx, gy))
+                        sum += mag
+                        sq += mag * mag
+                        count += 1
+                    }
+                }
+            }
+        }
+        guard count >= 120 else { return nil }
+        return (sum / Double(count), sqrt(sq / Double(count)))
+    }
+
+    struct Tracker {
+        private var personHistory: [PersonReading] = []
+        private var targetHistory: [Double] = []
+        private(set) var applied: Double?
+        private(set) var goal: Double?
+        private(set) var lastPersonMean: Double?
+        private(set) var lastHeadMean: Double?
+        private var age = 0.0
+
+        var hasReading: Bool { applied != nil }
+        var isActive: Bool { (applied ?? 0) > 0 }
+
+        mutating func reset() {
+            self = Tracker()
+        }
+
+        mutating func keepPersonHistoryForRoomSwitch() {
+            targetHistory.removeAll()
+            goal = nil
+            applied = nil
+        }
+
+        mutating func observe(person: PersonReading,
+                              profile: RoomProfile,
+                              baselineFloor: Double,
+                              dofFloor: Double,
+                              cameraResolutionSigma: Double,
+                              lowLightSigma: Double,
+                              addedGrainRMS: Double,
+                              roomChanged: Bool = false) {
+            lastPersonMean = person.fullMean
+            lastHeadMean = person.headMean
+            personHistory.append(person)
+            if personHistory.count > 11 { personHistory.removeFirst() }
+
+            func combine(_ reading: PersonReading) -> Double {
+                let rawTotal = profile.requiredBlur(for: reading, baselineFloor: baselineFloor, addedGrainRMS: addedGrainRMS)
+                guard rawTotal > dofFloor else { return 0 }
+                let extra = sqrt(max(0, rawTotal * rawTotal - dofFloor * dofFloor))
+                return CameraLensFit.combineBlur(dofFloor: dofFloor,
+                                                 cameraResolutionSigma: cameraResolutionSigma,
+                                                 lowLightSigma: lowLightSigma,
+                                                 measuredBlur: extra,
+                                                 measuredIncludesWallDoF: false)
+            }
+
+            let combined = combine(person)
+            targetHistory.append(combined)
+            if targetHistory.count > 11 { targetHistory.removeFirst() }
+
+            if applied == nil || roomChanged {
+                let initial: Double
+                if roomChanged, personHistory.count >= 3 {
+                    let sortedRefs = personHistory.map(\.referenceMean).sorted()
+                    let ref = sortedRefs[sortedRefs.count / 2]
+                    let synth = PersonReading(fullMean: ref, headMean: nil, fullRMS: person.fullRMS, headRMS: nil,
+                                              referenceMean: ref, referenceRMS: person.referenceRMS)
+                    initial = combine(synth)
+                } else {
+                    initial = combined
+                }
+                goal = initial
+                applied = initial
+                return
+            }
+
+            let sorted = targetHistory.sorted()
+            let idx = min(sorted.count - 1, (sorted.count * 3) / 5)
+            let desired = sorted[idx]
+            if let currentGoal = goal, abs(desired - currentGoal) < 0.12 { return }
+            goal = desired
+        }
+
+        mutating func advance(seconds: Double) {
+            let dt = min(0.15, max(0, seconds))
+            age += dt
+            guard let goal, let current = applied else { return }
+            let acquiring = age < 1.5
+            let increasing = goal > current
+            let tau = acquiring ? 0.25 : (increasing ? 0.65 : 1.35)
+            let rate = acquiring ? 1.8 : (increasing ? 0.85 : 0.35)
+            let rawStep = (goal - current) * -expm1(-dt / tau)
+            let bounded = min(rate * dt, max(-rate * dt, rawStep))
+            let next = current + bounded
+            applied = abs(next - goal) <= 0.005 ? goal : next
+        }
     }
 }
