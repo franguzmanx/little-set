@@ -245,4 +245,102 @@ final class ForegroundRescueTests: XCTestCase {
         XCTAssertEqual(rescue[160 * w + 14], 0, "Background chair beside hand must stay 0")
         XCTAssertEqual(rescue[230 * w + 205], 0, "Suitcase touching bottom edge must stay 0")
     }
+
+    func testDepthAnchoredRescueKeepsHeldObjectsTouchingBottomAndBlocksFurnitureDeskWallAndFingers() {
+        let w = 256, h = 256
+        var person = [UInt8](repeating: 0, count: w * h)
+        var fgLabels = [UInt8](repeating: 0, count: w * h)
+        var fgAlpha = [UInt8](repeating: 0, count: w * h)
+        var depth = [Float](repeating: 0.12, count: w * h)
+
+        let faceBox = CGRect(x: 0.40, y: 0.56, width: 0.20, height: 0.22)
+        // Head + torso at depth 0.50..0.55
+        fillRect(&person, width: w, height: h, x0: 102, y0: 56, x1: 154, y1: 112, value: 255)
+        fillRect(&person, width: w, height: h, x0: 76, y0: 112, x1: 180, y1: 255, value: 255)
+        for y in 56...255 {
+            for x in 76...180 where person[y * w + x] > 0 { depth[y * w + x] = 0.52 }
+        }
+
+        // Large held object (lowered mug / open book / newspaper) touching bottom edge of frame:
+        // x=96..170, y=170..255, depth=0.92 (in front of torso), Vision personMask dropped to 0.
+        fillRect(&person, width: w, height: h, x0: 96, y0: 170, x1: 170, y1: 255, value: 0)
+        for y in 170...255 {
+            for x in 96...170 {
+                depth[y * w + x] = 0.92
+                fgLabels[y * w + x] = 2
+                fgAlpha[y * w + x] = 255
+            }
+        }
+        // Mug handle sticking out on right (x=171..190, y=195..220) where fgAlpha dropped out, depth=0.90
+        for y in 195...220 {
+            for x in 171...190 { depth[y * w + x] = 0.90 }
+        }
+
+        // Chair behind left shoulder: fgAlpha=255, touches torso, but depth=0.38 < dNearFloor (~0.50)
+        for y in 120...245 {
+            for x in 32...75 {
+                depth[y * w + x] = 0.38
+                fgLabels[y * w + x] = 1
+                fgAlpha[y * w + x] = 255
+            }
+        }
+
+        // Foreground desk / parapet wall on far right: high depth (0.60), fgAlpha=0 (not foreground instance)
+        for y in 190...255 {
+            for x in 200...255 { depth[y * w + x] = 0.60 }
+        }
+
+        let rescue = ForegroundRescue.composeDepthAnchoredRescueMask(
+            fgAlpha: fgAlpha, labels: fgLabels, personMask: person, depth: depth,
+            width: w, height: h, faceBox: faceBox
+        )
+
+        // Held object center AND bottom-edge row AND handle rescued solidly
+        XCTAssertGreaterThanOrEqual(rescue[210 * w + 130], 240, "Held object core must be solidly rescued")
+        XCTAssertGreaterThanOrEqual(rescue[255 * w + 130], 240, "Held object touching bottom edge must not be eroded away")
+        XCTAssertGreaterThanOrEqual(rescue[208 * w + 180], 240, "Close mug handle must be rescued even if fgAlpha drops")
+        // Zero-moat seam overlap inside person boundary at y=169
+        XCTAssertEqual(rescue[169 * w + 130], 255, "Interior seam pixel inside personMask must overlap at 255 to prevent moat")
+        // Chair behind shoulder and foreground desk/wall strictly stay at 0
+        XCTAssertEqual(rescue[180 * w + 50], 0, "Chair behind shoulder must be rejected by near-field depth")
+        XCTAssertEqual(rescue[220 * w + 225], 0, "Foreground desk/parapet with fgAlpha=0 must stay 0")
+    }
+
+    func testDepthAnchoredNativeHairAndSpreadFingersKeepEveryMattePixel() {
+        let width = 2016, height = 1512, side = 512
+        var native = [UInt8](repeating: 0, count: width * height)
+        func patch(_ x: Int, _ y: Int, _ w: Int, _ h: Int) {
+            for row in y..<(y + h) {
+                for col in x..<(x + w) {
+                    let rim = row == y || row == y + h - 1 || col == x || col == x + w - 1
+                    let i = row * width + col
+                    native[i] = max(native[i], rim ? 96 : 255)
+                }
+            }
+        }
+        patch(500, 380, 300, 360)
+        patch(360, 735, 610, 770)
+        for x in stride(from: 515, to: 785, by: 9) { patch(x, 356 + x % 7, 3, 36) }
+        patch(1140, 700, 290, 250)
+        for finger in 0..<5 { patch(1140 + finger * 58, 540 + finger * 8, 35, 200) }
+        var person = [UInt8](repeating: 0, count: side * side)
+        for y in 0..<side {
+            for x in 0..<side { person[y * side + x] = native[(y * height / side) * width + x * width / side] }
+        }
+        var coarse = person
+        var depth = [Float](repeating: 0.15, count: side * side)
+        for y in 1..<(side - 1) {
+            for x in 1..<(side - 1) {
+                let i = y * side + x
+                coarse[i] = max(person[i], person[i - 1], person[i + 1], person[i - side], person[i + side])
+                if coarse[i] > 0 { depth[i] = 0.62 }
+            }
+        }
+        let rescue = ForegroundRescue.composeDepthAnchoredRescueMask(
+            fgAlpha: coarse, labels: coarse.map { $0 > 0 ? 1 : 0 },
+            personMask: person, depth: depth, width: side, height: side,
+            faceBox: CGRect(x: 500.0 / 2016, y: 1 - 740.0 / 1512, width: 300.0 / 2016, height: 360.0 / 1512)
+        )
+        XCTAssertEqual(rescue.filter { $0 != 0 }.count, 0, "Rule 4: open hand, spread fingers, and hair must produce 0 rescue pixels")
+    }
 }

@@ -275,7 +275,12 @@ struct PresenterMatte {
         return true
     }
 
-    mutating func selection(in matte: CVPixelBuffer, camera: CVPixelBuffer, frame: Int) -> Selection? {
+    /// True whenever another person (far face, rear upper body, or seated neighbor) was recently detected.
+    func hasActiveBystander(at frame: Int) -> Bool {
+        !(frame - farSeen > 90 && frame - rearHumanSeen > 90 && neighbors.isEmpty)
+    }
+
+    mutating func selection(in matte: CVPixelBuffer, rescue: CVPixelBuffer? = nil, camera: CVPixelBuffer, frame: Int) -> Selection? {
         crossingMilliseconds = 0
         guard CVPixelBufferGetPixelFormatType(matte) == kCVPixelFormatType_OneComponent8 else { return nil }
         CVPixelBufferLockBaseAddress(matte, .readOnly)
@@ -283,7 +288,7 @@ struct PresenterMatte {
             CVPixelBufferUnlockBaseAddress(matte, .readOnly); return nil
         }
         let width = CVPixelBufferGetWidth(matte), height = CVPixelBufferGetHeight(matte), stride = CVPixelBufferGetBytesPerRow(matte)
-        let noOtherFace = frame - farSeen > 90 && frame - rearHumanSeen > 90 && neighbors.isEmpty
+        let noOtherFace = !hasActiveBystander(at: frame)
         // When no other person has been detected, bridge soft translucent body seams
         // (e.g. neck/chest dipping to 25-58% opacity while both hands cover the face)
         // ONLY inside the presenter's core head/torso column so faint background haze
@@ -307,6 +312,43 @@ struct PresenterMatte {
             }
         }
         CVPixelBufferUnlockBaseAddress(matte, .readOnly)
+        // Stage 0: When alone (noOtherFace == true), include rescued held-object pixels
+        // (wide newspapers, open books, mugs) plus a 1-cell seam bridge in connectivity so
+        // they bridge shoulders/arms back to the presenter instead of letting island-chopping
+        // cut holes in the torso. Distant unfaced bystanders stay disconnected and excluded.
+        if noOtherFace, let rescue,
+           CVPixelBufferGetPixelFormatType(rescue) == kCVPixelFormatType_OneComponent8,
+           CVPixelBufferLockBaseAddress(rescue, .readOnly) == kCVReturnSuccess {
+            defer { CVPixelBufferUnlockBaseAddress(rescue, .readOnly) }
+            if let rBase = CVPixelBufferGetBaseAddress(rescue)?.assumingMemoryBound(to: UInt8.self) {
+                let rw = CVPixelBufferGetWidth(rescue), rh = CVPixelBufferGetHeight(rescue), rbpr = CVPixelBufferGetBytesPerRow(rescue)
+                if rw > 0, rh > 0 {
+                    var rescueGrid = [Bool](repeating: false, count: columns * rows)
+                    for y in 0..<rows {
+                        let ry = ((2 * y + 1) * rh) / (2 * rows)
+                        let rRow = rBase.advanced(by: ry * rbpr)
+                        let lRow = y * columns
+                        for x in 0..<columns {
+                            let rx = ((2 * x + 1) * rw) / (2 * columns)
+                            if rRow[rx] >= 64 {
+                                rescueGrid[lRow + x] = true
+                            }
+                        }
+                    }
+                    for y in 0..<rows {
+                        let lRow = y * columns
+                        for x in 0..<columns where rescueGrid[lRow + x] {
+                            for v in max(0, y - 1)...min(rows - 1, y + 1) {
+                                let vRow = v * columns
+                                for u in max(0, x - 1)...min(columns - 1, x + 1) {
+                                    labels[vRow + u] = -1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let (areas,bounds) = components(&labels)
         let indices = 1..<areas.count

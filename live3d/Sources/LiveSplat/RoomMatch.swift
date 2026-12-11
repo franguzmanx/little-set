@@ -102,45 +102,60 @@ struct RoomMatch {
 
 }
 
-/// The first few seconds of camera time set the orientation for this capture.
+/// The first second of valid camera time sets the orientation for this session,
+/// then locks irreversibly so the room never flips mid-call.
 struct RoomOrientation {
-    static let decideSeconds = 3.0
+    static let decideSeconds = 1.0
     private var start: Double?
     private var lastTick: Double?
     private var previous: (time: Double, side: Double?)?
     private var leftSeconds = 0.0
     private var rightSeconds = 0.0
     private(set) var mirrored: Bool?
+    private(set) var locked = false
     private var hadReaders: Bool?
 
-    /// The preview can keep capture running between external calls. Unknown
-    /// reader counts must not restart an active call.
+    /// Irreversibly freeze the room orientation for the active session/call.
+    /// If not yet decided, resolves immediately from accumulated cheek contrast.
+    mutating func lock() {
+        guard !locked else { return }
+        if mirrored == nil {
+            mirrored = leftSeconds >= Self.decideSeconds / 2 && leftSeconds >= 3 * rightSeconds
+        }
+        locked = true
+    }
+
+    /// Connecting a live call freezes orientation immediately instead of resetting it,
+    /// so a call never experiences a mid-call horizontal room flip.
+    @discardableResult
     mutating func readersChanged(_ readers: Bool?) -> Bool {
         guard let readers else { return false }
-        let began = readers && hadReaders != true
-        if began { self = Self() }
+        if readers { lock() }
         hadReaders = readers
-        return began
+        return false
     }
 
     mutating func advance(to time: Double) {
         lastTick = time
-        guard mirrored == nil else { return }
+        guard !locked, mirrored == nil else { return }
         guard let start else { self.start = time; return }
         if time - start >= Self.decideSeconds {
             mirrored = leftSeconds >= Self.decideSeconds / 2 && leftSeconds >= 3 * rightSeconds
+            locked = true
         }
     }
 
     mutating func pause(at time: Double) {
+        guard !locked else { return }
         if let start, let lastTick, mirrored == nil { self.start = start + max(0, time-lastTick) }
         lastTick = time
         previous = nil
     }
 
     mutating func observe(_ side: Double?, at time: Double, maximumGap: Double) {
+        guard !locked else { return }
         advance(to: time)
-        guard mirrored == nil else { return }
+        guard !locked, mirrored == nil else { return }
         defer { previous = (time, side) }
         guard let old = previous, let a = old.side, let b = side else { return }
         let dt = time - old.time

@@ -7,44 +7,82 @@ import XCTest
 final class SeatDirectionTests: XCTestCase {
     func testOrientationLocksToSustainedLeftLightAndSurvivesReversal() {
         var choice = RoomOrientation()
-        for t in 0..<3 { choice.observe(-0.4, at: Double(t), maximumGap: 1) }
+        choice.observe(-0.4, at: 0.0, maximumGap: 1)
+        choice.observe(-0.4, at: 0.5, maximumGap: 1)
         XCTAssertNil(choice.mirrored)
-        for t in 3...60 { choice.observe(0.6, at: Double(t), maximumGap: 1) }
+        XCTAssertFalse(choice.locked)
+        choice.observe(-0.4, at: 1.0, maximumGap: 1)
+        XCTAssertEqual(choice.mirrored, true)
+        XCTAssertTrue(choice.locked)
+        for t in 2...60 { choice.observe(0.6, at: Double(t), maximumGap: 1) }
         XCTAssertEqual(choice.mirrored, true)
     }
 
     func testOrientationDefaultsToAuthoredRoomForWeakConflictingOrMissingLight() {
         for readings: [Double?] in [
-            [0.4, 0.4, 0.4, 0.4], [-0.03, -0.03, -0.03, -0.03],
-            [-0.45, -0.45, 0.5, 0.5], [nil, nil, nil, nil],
-            [nil, nil, -0.5, -0.5]
+            [0.4, 0.4, 0.4], [-0.03, -0.03, -0.03],
+            [-0.45, 0.5, 0.5], [nil, nil, nil],
+            [nil, nil, -0.5]
         ] {
             var choice = RoomOrientation()
-            for (t, side) in readings.enumerated() { choice.observe(side, at: Double(t), maximumGap: 1) }
-            for t in 4...50 { choice.observe(-0.8, at: Double(t), maximumGap: 1) }
+            for (i, side) in readings.enumerated() {
+                choice.observe(side, at: Double(i) * 0.5, maximumGap: 1)
+            }
+            for t in 2...50 { choice.observe(-0.8, at: Double(t), maximumGap: 1) }
             XCTAssertEqual(choice.mirrored, false)
+            XCTAssertTrue(choice.locked)
         }
         var gap = RoomOrientation()
-        gap.observe(-0.7, at: 0, maximumGap: 1)
-        gap.observe(-0.7, at: 2.5, maximumGap: 1)
-        gap.advance(to: 3)
+        gap.observe(-0.7, at: 0, maximumGap: 0.4)
+        gap.observe(-0.7, at: 1.2, maximumGap: 0.4)
+        gap.advance(to: 1.5)
         XCTAssertEqual(gap.mirrored, false)
+        XCTAssertTrue(gap.locked)
     }
 
-    func testNewReaderStartsAnOpeningWindowWhilePreviewIsStillRunning() {
-        var choice = RoomOrientation()
-        XCTAssertFalse(choice.readersChanged(false))
-        choice.advance(to: 0)
-        choice.advance(to: 4)
-        XCTAssertTrue(choice.readersChanged(true))
-        XCTAssertNil(choice.mirrored)
-        for t in 100...103 { choice.observe(-0.7, at: Double(t), maximumGap: 1) }
-        XCTAssertFalse(choice.readersChanged(nil))
-        XCTAssertFalse(choice.readersChanged(true))
-        XCTAssertEqual(choice.mirrored, true)
-        XCTAssertFalse(choice.readersChanged(false))
-        XCTAssertTrue(choice.readersChanged(true))
-        XCTAssertNil(choice.mirrored)
+    func testOrientationNeverFlipsWhenVirtualCameraReaderConnectsOrAfterLock() {
+        // Case 1: Settled mirrored=true in preview; reader connecting must NOT reset or flip it.
+        var settled = RoomOrientation()
+        settled.observe(-0.6, at: 0.0, maximumGap: 1)
+        settled.observe(-0.6, at: 0.5, maximumGap: 1)
+        settled.observe(-0.6, at: 1.0, maximumGap: 1)
+        XCTAssertEqual(settled.mirrored, true)
+        XCTAssertTrue(settled.locked)
+        XCTAssertFalse(settled.readersChanged(true))
+        XCTAssertEqual(settled.mirrored, true)
+        for t in 2...60 { settled.observe(0.8, at: Double(t), maximumGap: 1) }
+        XCTAssertEqual(settled.mirrored, true)
+        XCTAssertFalse(settled.readersChanged(false))
+        XCTAssertFalse(settled.readersChanged(true))
+        XCTAssertEqual(settled.mirrored, true)
+
+        // Case 2: Reader connects before decideSeconds elapses; orientation locks immediately
+        // and ignores subsequent lighting changes or pauses (AE swings).
+        var earlyCall = RoomOrientation()
+        earlyCall.observe(-0.6, at: 0.0, maximumGap: 1)
+        earlyCall.observe(-0.6, at: 0.2, maximumGap: 1)
+        XCTAssertNil(earlyCall.mirrored)
+        XCTAssertFalse(earlyCall.readersChanged(true))
+        XCTAssertTrue(earlyCall.locked)
+        XCTAssertEqual(earlyCall.mirrored, false)
+        earlyCall.pause(at: 1.0)
+        for t in 2...30 { earlyCall.observe(-0.8, at: Double(t), maximumGap: 1) }
+        XCTAssertEqual(earlyCall.mirrored, false)
+    }
+
+    func testOrientationLockAtEndOfPreRollResolvesAccumulatedContrastAndFreezes() {
+        var replay = RoomOrientation()
+        replay.observe(-0.35, at: -1.0, maximumGap: 1)
+        replay.observe(-0.35, at: -0.5, maximumGap: 1)
+        replay.observe(-0.35, at: -0.05, maximumGap: 1)
+        // Even 50ms before decideSeconds completes, explicit lock() resolves accumulated contrast (>0.5s).
+        replay.lock()
+        XCTAssertTrue(replay.locked)
+        XCTAssertEqual(replay.mirrored, true)
+        // Mid-clip reversal or pause must never flip orientation.
+        replay.pause(at: 1.0)
+        for t in 2...20 { replay.observe(0.7, at: Double(t), maximumGap: 1) }
+        XCTAssertEqual(replay.mirrored, true)
     }
 
     func testUnreadableArtworkKeepsTheAuthoredOrientation() {
