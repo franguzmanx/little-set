@@ -54,8 +54,10 @@ extension Engine {
         if remember { UserDefaults.standard.set(cam.uniqueID, forKey: Engine.cameraKey) }
         // a new camera is a new lens, place and light: measure everything again
         presenter = PresenterMatte()
-        roomOrientation = RoomOrientation()
-        stage?.mirror = false
+        if virtualReaders != true {
+            roomOrientation = RoomOrientation()
+            stage?.mirror = false
+        }
         lightAtPause = nil
         calib = Calib()
         calN = 0; calibrating = true

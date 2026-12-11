@@ -639,21 +639,137 @@ kernel void guideBlur(Tex src [[texture(0)]], texture2d<float, access::write> ds
              + (src.sample(border, q - 3.0f * d) + src.sample(border, q + 3.0f * d)) * w3;
     dst.write(float4(c.rgb * invSum, 1.0f), p);
 }
+inline float flowLuma(Tex t, float2 q) {
+    float3 rgb = max(t.sample(border, q).rgb, float3(0.0f));
+    return sqrt(max(0.0f, dot(rgb, float3(0.2126f, 0.7152f, 0.0722f))));
+}
+// Regularized 2-iteration Lucas-Kanade optical flow at 160x90 over the 640x360 motion guides.
+// Outputs normalized y-up UV displacement v such that prevGuide(uv - v) ~= nowGuide(uv).
+kernel void estimateFlowKernel(Tex nowGuide [[texture(0)]], Tex prevGuide [[texture(1)]],
+                               texture2d<float, access::write> flowOut [[texture(2)]],
+                               uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= flowOut.get_width() || p.y >= flowOut.get_height()) return;
+    float2 gSize = float2(nowGuide.get_width(), nowGuide.get_height());
+    float2 fSize = float2(flowOut.get_width(), flowOut.get_height());
+    float2 center = (float2(p) + 0.5f) * (gSize / fSize);
+
+    // Early out on static regions to guarantee zero drift when subject is still.
+    float diffSum = 0.0f;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float2 q = center + float2(float(dx), float(dy)) * 2.0f;
+            diffSum += abs(flowLuma(nowGuide, q) - flowLuma(prevGuide, q));
+        }
+    }
+    if (diffSum < 0.055f) {
+        flowOut.write(float4(0.0f), p);
+        return;
+    }
+
+    float2 v = float2(0.0f);
+    for (int iter = 0; iter < 2; iter++) {
+        float sxx = 0.0f, syy = 0.0f, sxy = 0.0f, sxt = 0.0f, syt = 0.0f;
+        for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                float2 q = center + float2(float(dx), float(dy)) * 2.0f;
+                float2 qp = q - v;
+                float iNow = flowLuma(nowGuide, q);
+                float iPrev = flowLuma(prevGuide, qp);
+                float ix = (flowLuma(prevGuide, qp + float2(1.5f, 0.0f)) - flowLuma(prevGuide, qp - float2(1.5f, 0.0f))) / 3.0f;
+                float iy = (flowLuma(prevGuide, qp + float2(0.0f, 1.5f)) - flowLuma(prevGuide, qp - float2(0.0f, 1.5f))) / 3.0f;
+                float it = iNow - iPrev;
+                sxx += ix * ix;
+                syy += iy * iy;
+                sxy += ix * iy;
+                sxt += ix * (-it);
+                syt += iy * (-it);
+            }
+        }
+        float reg = 0.0045f;
+        float a = sxx + reg, b = sxy, c = syy + reg;
+        float det = a * c - b * b;
+        if (det > 1e-6f) {
+            float2 dv = float2(c * sxt - b * syt, a * syt - b * sxt) / det;
+            float mag = length(dv);
+            if (mag > 8.0f) dv *= (8.0f / mag);
+            v = clamp(v + dv, float2(-20.0f), float2(20.0f));
+        }
+    }
+    flowOut.write(float4(v / gSize, 0.0f, 0.0f), p);
+}
+// Warp or orient the 512x512 rescue mask into y-up space using the 160x90 flow field.
+// flags bit 0: flip source Y (fresh y-down CPU rescue mask); bit 1: apply backward flow warp.
+kernel void warpRescueKernel(Tex srcRescue [[texture(0)]], Tex flowTex [[texture(1)]],
+                             texture2d<float, access::write> dstRescue [[texture(2)]],
+                             constant uint &flags [[buffer(0)]],
+                             uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= dstRescue.get_width() || p.y >= dstRescue.get_height()) return;
+    float2 dstSize = float2(dstRescue.get_width(), dstRescue.get_height());
+    float2 uv = (float2(p) + 0.5f) / dstSize;
+    float2 srcUV = uv;
+    if ((flags & 2u) != 0u) {
+        float2 flowUV = flowTex.sample(border, uv * float2(flowTex.get_width(), flowTex.get_height())).rg;
+        srcUV = clamp(uv - flowUV, float2(0.0f), float2(1.0f));
+    }
+    if ((flags & 1u) != 0u) {
+        srcUV.y = 1.0f - srcUV.y;
+    }
+    float r = srcRescue.sample(border, srcUV * float2(srcRescue.get_width(), srcRescue.get_height())).r;
+    dstRescue.write(float4(r, 0.0f, 0.0f, 1.0f), p);
+}
 kernel void steadyMatteKernel(Tex rawMask [[texture(0)]], Tex prevMatte [[texture(1)]],
                               Tex nowGuide [[texture(2)]], Tex prevGuide [[texture(3)]],
                               texture2d<float, access::write> dst [[texture(4)]],
                               Tex rescueMask [[texture(5)]],
-                              constant uint &hasPrev [[buffer(0)]],
+                              Tex camTex [[texture(6)]],
+                              constant uint &flags [[buffer(0)]],
                               uint2 p [[thread_position_in_grid]]) {
     if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
     float2 dstSize = float2(dst.get_width(), dst.get_height());
     float2 q = float2(p) + 0.5f;
-    // Vision OneComponent8 buffers are y-down; destination is y-up.
+    // Vision OneComponent8 rawMask is y-down; destination is y-up.
     float2 mq = float2(q.x, dstSize.y - q.y) * float2(rawMask.get_width(), rawMask.get_height()) / dstSize;
-    float2 rq = float2(q.x, dstSize.y - q.y) * float2(rescueMask.get_width(), rescueMask.get_height()) / dstSize;
-    float m = max(rawMask.sample(border, mq).r, rescueMask.sample(border, rq).r);
+    float rawM = rawMask.sample(border, mq).r;
+    float m = rawM;
+    bool hasRescue = (flags & 4u) != 0u;
+    if (hasRescue) {
+        bool rescueYUp = (flags & 2u) != 0u;
+        float2 rSize = float2(rescueMask.get_width(), rescueMask.get_height());
+        float2 rq = float2(q.x, rescueYUp ? q.y : (dstSize.y - q.y)) * rSize / dstSize;
+        float r = rescueMask.sample(border, rq).r;
+        // Strict Rule 4 guarantee: when rescue == 0, never touch rawM (0 pixels changed on hands/hair).
+        if (r >= 0.995f) {
+            m = max(rawM, 1.0f);
+        } else if (r > 0.004f) {
+            if (rawM >= 0.95f) {
+                m = max(rawM, r);
+            } else {
+                // Full-res 5x5 joint-bilateral RGB edge snap strictly on the narrow rescue boundary.
+                float2 camSize = float2(camTex.get_width(), camTex.get_height());
+                float2 cq = float2(q.x, dstSize.y - q.y) * camSize / dstSize;
+                float3 c0 = camTex.sample(border, cq).rgb;
+                float2 stepC = float2(2.0f) * camSize / dstSize;
+                float2 stepR = float2(2.0f) * rSize / dstSize;
+                float ySign = rescueYUp ? -1.0f : 1.0f;
+                float sumR = 0.0f, sumW = 0.0f;
+                for (int dy = -2; dy <= 2; dy++) {
+                    for (int dx = -2; dx <= 2; dx++) {
+                        float2 off = float2(float(dx), float(dy));
+                        float3 ci = camTex.sample(border, cq + off * stepC).rgb;
+                        float ri = rescueMask.sample(border, rq + float2(off.x, off.y * ySign) * stepR).r;
+                        float dc = dot(ci - c0, ci - c0);
+                        float w = exp(-dc * 118.0f - float(dx * dx + dy * dy) * 0.125f);
+                        sumR += w * ri;
+                        sumW += w;
+                    }
+                }
+                float rSnap = smoothstep(0.30f, 0.70f, sumR / max(sumW, 1e-5f));
+                m = max(rawM, rSnap);
+            }
+        }
+    }
     float v = m;
-    if (hasPrev != 0) {
+    if ((flags & 1u) != 0u) {
         float prev = prevMatte.sample(border, q).r;
         float2 gq = q * 0.5f;
         float3 f = nowGuide.sample(border, gq).rgb;

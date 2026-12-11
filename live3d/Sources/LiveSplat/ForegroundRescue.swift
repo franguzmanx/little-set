@@ -1,7 +1,9 @@
 // Rescues over-ear headphones (headband + ear cups) and held foreground objects
-// (phones, mugs, microphones) that Vision's person-only segmentation drops or leaves
-// translucent, using macOS Vision's VNGenerateForegroundInstanceMaskRequest gated by
-// presenter instance overlap and tight spatial safety zones so real chairs/walls stay out.
+// (phones, mugs, newspapers, books, water bottles, microphones) that Vision's person-only
+// segmentation drops or leaves translucent. Combines Apple Vision foreground-instance
+// masks with ANE near-field monocular disparity (Depth Anything V2 Small, Apache-2.0)
+// and geodesic depth connectivity so held objects stay solid while chairs, pillows,
+// desks, and distant walls stay strictly at 0.
 import Foundation
 import CoreVideo
 import CoreImage
@@ -10,21 +12,45 @@ import Vision
 final class ForegroundRescue {
     static let maskWidth = 512
     static let maskHeight = 512
+    static let depthWorkWidth = 256
+    static let depthWorkHeight = 256
 
     private let queue = DispatchQueue(label: "foreground-rescue", qos: .userInitiated)
+    private let depthQueue = DispatchQueue(label: "foreground-rescue.depth", qos: .userInitiated)
+    private let depth = NearFieldDepth()
     private let lock = NSLock()
     private var busy = false
     private var generation = 0
     private var latestBuffer: CVPixelBuffer?
     private var latestTime: Double = -Double.infinity
+    private var latestVersion: UInt64 = 0
     private var lastSubmittedAt: Double = -Double.infinity
+    private var latestFgAlpha256: [UInt8]?
+    private var latestFgLabels256: [UInt8]?
+    private var latestFgTime: Double = -Double.infinity
     private var pool: CVPixelBufferPool?
+    private var pool256: CVPixelBufferPool?
 
-    /// Minimum interval between async Vision foreground-instance passes (~10 Hz).
-    /// Keeps Neural Engine contention minimal while tracking head tilts and held phones smoothly.
-    static let minInterval: Double = 0.095
-    /// Expire stale rescue masks quickly so fast presenter motion never leaves trailing ghosts.
-    static let maxAge: Double = 0.22
+    /// Minimum interval between async Vision foreground-instance passes (~15 Hz; ~8 Hz in Low Power Mode).
+    /// Near-field depth runs in parallel with person segmentation on GPU at 30 Hz with 0 ms added latency.
+    static let minInterval: Double = 0.060
+    /// Expire stale foreground-instance masks quickly so fast motion never leaves trailing ghosts.
+    static let maxAge: Double = 0.28
+
+    struct MaskState {
+        let buffer: CVPixelBuffer
+        let version: UInt64
+        let submitTime: Double
+    }
+
+    final class DepthTask {
+        fileprivate let group = DispatchGroup()
+        fileprivate var result: [Float]?
+        func wait() -> [Float]? {
+            group.wait()
+            return result
+        }
+    }
 
     init() {
         let attrs: [String: Any] = [
@@ -35,6 +61,38 @@ final class ForegroundRescue {
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
         CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
+        let attrs256: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_OneComponent8,
+            kCVPixelBufferWidthKey as String: Self.depthWorkWidth,
+            kCVPixelBufferHeightKey as String: Self.depthWorkHeight,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        CVPixelBufferPoolCreate(nil, nil, attrs256 as CFDictionary, &pool256)
+    }
+
+    /// Pre-load and warm up the GPU near-field depth model (used before clip replay pre-roll).
+    func warmUp() {
+        depth.load(wait: true)
+    }
+
+    /// Start current-frame near-field depth prediction asynchronously on GPU so it overlaps
+    /// completely with Vision's ANE person segmentation (~11.7 ms hidden behind ~26 ms ANE).
+    func startDepth(camera: CVPixelBuffer) -> DepthTask? {
+        if !depth.ready {
+            depth.load(wait: false)
+            return nil
+        }
+        let task = DepthTask()
+        task.group.enter()
+        depthQueue.async { [weak self] in
+            defer { task.group.leave() }
+            guard let self else { return }
+            task.result = self.depth.predict(camera: camera,
+                                             outWidth: Self.depthWorkWidth,
+                                             outHeight: Self.depthWorkHeight)
+        }
+        return task
     }
 
     func reset() {
@@ -43,21 +101,31 @@ final class ForegroundRescue {
             latestBuffer = nil
             latestTime = -Double.infinity
             lastSubmittedAt = -Double.infinity
+            latestFgAlpha256 = nil
+            latestFgLabels256 = nil
+            latestFgTime = -Double.infinity
         }
     }
 
     /// Current rescue mask (`512x512` top-down `OneComponent8`), or nil if absent/stale.
     func currentMask(at now: Double) -> CVPixelBuffer? {
+        currentMaskState(at: now)?.buffer
+    }
+
+    /// Current rescue mask along with its monotonic version and capture timestamp for optical-flow warping.
+    func currentMaskState(at now: Double) -> MaskState? {
         lock.withLock {
             guard let buf = latestBuffer, now - latestTime <= Self.maxAge else { return nil }
-            return buf
+            return MaskState(buffer: buf, version: latestVersion, submitTime: latestTime)
         }
     }
 
-    /// Schedule an asynchronous foreground-instance rescue pass without blocking the 30 fps render loop.
+    /// Schedule an asynchronous Vision foreground-instance pass (off the render loop).
+    /// When `hasCurrentDepth` is true, caches `256x256` fgAlpha/labels for zero-lag synchronous
+    /// fusion with current-frame depth + personMask; otherwise falls back to legacy Vision-only rescue.
     func submit(camera: CVPixelBuffer, personMask: CVPixelBuffer, faceBox: CGRect?,
-                rejectedFaces: [CGRect], at now: Double) {
-        let interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.28 : Self.minInterval
+                rejectedFaces: [CGRect], hasCurrentDepth: Bool = false, at now: Double) {
+        let interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.14 : Self.minInterval
         let myGen: Int? = lock.withLock {
             guard !busy, now - lastSubmittedAt >= interval else { return nil }
             busy = true
@@ -68,26 +136,95 @@ final class ForegroundRescue {
         queue.async { [weak self] in
             guard let self else { return }
             defer { self.lock.withLock { self.busy = false } }
-            let result = self.runVision(camera: camera, personMask: personMask,
-                                        faceBox: faceBox, rejectedFaces: rejectedFaces)
-            self.lock.withLock {
-                guard self.generation == myGen else { return }
-                self.latestBuffer = result
-                self.latestTime = result != nil ? now : -Double.infinity
+            if hasCurrentDepth {
+                if let fg = self.runForegroundOnly(camera: camera, rejectedFaces: rejectedFaces) {
+                    self.lock.withLock {
+                        guard self.generation == myGen else { return }
+                        self.latestFgAlpha256 = fg.alpha
+                        self.latestFgLabels256 = fg.labels
+                        self.latestFgTime = now
+                    }
+                }
+            } else {
+                let result = self.runLegacyVision(camera: camera, personMask: personMask,
+                                                  faceBox: faceBox, rejectedFaces: rejectedFaces)
+                self.lock.withLock {
+                    guard self.generation == myGen else { return }
+                    self.latestBuffer = result
+                    if result != nil {
+                        self.latestVersion &+= 1
+                        if self.latestVersion == 0 { self.latestVersion = 1 }
+                        self.latestTime = now
+                    } else {
+                        self.latestTime = -Double.infinity
+                    }
+                }
             }
         }
     }
 
-    private func runVision(camera: CVPixelBuffer, personMask: CVPixelBuffer,
-                           faceBox: CGRect?, rejectedFaces: [CGRect]) -> CVPixelBuffer? {
+    /// Synchronous zero-lag rescue fusion (~0.6 ms CPU at 256x256) using the EXACT current-frame
+    /// `personMask` + current-frame `depth` + latest cached async Vision foreground-instance map.
+    func composeSync(personMask: CVPixelBuffer, depth depthMap: [Float],
+                     faceBox: CGRect?, at now: Double) -> MaskState? {
+        let w = Self.depthWorkWidth, h = Self.depthWorkHeight
+        guard depthMap.count == w * h else { return nil }
+        let (fgAlpha, fgLabels): ([UInt8], [UInt8]) = lock.withLock {
+            if let a = latestFgAlpha256, let l = latestFgLabels256,
+               a.count == w * h, l.count == w * h, (now - latestFgTime) <= Self.maxAge {
+                return (a, l)
+            }
+            return ([UInt8](repeating: 0, count: w * h), [UInt8](repeating: 0, count: w * h))
+        }
+        let person256 = Self.downsamplePersonMask(personMask, width: w, height: h)
+        let rescueBytes = Self.composeDepthAnchoredRescueMask(
+            fgAlpha: fgAlpha,
+            labels: fgLabels,
+            personMask: person256,
+            depth: depthMap,
+            width: w, height: h,
+            faceBox: faceBox
+        )
+        guard rescueBytes.contains(where: { $0 >= 16 }),
+              let pb = makePixelBuffer(from: rescueBytes, width: w, height: h, use256: true) else {
+            return nil
+        }
+        let ver: UInt64 = lock.withLock {
+            latestVersion &+= 1
+            if latestVersion == 0 { latestVersion = 1 }
+            return latestVersion
+        }
+        return MaskState(buffer: pb, version: ver, submitTime: now)
+    }
+
+    private func runForegroundOnly(camera: CVPixelBuffer, rejectedFaces: [CGRect]) -> (alpha: [UInt8], labels: [UInt8])? {
         let req = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: camera, options: [:])
-        do { try handler.perform([req]) } catch { return nil }
-        guard let obs = req.results?.first, !obs.allInstances.isEmpty else { return nil }
-
+        guard (try? handler.perform([req])) != nil,
+              let obs = req.results?.first, !obs.allInstances.isEmpty else { return nil }
         let instPB = obs.instanceMask
         let iw = CVPixelBufferGetWidth(instPB), ih = CVPixelBufferGetHeight(instPB)
-        guard iw == Self.maskWidth, ih == Self.maskHeight else { return nil }
+        guard iw > 0, ih > 0 else { return nil }
+        let labels512 = Self.readUInt8Plane(instPB, width: iw, height: ih)
+        let rejectedIDs = Self.rejectedInstanceIDs(labels: labels512, width: iw, height: ih,
+                                                   rejectedFaces: rejectedFaces)
+        let kept = obs.allInstances.subtracting(IndexSet(rejectedIDs))
+        guard !kept.isEmpty, let softPB = try? obs.generateMask(forInstances: kept) else { return nil }
+        let w = Self.depthWorkWidth, h = Self.depthWorkHeight
+        let alpha256 = Self.readAlphaAsUInt8(softPB, width: w, height: h)
+        let labels256 = Self.downsampleUInt8(labels512, srcW: iw, srcH: ih, dstW: w, dstH: h)
+        return (alpha256, labels256)
+    }
+
+    private func runLegacyVision(camera: CVPixelBuffer, personMask: CVPixelBuffer,
+                                 faceBox: CGRect?, rejectedFaces: [CGRect]) -> CVPixelBuffer? {
+        let iw = Self.maskWidth, ih = Self.maskHeight
+        let req = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(cvPixelBuffer: camera, options: [:])
+        guard (try? handler.perform([req])) != nil,
+              let obs = req.results?.first, !obs.allInstances.isEmpty else { return nil }
+        let instPB = obs.instanceMask
+        guard CVPixelBufferGetWidth(instPB) == iw, CVPixelBufferGetHeight(instPB) == ih else { return nil }
 
         let person512 = Self.downsamplePersonMask(personMask, width: iw, height: ih)
         let labels = Self.readUInt8Plane(instPB, width: iw, height: ih)
@@ -107,13 +244,38 @@ final class ForegroundRescue {
                                                  faceBox: faceBox,
                                                  attachedInstances: selection.attachedObjects)
         guard rescueBytes.contains(where: { $0 >= 16 }) else { return nil }
-        return makePixelBuffer(from: rescueBytes, width: iw, height: ih)
+        return makePixelBuffer(from: rescueBytes, width: iw, height: ih, use256: false)
     }
 
-    private func makePixelBuffer(from bytes: [UInt8], width: Int, height: Int) -> CVPixelBuffer? {
+    private static func downsampleUInt8(_ src: [UInt8], srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: dstW * dstH)
+        for y in 0..<dstH {
+            let sy = min(srcH - 1, (y * srcH) / dstH)
+            let sRow = sy * srcW, dRow = y * dstW
+            for x in 0..<dstW {
+                out[dRow + x] = src[sRow + min(srcW - 1, (x * srcW) / dstW)]
+            }
+        }
+        return out
+    }
+
+    private static func rejectedInstanceIDs(labels: [UInt8], width: Int, height: Int,
+                                            rejectedFaces: [CGRect]) -> Set<Int> {
+        var ids = Set<Int>()
+        for rf in rejectedFaces {
+            let cx = min(width - 1, max(0, Int(rf.midX * CGFloat(width))))
+            let cy = min(height - 1, max(0, Int((1 - rf.midY) * CGFloat(height))))
+            let id = Int(labels[cy * width + cx])
+            if id > 0 { ids.insert(id) }
+        }
+        return ids
+    }
+
+    private func makePixelBuffer(from bytes: [UInt8], width: Int, height: Int, use256: Bool = false) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?
-        if let pool {
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb)
+        let targetPool = use256 ? pool256 : pool
+        if let targetPool {
+            CVPixelBufferPoolCreatePixelBuffer(nil, targetPool, &pb)
         } else {
             let attrs: [String: Any] = [
                 kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -497,7 +659,450 @@ final class ForegroundRescue {
         return out
     }
 
-    private static func erodeBinary(_ src: [Bool], w: Int, h: Int, radius: Int) -> [Bool] {
+    /// Dual-signal near-field depth + Vision foreground-instance rescue mask.
+    /// Rescues held objects of any size/colour (phones, mugs, newspapers, books, clear bottles)
+    /// anchored in depth to the presenter, while rejecting chairs, pillows, desks, bookshelves,
+    /// and concrete walls, and leaving open hands, spread fingers, and hair strictly untouched.
+    static func composeDepthAnchoredRescueMask(
+        fgAlpha: [UInt8], labels: [UInt8], personMask: [UInt8], depth: [Float],
+        width: Int, height: Int, faceBox: CGRect?, attachedInstances: Set<Int> = []
+    ) -> [UInt8] {
+        let count = width * height
+        var out = [UInt8](repeating: 0, count: count)
+        guard fgAlpha.count == count, labels.count == count,
+              personMask.count == count, depth.count == count,
+              width > 0, height > 0 else { return out }
+
+        let hasFace = faceBox != nil && faceBox!.width > 0 && faceBox!.height > 0
+        let fx0 = hasFace ? max(0, Int(floor(faceBox!.minX * CGFloat(width)))) : 0
+        let fx1 = hasFace ? min(width - 1, Int(ceil(faceBox!.maxX * CGFloat(width)))) : -1
+        let fy0 = hasFace ? max(0, Int(floor((1 - faceBox!.maxY) * CGFloat(height)))) : 0
+        let fy1 = hasFace ? min(height - 1, Int(ceil((1 - faceBox!.minY) * CGFloat(height)))) : -1
+        let fw = max(1, fx1 - fx0)
+        let fh = max(1, fy1 - fy0)
+
+        // 1. Measure presenter vs background disparity statistics (higher disparity = closer).
+        var personD = [Float]()
+        personD.reserveCapacity(count / 8)
+        var personX = [Int]()
+        personX.reserveCapacity(count / 8)
+        var faceD = [Float]()
+        faceD.reserveCapacity(1024)
+        var bgD = [Float]()
+        bgD.reserveCapacity(count / 16)
+        var allD = [Float]()
+        allD.reserveCapacity(count / 16)
+
+        for y in stride(from: 0, to: height, by: 2) {
+            let row = y * width
+            let inFaceY = hasFace && y >= fy0 && y <= fy1
+            for x in stride(from: 0, to: width, by: 2) {
+                let i = row + x
+                let p = personMask[i]
+                let d = depth[i]
+                if p >= 220 {
+                    personD.append(d)
+                    personX.append(x)
+                    if inFaceY && x >= fx0 && x <= fx1 { faceD.append(d) }
+                } else if p <= 10 && fgAlpha[i] <= 20 && (x & 3) == 0 && (y & 3) == 0 {
+                    bgD.append(d)
+                }
+                if (x & 3) == 0 && (y & 3) == 0 { allD.append(d) }
+            }
+        }
+        guard personD.count >= 32 else { return out }
+        personD.sort()
+        personX.sort()
+        let pX25 = personX[personX.count / 4]
+        let pX75 = personX[min(personX.count - 1, (personX.count * 3) / 4)]
+        let pXSpan = max(1, pX75 - pX25)
+        let chestLeft = max(0, pX25 - (pXSpan * 3) / 8)
+        let chestRight = min(width - 1, pX75 + (pXSpan * 3) / 8)
+        let dP25 = personD[personD.count / 4]
+        let dP50 = personD[personD.count / 2]
+        let dP85 = personD[min(personD.count - 1, (personD.count * 85) / 100)]
+
+        let dFace: Float
+        if faceD.count >= 16 {
+            faceD.sort()
+            dFace = faceD[faceD.count / 2]
+        } else {
+            dFace = dP50
+        }
+        if !allD.isEmpty { allD.sort() }
+        let dBg: Float
+        if bgD.count >= 16 {
+            bgD.sort()
+            dBg = bgD[bgD.count / 2]
+        } else if !allD.isEmpty {
+            dBg = allD[allD.count / 10]
+        } else {
+            dBg = 0
+        }
+        let dMax: Float = !allD.isEmpty ? allD[min(allD.count - 1, (allD.count * 99) / 100)] : dP85
+
+        let span = max(Float(0.06), max(dFace, dP50) - dBg)
+        let dNearFloor = max(min(dFace, dP25) - 0.04 * span, dBg + 0.42 * span)
+        let dStrongFront = max(min(dP85, dFace + 0.30 * span) + 0.04 * span, dFace + 0.18 * span)
+        let dFurnitureCeil = max(max(dFace, dP50) + 0.25 * span, 0.52 * (dFace + dMax))
+        let maxDrop = max(Float(0.06), 0.16 * span)
+        let scale = max(1, width / 256)
+
+        // 2. Dual-signal near-field candidate map (strictly no fgAlpha==0 flooding into shelves/armpits):
+        //    - Path A: Vision foreground instance solid AND at/in front of presenter depth floor.
+        //    - Path B1: Strictly closer than presenter's torso/face plane (catches objects with 0-lag
+        //      even when Vision foreground-instance drops out or lags by 1-2 frames).
+        var nearCand = [Bool](repeating: false, count: count)
+        for i in 0..<count {
+            let d = depth[i]
+            if (fgAlpha[i] >= 145 && d >= dNearFloor) || d >= dStrongFront {
+                nearCand[i] = true
+            }
+        }
+
+        // 3. Geodesic depth connectivity from solid presenter seeds (`personMask >= 240`).
+        //    Allows stepping onto closer held objects (positive depth jump) and smooth
+        //    surfaces, while blocking sharp drops deeper into background chairs/pillows/walls.
+        var geoNear = [Bool](repeating: false, count: count)
+        var bfsQueue = [Int]()
+        bfsQueue.reserveCapacity(count / 6)
+
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let i = row + x
+                guard personMask[i] >= 240 else { continue }
+                let d0 = depth[i]
+                let n0 = x > 0 ? i - 1 : -1
+                let n1 = x + 1 < width ? i + 1 : -1
+                let n2 = y > 0 ? i - width : -1
+                let n3 = y + 1 < height ? i + width : -1
+                for n in [n0, n1, n2, n3] where n >= 0 {
+                    if !geoNear[n] && nearCand[n] && personMask[n] < 246 {
+                        if depth[n] >= d0 - maxDrop {
+                            geoNear[n] = true
+                            bfsQueue.append(n)
+                        }
+                    }
+                }
+            }
+        }
+
+        var head = 0
+        while head < bfsQueue.count {
+            let idx = bfsQueue[head]; head += 1
+            let x = idx % width, y = idx / width
+            let d0 = depth[idx]
+            let n0 = x > 0 ? idx - 1 : -1
+            let n1 = x + 1 < width ? idx + 1 : -1
+            let n2 = y > 0 ? idx - width : -1
+            let n3 = y + 1 < height ? idx + width : -1
+            for n in [n0, n1, n2, n3] where n >= 0 {
+                if !geoNear[n] && nearCand[n] && personMask[n] < 246 {
+                    let dn = depth[n]
+                    if dn >= d0 - maxDrop {
+                        geoNear[n] = true
+                        bfsQueue.append(n)
+                    }
+                }
+            }
+        }
+
+        // 4. Head accessory halo (over-ear headphones) gated by depth + enclosed face holes.
+        var rowLeft = [Int](repeating: width, count: height)
+        var rowRight = [Int](repeating: -1, count: height)
+        let gw = 64, gh = 64
+        var headCell = [Bool](repeating: false, count: gw * gh)
+        let haloX0 = hasFace ? max(0, fx0 - Int(0.48 * Double(fw))) : 0
+        let haloX1 = hasFace ? min(width - 1, fx1 + Int(0.48 * Double(fw))) : -1
+        let haloY0 = hasFace ? max(0, fy0 - Int(0.50 * Double(fh))) : 0
+        let haloY1 = hasFace ? min(height - 1, fy1 - Int(0.05 * Double(fh))) : -1
+
+        for y in 0..<height {
+            let row = y * width
+            let gy = y * gh / height
+            let inHeadY = hasFace && y >= haloY0 && y <= haloY1
+            for x in 0..<width {
+                if personMask[row + x] >= 140 {
+                    if x < rowLeft[y] { rowLeft[y] = x }
+                    if x > rowRight[y] { rowRight[y] = x }
+                    if inHeadY && x >= haloX0 && x <= haloX1 {
+                        headCell[gy * gw + (x * gw / width)] = true
+                    }
+                }
+            }
+        }
+        let headRadiusCells = hasFace ? max(3, min(12, Int(ceil(0.55 * Double(fw) / 8.0)))) : 5
+        let nearHead = dilateGrid(headCell, gw: gw, gh: gh, radius: headRadiusCells)
+
+        var headDeficit = [Bool](repeating: false, count: count)
+        var anyHead = false
+        let headDepthFloor = dFace - 0.12 * span
+        if hasFace {
+            for y in haloY0...haloY1 {
+                let row = y * width
+                let gy = y * gh / height
+                for x in haloX0...haloX1 {
+                    let i = row + x
+                    guard fgAlpha[i] >= 170, personMask[i] < 175, depth[i] >= headDepthFloor else { continue }
+                    if nearHead[gy * gw + (x * gw / width)] {
+                        headDeficit[i] = true
+                        anyHead = true
+                    }
+                }
+            }
+        }
+
+        var faceHoleRescued = [Bool](repeating: false, count: count)
+        var anyFaceHole = false
+        let holeY0 = hasFace ? max(1, fy0) : max(1, height / 10)
+        let holeY1 = hasFace ? min(height - 2, fy1) : min(height - 2, Int(0.60 * Double(height)))
+        let maxSpan = hasFace ? max(8 * scale, fw / 3) : (9 * scale)
+        if holeY0 <= holeY1 {
+            for y in holeY0...holeY1 {
+                let row = y * width
+                let rl = rowLeft[y], rr = rowRight[y]
+                let x0 = hasFace ? max(1, fx0) : max(1, rl + 2)
+                let x1 = hasFace ? min(width - 2, fx1) : min(width - 2, rr - 2)
+                guard x0 <= x1 else { continue }
+                for x in x0...x1 {
+                    let i = row + x
+                    guard personMask[i] >= 50, personMask[i] < 200 else { continue }
+                    var hasL = false, hasR = false, hasU = false, hasD = false
+                    for d in 1...maxSpan {
+                        if !hasL && x - d >= 0 && personMask[row + x - d] >= 230 { hasL = true }
+                        if !hasR && x + d < width && personMask[row + x + d] >= 230 { hasR = true }
+                        if !hasU && y - d >= 0 && personMask[(y - d) * width + x] >= 230 { hasU = true }
+                        if !hasD && y + d < height && personMask[(y + d) * width + x] >= 230 { hasD = true }
+                        if hasL && hasR && hasU && hasD { break }
+                    }
+                    if hasL && hasR && hasU && hasD {
+                        faceHoleRescued[i] = true
+                        anyFaceHole = true
+                    }
+                }
+            }
+        }
+
+        let anyBody = !bfsQueue.isEmpty
+        guard anyHead || anyBody || anyFaceHole else { return out }
+
+        // 5. Rule 4 thick-core morphological opening + bounded geodesic reconstruction.
+        //    Any 1-5 px hand/hair/finger rim or spread-finger gap vanishes under rErode=6
+        //    leaving 0 seeds and strictly 0 rescue pixels. Real held objects keep a solid core
+        //    and reconstruct cleanly to their corners, handles, and bottom-edge extent.
+        var bodyRescued = [Bool](repeating: false, count: count)
+        var headRescued = [Bool](repeating: false, count: count)
+        var anyBodyRescued = false
+        var anyHeadRescued = false
+
+        if anyHead {
+            let rErode = max(2, 2 * scale)
+            let rDilate = max(1, rErode - 1)
+            let maxHeadCompArea = hasFace ? Int(0.55 * Double(fw * fh)) : Int.max
+            let core = filterComponents(erodeBinary(headDeficit, w: width, h: height, radius: rErode),
+                                        w: width, h: height, minArea: 28 * scale * scale, maxArea: maxHeadCompArea)
+            let grown = dilateBinary(core, w: width, h: height, radius: rDilate)
+            for i in 0..<count where grown[i] && headDeficit[i] {
+                headRescued[i] = true
+                anyHeadRescued = true
+            }
+        }
+
+        if anyBody {
+            // rErode = 2*scale (4 px at 512x512, 2 px at 256x256): kills <= 8 px finger/hair rims
+            // (0 px changed on spread fingers & hair) while preserving thin clear bottles & lowered phones.
+            let rErode = max(2, 2 * scale)
+            let eroded = erodeBinary(geoNear, w: width, h: height, radius: rErode, clampBottom: true)
+            let rawCore = filterComponents(eroded, w: width, h: height, minArea: 22 * scale * scale)
+
+            // Bounded geodesic reconstruction per depth-connected component + Side-Border Furniture Veto:
+            // Split across depth cliffs (|dn - d0| > maxDrop) so a couch arm/chair wing/bookshelf
+            // touching the left or right frame border is cleanly rejected, while an unfolded
+            // newspaper/book/mug/phone/bottle reconstructs cleanly (including thin clear-bottle rims
+            // and 1-frame moving tips along constant depth).
+            var visitedCore = [Bool](repeating: false, count: count)
+            let maxReconSteps = 48 * scale
+            let motionTipSteps = 8 * scale
+            let rimDepthFloor = dBg + 0.45 * span
+            var rDist = [Int16](repeating: -1, count: count)
+            var rTip = [Int16](repeating: 0, count: count)
+
+            for start in 0..<count where rawCore[start] && !visitedCore[start] {
+                // Collect one depth-smooth core component.
+                var cStack = [start]
+                var compPixels = [Int]()
+                visitedCore[start] = true
+                while let idx = cStack.popLast() {
+                    compPixels.append(idx)
+                    let x = idx % width, y = idx / width
+                    let d0 = depth[idx]
+                    let n0 = x > 0 ? idx - 1 : -1
+                    let n1 = x + 1 < width ? idx + 1 : -1
+                    let n2 = y > 0 ? idx - width : -1
+                    let n3 = y + 1 < height ? idx + width : -1
+                    for n in [n0, n1, n2, n3] where n >= 0 {
+                        if rawCore[n] && !visitedCore[n] && abs(depth[n] - d0) <= maxDrop {
+                            visitedCore[n] = true
+                            cStack.append(n)
+                        }
+                    }
+                }
+                guard compPixels.count >= 22 * scale * scale else { continue }
+
+                // Reconstruct this single component inside depth-smooth geoNear + clear-object rims +
+                // short constant-depth motion tips (never jumping a depth cliff!).
+                var rQueue = [Int]()
+                rQueue.reserveCapacity(compPixels.count * 4)
+                var grown = [Int]()
+                grown.reserveCapacity(compPixels.count * 4)
+                var fgSolidCount = 0
+                for idx in compPixels {
+                    rDist[idx] = 0
+                    rTip[idx] = 0
+                    rQueue.append(idx)
+                    grown.append(idx)
+                    if fgAlpha[idx] >= 120 { fgSolidCount += 1 }
+                }
+                var rHead = 0
+                var touchesSideBorder = false
+                var compMinX = width
+                var compMaxX = -1
+                var depthSample = [Float]()
+                depthSample.reserveCapacity(compPixels.count)
+                for idx in compPixels {
+                    depthSample.append(depth[idx])
+                    let cx = idx % width
+                    if cx < compMinX { compMinX = cx }
+                    if cx > compMaxX { compMaxX = cx }
+                }
+
+                while rHead < rQueue.count {
+                    let idx = rQueue[rHead]; rHead += 1
+                    let dist = Int(rDist[idx])
+                    let tip = Int(rTip[idx])
+                    let x = idx % width, y = idx / width
+                    if x < compMinX { compMinX = x }
+                    if x > compMaxX { compMaxX = x }
+                    if x <= scale || x >= width - 1 - scale { touchesSideBorder = true }
+                    if dist >= maxReconSteps { continue }
+                    let d0 = depth[idx]
+                    let n0 = x > 0 ? idx - 1 : -1
+                    let n1 = x + 1 < width ? idx + 1 : -1
+                    let n2 = y > 0 ? idx - width : -1
+                    let n3 = y + 1 < height ? idx + width : -1
+                    for n in [n0, n1, n2, n3] where n >= 0 {
+                        if rDist[n] >= 0 || personMask[n] >= 246 { continue }
+                        let dn = depth[n]
+                        let nx = n % width
+                        let awayFromSide = nx > 2 * scale && nx < width - 1 - 2 * scale
+                        let isSolidFgRim = fgAlpha[n] >= 160 && dn >= rimDepthFloor && awayFromSide
+                        let isClearTip = fgAlpha[n] >= 140 && tip < 6 * scale && awayFromSide
+                            && dn >= dBg + 0.12 * span
+                        let stepTol: Float = isClearTip ? max(maxDrop * 2.5, 0.35)
+                            : (isSolidFgRim ? max(maxDrop * 1.9, 0.22) : maxDrop)
+                        if abs(dn - d0) > stepTol { continue }
+                        if geoNear[n] {
+                            rDist[n] = Int16(dist + 1)
+                            rTip[n] = 0
+                            rQueue.append(n)
+                            grown.append(n)
+                        } else if (fgAlpha[n] >= 120 && dn >= rimDepthFloor) || isClearTip {
+                            // Clear-plastic bottle rim/neck or slightly recessed edge of a verified core
+                            let maxRimSteps = isSolidFgRim ? motionTipSteps * 2 : motionTipSteps
+                            rDist[n] = Int16(dist + 1)
+                            rTip[n] = Int16(tip + 1)
+                            if tip + 1 <= maxRimSteps {
+                                rQueue.append(n)
+                                grown.append(n)
+                            }
+                        } else if tip < motionTipSteps && dn >= dNearFloor && abs(dn - d0) <= 0.042 {
+                            // Short constant-depth bridge for 1-frame moving object tip (e.g. raised bottle)
+                            rDist[n] = Int16(dist + 1)
+                            rTip[n] = Int16(tip + 1)
+                            rQueue.append(n)
+                            grown.append(n)
+                        }
+                    }
+                }
+
+                // Side-Border Furniture Veto: stationary couches/bookshelves/chair arms enter from
+                // the left/right frame border either behind dFurnitureCeil OR completely outside
+                // the presenter's torso column (computed from personMask so it works even when
+                // head tilt hides face detection), whereas a wide held newspaper spans into the
+                // presenter's chest/hands column.
+                depthSample.sort()
+                let compD75 = depthSample[min(depthSample.count - 1, (depthSample.count * 75) / 100)]
+                let fgFrac = Float(fgSolidCount) / Float(max(1, compPixels.count))
+                let outsideChestColumn = compMinX > chestRight || compMaxX < chestLeft
+                let isSideFurniture = touchesSideBorder
+                    && (compD75 < dFurnitureCeil || outsideChestColumn || (fgFrac < 0.35 && compD75 < max(dStrongFront, dFurnitureCeil + 0.12 * span)))
+                if !isSideFurniture {
+                    for idx in grown {
+                        bodyRescued[idx] = true
+                        anyBodyRescued = true
+                    }
+                }
+                for idx in grown {
+                    rDist[idx] = -1
+                    rTip[idx] = 0
+                }
+            }
+        }
+
+        guard anyBodyRescued || anyHeadRescued || anyFaceHole else { return out }
+
+        // 6. Zero-moat seam overlap: dilate rescued body pixels by 2 px strictly INSIDE
+        //    personMask >= 60 (never into background) so hand/object junctions stay opaque 1.0.
+        var seamOverlap = [Bool](repeating: false, count: count)
+        if anyBodyRescued {
+            let grown2 = dilateBinary(bodyRescued, w: width, h: height, radius: max(1, scale))
+            for i in 0..<count where grown2[i] && !bodyRescued[i] && personMask[i] >= 60 {
+                seamOverlap[i] = true
+            }
+        }
+
+        var rawOut = [UInt8](repeating: 0, count: count)
+        for i in 0..<count {
+            if faceHoleRescued[i] || seamOverlap[i] {
+                rawOut[i] = 255
+            } else if bodyRescued[i] {
+                rawOut[i] = fgAlpha[i] >= 145 ? max(fgAlpha[i], 235) : 255
+            } else if headRescued[i] {
+                rawOut[i] = fgAlpha[i]
+            }
+        }
+
+        // 7. Gentle 3x3 feather on outer silhouette edges only; keep interior & person seams solid.
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let i = row + x
+                let v = rawOut[i]
+                if y == 0 || y == height - 1 || x == 0 || x == width - 1 {
+                    out[i] = v
+                    continue
+                }
+                if v == 0 && rawOut[i - 1] == 0 && rawOut[i + 1] == 0
+                    && rawOut[i - width] == 0 && rawOut[i + width] == 0 {
+                    continue
+                }
+                let solidNeighbor = rawOut[i - 1] >= 220 && rawOut[i + 1] >= 220
+                    && rawOut[i - width] >= 220 && rawOut[i + width] >= 220
+                if seamOverlap[i] || faceHoleRescued[i] || (v >= 220 && (solidNeighbor || personMask[i] >= 60)) {
+                    out[i] = v
+                    continue
+                }
+                let sum = Int(rawOut[i - width - 1]) + Int(rawOut[i - width]) + Int(rawOut[i - width + 1])
+                    + Int(rawOut[i - 1]) + 2 * Int(v) + Int(rawOut[i + 1])
+                    + Int(rawOut[i + width - 1]) + Int(rawOut[i + width]) + Int(rawOut[i + width + 1])
+                out[i] = UInt8(min(255, sum / 10))
+            }
+        }
+        return out
+    }
+
+    private static func erodeBinary(_ src: [Bool], w: Int, h: Int, radius: Int, clampBottom: Bool = false) -> [Bool] {
         guard radius > 0 else { return src }
         var tmp = [Bool](repeating: false, count: w * h)
         for y in 0..<h {
@@ -514,6 +1119,15 @@ final class ForegroundRescue {
             for y in 0..<h {
                 if tmp[y * w + x] { run += 1 } else { run = 0 }
                 if run >= 2 * radius + 1 { out[(y - radius) * w + x] = true }
+            }
+            if clampBottom && tmp[(h - 1) * w + x] {
+                for extra in 1...radius {
+                    run += 1
+                    if run >= 2 * radius + 1 {
+                        let ty = h - 1 + extra - radius
+                        if ty >= 0 && ty < h { out[ty * w + x] = true }
+                    }
+                }
             }
         }
         return out

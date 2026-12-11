@@ -865,9 +865,20 @@ func runClip() -> Never {
             if !preDone {
                 if !base.isValid { base = pts }
                 preDone = true
+                // Warm up ANE near-field depth before pre-roll so held-object rescue is hot at frame 0.
+                engine.foregroundRescue.warmUp()
                 // run-in: the first frame held, so the set is fitted (about 3 s) and the exposure has settled before the clip starts
                 for i in 0..<pre { feed(pb, Meta(clip: -1, t: .zero, raw: i == pre - 1 ? pb : nil, still: false, dump: false)) }
-                if opt["roomcheck"] == "1" { engine.queue.sync { measuringShown = true } }
+                // Lock room orientation when pre-roll finishes so clip frames never flip mid-clip.
+                engine.queue.sync {
+                    engine.roomOrientation.lock()
+                    if let st = engine.stage, let mirrored = engine.roomOrientation.mirrored,
+                       st.mirror != (mirrored && st.permitsMirror) {
+                        st.mirror = mirrored && st.permitsMirror
+                        st.sx.reflectDirection()
+                    }
+                    if opt["roomcheck"] == "1" { measuringShown = true }
+                }
                 tClip = CACurrentMediaTime()
             }
             let t = pts - base, secs = CMTimeGetSeconds(t)

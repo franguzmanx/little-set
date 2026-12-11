@@ -2594,7 +2594,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private lazy var metalMatte = MetalMatteHistory()
     let tracker = HeadTracker()
     /// The matte, held steady against the frame before (see steadyKernel). Keeps its result and a half-size copy of the frame for next time.
-    func steadyMatte(_ m: CIImage, _ frame: CIImage, cameraPB: CVPixelBuffer? = nil, maskPB: CVPixelBuffer? = nil, rescuePB: CVPixelBuffer? = nil, wait: Bool = true) -> CIImage {
+    func steadyMatte(_ m: CIImage, _ frame: CIImage, cameraPB: CVPixelBuffer? = nil, maskPB: CVPixelBuffer? = nil, rescuePB: CVPixelBuffer? = nil, rescueVersion: UInt64 = 0, rescueNeedsWarp: Bool = false, wait: Bool = true) -> CIImage {
         let ext = CGRect(x: 0, y: 0, width: W, height: H), half = CGRect(x: 0, y: 0, width: W / 2, height: H / 2), lin = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
         // each result in its own pooled buffer: the depth queue reads this matte some frames later, so it must not be drawn over meanwhile
         guard let k = steadyKernel else { lastMatteBuffer = nil; lastSmallBuffer = nil; return m }
@@ -2603,6 +2603,8 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
            let (kept, now, mattePB, smallPB) = metalMatte?.keepMetal(
                camera: camPB, rawMask: rawMaskPB,
                rescueMask: rescuePB,
+               rescueVersion: rescueVersion,
+               rescueNeedsWarp: rescueNeedsWarp,
                previousMatte: lastMatteBottomUp ? lastMatteBuffer : nil,
                previousGuide: lastMatteBottomUp ? lastSmallBuffer : nil,
                guidePool: smallPool, mattePool: matteR16Pool, wait: wait) {
@@ -3050,7 +3052,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     var previewVisible = true
     private var trackingDemand = false
-    private var virtualReaders: Bool?
+    var virtualReaders: Bool?
 
     // All changes to session state happen on the frames queue.
     func updateCaptureDemand() {
@@ -3095,11 +3097,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 self.vcam.watchReaders(on: clock.queue) { [weak self] readers in
                     self?.queue.async { [weak self] in
                         guard let self else { return }
-                        if self.roomOrientation.readersChanged(readers), self.stage?.toneOpening.settled != true {
-                            self.stage?.mirror = false
-                            self.stage?.sx.direction = FaceDirection()
-                            self.stage?.sx.openedDirection = false
-                            self.stage?.sx.clearDirectionCache()
+                        if readers == true {
+                            self.roomOrientation.lock()
+                            if let st = self.stage, let mirrored = self.roomOrientation.mirrored,
+                               st.mirror != (mirrored && st.permitsMirror) {
+                                st.mirror = mirrored && st.permitsMirror
+                                st.sx.reflectDirection()
+                            }
                         }
                         self.virtualReaders = readers
                         self.updateCaptureDemand()
@@ -3273,7 +3277,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             try frameSequence.perform([request], on: pb)
             if let before { requestSeconds += CACurrentMediaTime()-before }
         }
+        var depthTask: ForegroundRescue.DepthTask?
         if renderRoom, stage != nil {
+            if !UIShot.active { depthTask = foregroundRescue.startDepth(camera: pb) }
             let startVision = frameMeter?.threadSystemTime()
             defer { frameMeter?.finish("Vision caller", since:startVision) }
             // Change ownership only after the new request returns this camera frame's mask.
@@ -3332,7 +3338,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 self.matteLabel = label
                 self.segMs += ((tSeg - tIn) * 1000 - self.segMs) * 0.1
                 self.frameMeter?.lastMatteMS = (tSeg-tIn)*1000
-                self.process(sampleBuffer, nativeCamera: original.imageBuffer, framing:framing, exposure:exposure, photometry:photometry, fine: matte, faceReading:faceReading)
+                self.process(sampleBuffer, nativeCamera: original.imageBuffer, framing:framing, exposure:exposure, photometry:photometry, fine: matte, faceReading:faceReading, depthTask: depthTask)
             } else {
                 if self.wasRenderingRoom { self.discardFrameHistory() }
                 self.wasRenderingRoom = false
@@ -3394,6 +3400,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lastSmallBuffer = nil
         presenter = PresenterMatte()
         foregroundRescue.reset()
+        metalMatte?.resetRescueHistory()
         stage?.shake.clearDeferred()
         stage?.pauseCaptureReadings()
     }
@@ -3401,14 +3408,17 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func replayCameraStop() { logLine("capture demand: stopping (replay)"); pauseFrameHistory() }
     private func discardFrameHistory() {
         resetNotice()
-        roomOrientation = RoomOrientation()
-        stage?.mirror = false
+        if virtualReaders != true {
+            roomOrientation = RoomOrientation()
+            stage?.mirror = false
+        }
         lastMatte = nil
         lastSmall = nil
         lastMatteBuffer = nil
         lastSmallBuffer = nil
         presenter = PresenterMatte()
         foregroundRescue.reset()
+        metalMatte?.resetRescueHistory()
         stage?.shake.clearDeferred()
         stage?.lastCaptureTime = nil
         stage?.discardCaptureReadings()
@@ -3425,7 +3435,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         pendingLock.signal()
         pendingLock.unlock()
     }
-    private func process(_ sampleBuffer: CMSampleBuffer, nativeCamera: CVPixelBuffer?, framing:CameraFraming, exposure:CameraExposure, photometry:CapturePhotometry, fine: CVPixelBuffer?, faceReading:FaceReading?) {
+    private func process(_ sampleBuffer: CMSampleBuffer, nativeCamera: CVPixelBuffer?, framing:CameraFraming, exposure:CameraExposure, photometry:CapturePhotometry, fine: CVPixelBuffer?, faceReading:FaceReading?, depthTask: ForegroundRescue.DepthTask? = nil) {
         defer { metalMatte?.flushPending() }
         let startFrame=frameMeter?.threadSystemTime()
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -3493,12 +3503,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if lightAtPause != nil, useSensors { sensors.readLight() }
         if roomChangedDuringPause(at: pts) { discardFrameHistory() }
         if let st = stage {
-            let wasSettled = st.toneOpening.settled
             st.observeToneOpening(.init(camera: pb, people: maskPB), metadata: exposure.values, at: pts)
-            if wasSettled && !st.toneOpening.settled {
-                roomOrientation = RoomOrientation()
-                st.mirror = false
-            }
             if st.toneOpening.validFrame { roomOrientation.advance(to: pts) }
             else { roomOrientation.pause(at: pts) }
         }
@@ -3506,16 +3511,26 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let calibrationDue = frameCount % (calibrating ? 4 : 15) == 0 || stage?.calls == 0
         stage?.replayProbe?("apple",cameraPeople)
         let matteStart = frameMeter.map { _ in CACurrentMediaTime() }
-        let selection = hidesOthers ? fine.flatMap { presenter.selection(in:$0,camera:pb,frame:frameCount) } : nil
-        // Rescue over-ear headphones and held phones/mugs via async foreground-instance mask
-        // during single-presenter frames (skip during multi-person crossings).
-        let rescuePB: CVPixelBuffer?
-        if let st = stage, fine != nil, selection == nil, !UIShot.active {
-            foregroundRescue.submit(camera: pb, personMask: maskPB, faceBox: st.lensFace, rejectedFaces: [], at: pts)
-            rescuePB = foregroundRescue.currentMask(at: pts)
+        // Rescue over-ear headphones and held objects (phones, mugs, newspapers, books, bottles)
+        // BEFORE PresenterMatte connectivity so wide held objects bridge split shoulders/arms
+        // instead of letting PresenterMatte drop the presenter's shoulder as a detached island.
+        let bystanderActive = hidesOthers && presenter.hasActiveBystander(at: frameCount)
+        let rescueState: ForegroundRescue.MaskState?
+        if let st = stage, fine != nil, !bystanderActive, !UIShot.active {
+            let depthMap = depthTask?.wait()
+            foregroundRescue.submit(camera: pb, personMask: maskPB, faceBox: st.lensFace,
+                                    rejectedFaces: [], hasCurrentDepth: depthMap != nil, at: pts)
+            if let depthMap {
+                rescueState = foregroundRescue.composeSync(personMask: maskPB, depth: depthMap,
+                                                           faceBox: st.lensFace, at: pts)
+            } else {
+                rescueState = foregroundRescue.currentMaskState(at: pts)
+            }
         } else {
-            rescuePB = nil
+            rescueState = nil
         }
+        let rescuePB = rescueState?.buffer
+        let selection = hidesOthers ? fine.flatMap { presenter.selection(in: $0, rescue: rescuePB, camera: pb, frame: frameCount) } : nil
         // Stabilize native coverage only. Ownership is a current-frame decision:
         // remembering it briefly brings the rear person's hair and shirt back after a crossing.
         if let st = stage, fine != nil, steady {
@@ -3523,9 +3538,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 || cameraRefocuses || st.needsDepthShape || st.look3D || st.tapOn || st.fine || !st.cleanEdge
                 || st.onReplayMatte != nil || st.replayProbe != nil
                 || selection != nil || presenter.handSupport != nil || !MetalRoomOutput.requested || metalFailed
-            mask = steadyMatte(mask, frame, cameraPB: pb, maskPB: maskPB, rescuePB: rescuePB, wait: waitForMatte)
+            let rescueVersion = rescueState?.version ?? 0
+            let rescueNeedsWarp = rescueState.map { (pts - $0.submitTime) > 0.005 } ?? false
+            mask = steadyMatte(mask, frame, cameraPB: pb, maskPB: maskPB, rescuePB: rescuePB,
+                               rescueVersion: rescueVersion, rescueNeedsWarp: rescueNeedsWarp, wait: waitForMatte)
         } else {
             lastMatte = nil; lastMatteBuffer = nil; lastSmallBuffer = nil
+            metalMatte?.resetRescueHistory()
             if let rescuePB {
                 let rImg = CIImage(cvPixelBuffer: rescuePB, options: [.colorSpace: NSNull()])
                 let rScaled = rImg.transformed(by: CGAffineTransform(scaleX: frame.extent.width / rImg.extent.width, y: frame.extent.height / rImg.extent.height))
