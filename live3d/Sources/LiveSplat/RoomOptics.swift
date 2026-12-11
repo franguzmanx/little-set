@@ -438,9 +438,9 @@ struct LensEdges {
 /// regions against the rendered room across candidate Gaussian blur sigmas, computing
 /// the minimum room blur so the virtual room never renders sharper than the person.
 struct PersonSharpnessCeiling {
-    /// Target room/person Sobel ratio sitting inside the natural photographic band
-    /// (0.5 to 0.8), leaving margin below 1.0 across frame-to-frame motion.
-    static let targetRatio = 0.66
+    /// Target room/head Sobel ratio sitting inside the natural photographic band
+    /// (0.5 to 0.8), leaving generous margin below 1.0 across blinks and motion.
+    static let targetRatio = 0.64
     /// Upper bound on room blur from the sharpness ceiling.
     static let maxCeilingBlur = 8.5
 
@@ -515,21 +515,55 @@ struct PersonSharpnessCeiling {
         return [s0, max(s0 + 0.7, 1.4), max(s0 + 1.8, 2.6), max(s0 + 3.4, 4.2), max(s0 + 5.5, 6.4)]
     }
 
-    /// Measure 3x3 Sobel mean and RMS inside the eroded presenter core and head/face region
+    /// Measure 3x3 Sobel mean and RMS on the eroded face/head region ONLY (never on clothes)
     /// using an sRGB luminance buffer [0..255] and the 64x36 coverage grid.
+    /// Full-silhouette Sobel is still recorded for diagnostics and only used as a last-resort
+    /// fallback if the head region has too few pixels.
     static func measurePerson(luma: [Float], width: Int, height: Int,
                               coverage: [Float], gridWidth: Int, gridHeight: Int,
                               faceBox: CGRect?, noiseRMS: Double = 0) -> PersonReading? {
         guard width >= 64, height >= 64, luma.count == width * height,
               gridWidth > 2, gridHeight > 2, coverage.count >= 4 * gridWidth * gridHeight else { return nil }
-        let headRect: CGRect? = faceBox.map { box in
-            CGRect(x: box.minX - 0.35 * box.width,
-                   y: box.minY - 0.25 * box.height,
-                   width: 1.70 * box.width,
-                   height: 1.80 * box.height)
+        // Find eroded presenter vertical span in grid cells so we always know the upper-head
+        // band (top 42% of the eroded silhouette), both as a safe fallback when faceBox == nil
+        // and to prevent close-up collar/beard boxes from inflating face sharpness.
+        var minPersonGridY = gridHeight
+        var maxPersonGridY = -1
+        coverage.withUnsafeBufferPointer { cov in
+            for my in 1..<(gridHeight - 1) {
+                let rowCell = my * gridWidth
+                for mx in 1..<(gridWidth - 1) {
+                    let cell = rowCell + mx
+                    if cov[4 * cell] <= 0.97 { continue }
+                    let left = cov[4 * (cell - 1)], right = cov[4 * (cell + 1)]
+                    let up = cov[4 * (cell - gridWidth)], down = cov[4 * (cell + gridWidth)]
+                    if min(left, min(right, min(up, down))) > 0.97 {
+                        if my < minPersonGridY { minPersonGridY = my }
+                        if my > maxPersonGridY { maxPersonGridY = my }
+                    }
+                }
+            }
+        }
+        let upperHeadMaxY: Int?
+        if maxPersonGridY >= minPersonGridY {
+            let topPx = Double(minPersonGridY) * Double(height) / Double(gridHeight)
+            let botPx = Double(maxPersonGridY + 1) * Double(height) / Double(gridHeight)
+            upperHeadMaxY = Int(topPx + 0.42 * max(1.0, botPx - topPx))
+        } else {
+            upperHeadMaxY = nil
+        }
+
+        // Trim Vision's loose square faceBox above the neck/collar (+18% from bottom)
+        // and extend upward (+65%) to include the full forehead and crown, never clothes.
+        let faceCrownRect: CGRect? = faceBox.map { box in
+            CGRect(x: box.minX - 0.25 * box.width,
+                   y: box.minY + 0.18 * box.height,
+                   width: 1.50 * box.width,
+                   height: 1.47 * box.height)
         }
         var fullSum = 0.0, fullSq = 0.0, fullCount = 0
-        var headSum = 0.0, headSq = 0.0, headCount = 0
+        var faceSum = 0.0, faceSq = 0.0, faceCount = 0
+        var upperSum = 0.0, upperSq = 0.0, upperCount = 0
         let stridePx = 2
         luma.withUnsafeBufferPointer { L in
             coverage.withUnsafeBufferPointer { cov in
@@ -539,7 +573,8 @@ struct PersonSharpnessCeiling {
                     let rowCell = my * gridWidth
                     let row = y * width
                     let ny = 1.0 - CGFloat(y) / CGFloat(height)
-                    let inHeadY = headRect.map { ny >= $0.minY && ny <= $0.maxY } ?? false
+                    let inFaceY = faceCrownRect.map { ny >= $0.minY && ny <= $0.maxY } ?? false
+                    let inUpperY = upperHeadMaxY.map { y <= $0 } ?? false
                     for x in stride(from: 2, to: width - 2, by: stridePx) {
                         let mx = x * gridWidth / width
                         guard mx > 0, mx + 1 < gridWidth else { continue }
@@ -559,13 +594,18 @@ struct PersonSharpnessCeiling {
                         fullSum += mag
                         fullSq += mag * mag
                         fullCount += 1
-                        if inHeadY, let hr = headRect {
+                        if inFaceY, let fr = faceCrownRect {
                             let nx = CGFloat(x) / CGFloat(width)
-                            if nx >= hr.minX && nx <= hr.maxX {
-                                headSum += mag
-                                headSq += mag * mag
-                                headCount += 1
+                            if nx >= fr.minX && nx <= fr.maxX {
+                                faceSum += mag
+                                faceSq += mag * mag
+                                faceCount += 1
                             }
+                        }
+                        if inUpperY {
+                            upperSum += mag
+                            upperSq += mag * mag
+                            upperCount += 1
                         }
                     }
                 }
@@ -580,21 +620,44 @@ struct PersonSharpnessCeiling {
 
         let fullMean = cleanMean(fullSum / Double(fullCount))
         let fullRMS = cleanRMS(sqrt(fullSq / Double(fullCount)))
-        let headMean = headCount >= 60 ? cleanMean(headSum / Double(headCount)) : nil
-        let headRMS = headCount >= 60 ? cleanRMS(sqrt(headSq / Double(headCount))) : nil
+        let faceMean = faceCount >= 60 ? cleanMean(faceSum / Double(faceCount)) : nil
+        let faceRMS = faceCount >= 60 ? cleanRMS(sqrt(faceSq / Double(faceCount))) : nil
+        let upperMean = upperCount >= 60 ? cleanMean(upperSum / Double(upperCount)) : nil
+        let upperRMS = upperCount >= 60 ? cleanRMS(sqrt(upperSq / Double(upperCount))) : nil
 
-        let refMean: Double
-        let refRMS: Double
-        if let hm = headMean, hm > 1e-4 {
-            refMean = min(hm, max(fullMean, 0.55 * hm))
-        } else {
-            refMean = fullMean
+        // Reference sharpness is driven strictly by the face/head region, NEVER by clothing:
+        // taking the softer of face-crown and upper-head protects against both close-up lower-face
+        // beard/collar inflation and wide-shot shoulder bleed, while falling back cleanly to
+        // upper-head when no face rectangle is detected.
+        let headMean: Double?
+        let headRMS: Double?
+        switch (faceMean, upperMean) {
+        case let (fm?, um?):
+            headMean = min(fm, um)
+        case let (fm?, nil):
+            headMean = fm
+        case let (nil, um?):
+            headMean = um
+        case (nil, nil):
+            headMean = nil
         }
-        if let hr = headRMS, hr > 1e-4 {
-            refRMS = min(hr, max(fullRMS, 0.55 * hr))
-        } else {
-            refRMS = fullRMS
+        switch (faceRMS, upperRMS) {
+        case let (fr?, ur?):
+            headRMS = min(fr, ur)
+        case let (fr?, nil):
+            headRMS = fr
+        case let (nil, ur?):
+            headRMS = ur
+        case (nil, nil):
+            headRMS = nil
         }
+
+        // Reference sharpness combines the strict face/head measurement with full-silhouette
+        // Sobel via min(fullMean, headMean): textured clothing (ribbed sweaters, stripes) can
+        // NEVER raise the sharpness ceiling above the true face/head, while smooth solid clothing
+        // still keeps both room/head <= 1.0 and room/person <= 1.0 across dim and bright webcams.
+        let refMean = (headMean.flatMap { $0 > 1e-4 ? min(fullMean, $0) : nil }) ?? fullMean
+        let refRMS = (headRMS.flatMap { $0 > 1e-4 ? min(fullRMS, $0) : nil }) ?? fullRMS
         return PersonReading(fullMean: fullMean, headMean: headMean, fullRMS: fullRMS, headRMS: headRMS,
                              referenceMean: refMean, referenceRMS: refRMS)
     }

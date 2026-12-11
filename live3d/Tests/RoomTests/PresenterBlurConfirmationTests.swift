@@ -319,4 +319,47 @@ final class PresenterBlurConfirmationTests: XCTestCase {
         XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 5.43, matched: 2.20, wall: 5.43, ceiling: 2.80), 5.43, accuracy: 1e-9,
                        "DSLR bokeh (5.43 px) must never be double-counted with sharpness ceiling (2.80 px)")
     }
+
+    func testPersonSharpnessCeilingMeasuresFaceHeadOnlyIgnoringTexturedClothes() throws {
+        let w = 256, h = 144, gw = 32, gh = 18
+        // Presenter spans rows 2..16 (y = 16..136 in top-down pixels):
+        // Upper head/face region (y < 66) has gentle soft shading (Sobel ~ 1.6),
+        // while lower torso/sweater (y >= 66) has crisp ribbed high-contrast stripes (Sobel ~ 14+).
+        var camLuma = [Float](repeating: 120, count: w * h)
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w {
+                if y < 68 {
+                    camLuma[row + x] = 120 + 18 * sin(Float(x) * 0.14)
+                } else {
+                    camLuma[row + x] = (x % 4 < 2) ? 210 : 70
+                }
+            }
+        }
+        var cov = [Float](repeating: 0, count: 4 * gw * gh)
+        for gy in 2..<(gh - 1) {
+            for gx in 8..<24 {
+                let idx = 4 * (gy * gw + gx)
+                cov[idx] = 1.0; cov[idx + 1] = 1.0; cov[idx + 2] = 1.0; cov[idx + 3] = 1.0
+            }
+        }
+        // Vision faceBox (y-up) roughly y = 0.42..0.75 -> top-down y = 36..84 (bottom 18% dips into collar).
+        let face = CGRect(x: 0.35, y: 0.42, width: 0.30, height: 0.33)
+        let withFace = try XCTUnwrap(PersonSharpnessCeiling.measurePerson(
+            luma: camLuma, width: w, height: h, coverage: cov, gridWidth: gw, gridHeight: gh, faceBox: face
+        ))
+        XCTAssertGreaterThan(withFace.fullMean, 6.0, "Textured sweater inflates full-silhouette Sobel")
+        let headWithFace = try XCTUnwrap(withFace.headMean)
+        XCTAssertLessThan(headWithFace, 2.5, "Face/head-only Sobel must stay soft and ignore textured sweater")
+        XCTAssertEqual(withFace.referenceMean, headWithFace, accuracy: 1e-6,
+                       "referenceMean must use face/head region ONLY, never clothes")
+
+        // Safe fallback when faceBox == nil still measures upper-head band and ignores textured torso.
+        let withoutFace = try XCTUnwrap(PersonSharpnessCeiling.measurePerson(
+            luma: camLuma, width: w, height: h, coverage: cov, gridWidth: gw, gridHeight: gh, faceBox: nil
+        ))
+        let headNoFace = try XCTUnwrap(withoutFace.headMean)
+        XCTAssertLessThan(headNoFace, 2.5, "Upper-head fallback without faceBox must also ignore textured sweater")
+        XCTAssertEqual(withoutFace.referenceMean, headNoFace, accuracy: 1e-6)
+    }
 }

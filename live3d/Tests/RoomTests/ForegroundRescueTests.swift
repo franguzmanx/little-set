@@ -343,4 +343,69 @@ final class ForegroundRescueTests: XCTestCase {
         )
         XCTAssertEqual(rescue.filter { $0 != 0 }.count, 0, "Rule 4: open hand, spread fingers, and hair must produce 0 rescue pixels")
     }
+
+    func testRescuesProtrudingThinBombillaStrawAndNearFieldDetachedGourdWithoutTouchingRearBystanders() {
+        let w = 256, h = 256
+        var person = [UInt8](repeating: 0, count: w * h)
+        let fgLabels = [UInt8](repeating: 0, count: w * h)
+        let fgAlpha = [UInt8](repeating: 0, count: w * h)
+        var depth = [Float](repeating: 0.02, count: w * h)
+
+        let faceBox = CGRect(x: 0.38, y: 0.50, width: 0.20, height: 0.25)
+        // Presenter head + torso at depth 0.14
+        fillRect(&person, width: w, height: h, x0: 96, y0: 64, x1: 148, y1: 128, value: 255)
+        fillRect(&person, width: w, height: h, x0: 70, y0: 128, x1: 185, y1: 255, value: 255)
+        for y in 64...255 {
+            for x in 70...185 where person[y * w + x] > 0 { depth[y * w + x] = 0.14 }
+        }
+
+        // Ultra-near mate gourd held on the right (x=196..244, y=165..235), segmented by Apple Vision at 255
+        fillRect(&person, width: w, height: h, x0: 196, y0: 165, x1: 244, y1: 235, value: 255)
+        for y in 165...235 {
+            for x in 196...244 { depth[y * w + x] = 0.88 }
+        }
+        // Thin protruding metallic bombilla straw (4 px wide, 38 px tall) above gourd rim where
+        // both Apple Vision personMask == 0 and Vision fgAlpha == 0, while depth == 0.68.
+        for y in 127..<165 {
+            for x in 208...211 { depth[y * w + x] = 0.68 }
+        }
+
+        let rescue = ForegroundRescue.composeDepthAnchoredRescueMask(
+            fgAlpha: fgAlpha, labels: fgLabels, personMask: person, depth: depth,
+            width: w, height: h, faceBox: faceBox
+        )
+        XCTAssertGreaterThanOrEqual(rescue[140 * w + 210], 220, "Protruding thin near-field bombilla straw must be rescued")
+        XCTAssertGreaterThanOrEqual(rescue[162 * w + 210], 220, "Straw base connecting to gourd rim must be rescued")
+        // Presenter's shoulder/head rims stay strictly 0
+        XCTAssertEqual(rescue[90 * w + 95], 0, "Head rim must stay 0")
+        XCTAssertEqual(rescue[180 * w + 69], 0, "Torso rim must stay 0")
+
+        // PresenterMatte near-field detached component check:
+        // Detached right-edge gourd (id 2, depth 0.88) -> kept; rear bystander (id 3, depth 0.05) -> rejected.
+        let cols = 128, rows = 72
+        var labels = [Int](repeating: 0, count: cols * rows)
+        for y in 18..<rows {
+            for x in 35..<92 { labels[y * cols + x] = 1 }
+        }
+        for y in 46..<66 {
+            for x in 98..<122 { labels[y * cols + x] = 2 }
+        }
+        for y in 20..<55 {
+            for x in 5..<20 { labels[y * cols + x] = 3 }
+        }
+        XCTAssertTrue(
+            PresenterMatte.isNearFieldDetachedForeground(
+                componentID: 2, primaryID: 1, labels: labels, columns: cols, rows: rows,
+                depth: depth, depthWidth: w, depthHeight: h
+            ),
+            "Detached near-field held gourd strictly in front of presenter must be kept"
+        )
+        XCTAssertFalse(
+            PresenterMatte.isNearFieldDetachedForeground(
+                componentID: 3, primaryID: 1, labels: labels, columns: cols, rows: rows,
+                depth: depth, depthWidth: w, depthHeight: h
+            ),
+            "Distant rear bystander behind presenter must remain rejected"
+        )
+    }
 }

@@ -885,7 +885,8 @@ final class ForegroundRescue {
         }
 
         let anyBody = !bfsQueue.isEmpty
-        guard anyHead || anyBody || anyFaceHole else { return out }
+        let dExtremeFront = max(max(dFace, dP50) + 1.25 * span, max(dFace, dP50) + 0.22)
+        guard anyHead || anyBody || anyFaceHole || dMax >= dExtremeFront else { return out }
 
         // 5. Rule 4 thick-core morphological opening + bounded geodesic reconstruction.
         //    Any 1-5 px hand/hair/finger rim or spread-finger gap vanishes under rErode=6
@@ -1046,6 +1047,139 @@ final class ForegroundRescue {
                 for idx in grown {
                     rDist[idx] = -1
                     rTip[idx] = 0
+                }
+            }
+        }
+
+        // 5b. Ultra-near-field protruding thin objects (e.g. metallic bombilla straw sticking
+        //     above a mate gourd) & translucent near-camera held objects where Vision fgAlpha == 0
+        //     and Apple personMask drops or turns ghostly, while near-field depth sits far in front
+        //     of the presenter's face/torso plane. Strictly anchored to existing personMask >= 120
+        //     and reconstructed only from >= 4*scale excursions back down the neck so 1-5 px hand,
+        //     finger, and hair rims remain strictly untouched (Rule 4: 0 changed pixels).
+        if dMax >= dExtremeFront {
+            var extVisited = [Bool](repeating: false, count: count)
+            var extAnchored = [Bool](repeating: false, count: count)
+            var extStack = [Int]()
+            var extComp = [Int]()
+            for start in 0..<count where !extVisited[start] && depth[start] >= dExtremeFront {
+                extStack.removeAll(keepingCapacity: true)
+                extComp.removeAll(keepingCapacity: true)
+                extVisited[start] = true
+                extStack.append(start)
+                var personAnchorCount = 0
+                while let idx = extStack.popLast() {
+                    extComp.append(idx)
+                    if personMask[idx] >= 120 { personAnchorCount += 1 }
+                    let x = idx % width, y = idx / width
+                    let n0 = x > 0 ? idx - 1 : -1
+                    let n1 = x + 1 < width ? idx + 1 : -1
+                    let n2 = y > 0 ? idx - width : -1
+                    let n3 = y + 1 < height ? idx + width : -1
+                    for n in [n0, n1, n2, n3] where n >= 0 {
+                        if !extVisited[n] && depth[n] >= dExtremeFront {
+                            extVisited[n] = true
+                            extStack.append(n)
+                        }
+                    }
+                }
+                if personAnchorCount >= 25 * scale * scale {
+                    for idx in extComp { extAnchored[idx] = true }
+                }
+            }
+
+            var distFromSolid = [Int16](repeating: -1, count: count)
+            var dQueue = [Int]()
+            for i in 0..<count where extAnchored[i] && personMask[i] >= 180 {
+                distFromSolid[i] = 0
+                dQueue.append(i)
+            }
+            var dHead = 0
+            while dHead < dQueue.count {
+                let idx = dQueue[dHead]; dHead += 1
+                let nextD = distFromSolid[idx] + 1
+                if nextD > Int16(48 * scale) { continue }
+                let x = idx % width, y = idx / width
+                let n0 = x > 0 ? idx - 1 : -1
+                let n1 = x + 1 < width ? idx + 1 : -1
+                let n2 = y > 0 ? idx - width : -1
+                let n3 = y + 1 < height ? idx + width : -1
+                for n in [n0, n1, n2, n3] where n >= 0 {
+                    if extAnchored[n] && distFromSolid[n] < 0 {
+                        distFromSolid[n] = nextD
+                        dQueue.append(n)
+                    }
+                }
+            }
+
+            // (a) Translucent ultra-near held-object interiors (Apple personMask 80..229).
+            var outVisited = [Bool](repeating: false, count: count)
+            for start in 0..<count where extAnchored[start] && !outVisited[start] && personMask[start] < 230 && !bodyRescued[start] {
+                extStack.removeAll(keepingCapacity: true)
+                extComp.removeAll(keepingCapacity: true)
+                outVisited[start] = true
+                extStack.append(start)
+                var translucentCount = 0
+                var touchesSide = false
+                var farSeeds = [Int]()
+                while let idx = extStack.popLast() {
+                    extComp.append(idx)
+                    let x = idx % width, y = idx / width
+                    if x <= scale || x >= width - 1 - scale { touchesSide = true }
+                    if personMask[idx] >= 80 { translucentCount += 1 }
+                    let ds = Int(distFromSolid[idx])
+                    if ds >= 4 * scale || ds < 0 { farSeeds.append(idx) }
+                    let n0 = x > 0 ? idx - 1 : -1
+                    let n1 = x + 1 < width ? idx + 1 : -1
+                    let n2 = y > 0 ? idx - width : -1
+                    let n3 = y + 1 < height ? idx + width : -1
+                    for n in [n0, n1, n2, n3] where n >= 0 {
+                        if extAnchored[n] && !outVisited[n] && personMask[n] < 230 && !bodyRescued[n] {
+                            outVisited[n] = true
+                            extStack.append(n)
+                        }
+                    }
+                }
+                guard extComp.count >= 20 * scale * scale else { continue }
+                if translucentCount * 3 >= extComp.count && extComp.count >= 60 * scale * scale {
+                    for idx in extComp {
+                        bodyRescued[idx] = true
+                        anyBodyRescued = true
+                    }
+                } else if !touchesSide && farSeeds.count >= 12 * scale * scale {
+                    // (b) Reconstruct thin protrusion strictly from farSeeds back down the neck
+                    //     along decreasing distFromSolid (never wrapping around hand/finger rims).
+                    var keepExt = [Bool](repeating: false, count: count)
+                    var bQueue = [Int]()
+                    bQueue.reserveCapacity(farSeeds.count * 2)
+                    for idx in farSeeds {
+                        keepExt[idx] = true
+                        bQueue.append(idx)
+                    }
+                    var bHead = 0
+                    while bHead < bQueue.count {
+                        let idx = bQueue[bHead]; bHead += 1
+                        let curD = distFromSolid[idx]
+                        guard curD > 1 || curD < 0 else { continue }
+                        let x = idx % width, y = idx / width
+                        let n0 = x > 0 ? idx - 1 : -1
+                        let n1 = x + 1 < width ? idx + 1 : -1
+                        let n2 = y > 0 ? idx - width : -1
+                        let n3 = y + 1 < height ? idx + width : -1
+                        for n in [n0, n1, n2, n3] where n >= 0 {
+                            if extAnchored[n] && !keepExt[n] && personMask[n] < 230 {
+                                let nd = distFromSolid[n]
+                                if curD < 0 || (nd >= 1 && nd < curD) {
+                                    keepExt[n] = true
+                                    bQueue.append(n)
+                                }
+                            }
+                        }
+                    }
+                    for idx in bQueue {
+                        bodyRescued[idx] = true
+                        anyBodyRescued = true
+                    }
                 }
             }
         }

@@ -280,7 +280,59 @@ struct PresenterMatte {
         !(frame - farSeen > 90 && frame - rearHumanSeen > 90 && neighbors.isEmpty)
     }
 
-    mutating func selection(in matte: CVPixelBuffer, rescue: CVPixelBuffer? = nil, camera: CVPixelBuffer, frame: Int) -> Selection? {
+    /// Decide whether a detached single-presenter component is physically in front of the
+    /// presenter's body plane (e.g. a hand/mug/mate gourd reaching toward the camera whose wrist
+    /// dipped below the bottom edge of the frame) using current-frame near-field disparity.
+    static func isNearFieldDetachedForeground(
+        componentID: Int, primaryID: Int, labels: [Int], columns: Int, rows: Int,
+        depth: [Float], depthWidth: Int, depthHeight: Int
+    ) -> Bool {
+        guard depthWidth > 0, depthHeight > 0, depth.count == depthWidth * depthHeight,
+              labels.count == columns * rows else { return false }
+        var primaryD = [Float]()
+        var compD = [Float]()
+        var bgD = [Float]()
+        primaryD.reserveCapacity(1024)
+        compD.reserveCapacity(256)
+        bgD.reserveCapacity(512)
+        for y in 0..<rows {
+            let dy = min(depthHeight - 1, ((2 * y + 1) * depthHeight) / (2 * rows))
+            let dRow = dy * depthWidth
+            let lRow = y * columns
+            for x in 0..<columns {
+                let id = labels[lRow + x]
+                let dx = min(depthWidth - 1, ((2 * x + 1) * depthWidth) / (2 * columns))
+                let d = depth[dRow + dx]
+                if id == primaryID {
+                    primaryD.append(d)
+                } else if id == componentID {
+                    compD.append(d)
+                } else if id == 0 && (x & 1) == 0 && (y & 1) == 0 {
+                    bgD.append(d)
+                }
+            }
+        }
+        guard primaryD.count >= 32, compD.count >= 8 else { return false }
+        primaryD.sort()
+        compD.sort()
+        let dPrimary = primaryD[primaryD.count / 2]
+        let dComp50 = compD[compD.count / 2]
+        let dBg: Float
+        if bgD.count >= 16 {
+            bgD.sort()
+            dBg = bgD[bgD.count / 2]
+        } else {
+            dBg = 0
+        }
+        let span = max(Float(0.06), dPrimary - dBg)
+        // Strictly closer to the camera than the presenter's torso/face plane (never rear bystanders/chairs).
+        return dComp50 >= max(dPrimary + 0.22 * span, dPrimary + 0.08)
+    }
+
+    mutating func selection(in matte: CVPixelBuffer, rescue: CVPixelBuffer? = nil,
+                            depth: [Float]? = nil, depthWidth: Int = ForegroundRescue.depthWorkWidth,
+                            depthHeight: Int = ForegroundRescue.depthWorkHeight,
+                            camera: CVPixelBuffer, frame: Int) -> Selection? {
         crossingMilliseconds = 0
         guard CVPixelBufferGetPixelFormatType(matte) == kCVPixelFormatType_OneComponent8 else { return nil }
         CVPixelBufferLockBaseAddress(matte, .readOnly)
@@ -440,7 +492,17 @@ struct PresenterMatte {
             } else {
                 insideSeat = false
             }
-            guard recent[id] >= max(4, areas[id] / 4) || insideSeat else { continue }
+            let nearFieldHeld: Bool
+            if noOtherFace, let depth, areas[id] >= 8, areas[id] <= max(120, areas[primary] / 2) {
+                nearFieldHeld = Self.isNearFieldDetachedForeground(
+                    componentID: id, primaryID: primary, labels: labels,
+                    columns: columns, rows: rows,
+                    depth: depth, depthWidth: depthWidth, depthHeight: depthHeight
+                )
+            } else {
+                nearFieldHeld = false
+            }
+            guard recent[id] >= max(4, areas[id] / 4) || insideSeat || nearFieldHeld else { continue }
             let containsOther = rejected.contains { box in
                 let center = CGPoint(x:box.midX*CGFloat(columns),y:box.midY*CGFloat(rows))
                 return bounds[id].contains(center)

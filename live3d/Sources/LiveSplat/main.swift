@@ -3668,8 +3668,10 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // instead of letting PresenterMatte drop the presenter's shoulder as a detached island.
         let bystanderActive = hidesOthers && presenter.hasActiveBystander(at: frameCount)
         let rescueState: ForegroundRescue.MaskState?
+        var currentDepthMap: [Float]? = nil
         if let st = stage, fine != nil, !bystanderActive, !UIShot.active {
             let depthMap = depthTask?.wait()
+            currentDepthMap = depthMap
             foregroundRescue.submit(camera: pb, personMask: maskPB, faceBox: st.lensFace,
                                     rejectedFaces: [], hasCurrentDepth: depthMap != nil, at: pts)
             if let depthMap {
@@ -3682,7 +3684,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             rescueState = nil
         }
         let rescuePB = rescueState?.buffer
-        let selection = hidesOthers ? fine.flatMap { presenter.selection(in: $0, rescue: rescuePB, camera: pb, frame: frameCount) } : nil
+        let selection = hidesOthers ? fine.flatMap { presenter.selection(in: $0, rescue: rescuePB, depth: currentDepthMap, camera: pb, frame: frameCount) } : nil
         // Stabilize native coverage only. Ownership is a current-frame decision:
         // remembering it briefly brings the rear person's hair and shirt back after a crossing.
         if let st = stage, fine != nil, steady {
