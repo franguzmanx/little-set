@@ -1298,7 +1298,7 @@ final class ForegroundRescue {
         return out
     }
 
-    private static func dilateBinary(_ src: [Bool], w: Int, h: Int, radius: Int) -> [Bool] {
+    static func dilateBinary(_ src: [Bool], w: Int, h: Int, radius: Int) -> [Bool] {
         guard radius > 0 else { return src }
         var tmp = [Bool](repeating: false, count: w * h)
         for y in 0..<h {

@@ -86,6 +86,7 @@ struct PresenterMatte {
     struct Selection {
         let people: CIImage
         let ownership: CrossingDepth.Decision?
+        let rearGuard: CIImage?
     }
 
     private var occlusion: CrossingDepth?
@@ -93,6 +94,7 @@ struct PresenterMatte {
     private(set) var crossingMilliseconds = 0.0
     private let columns = 128, rows = 72
     private var previous: CGRect?
+    private var clearView: (frame: Int, matte: CVPixelBuffer, depth: [Float], cut: Float)?
     private var previousArea = 0
     private var lastAttached = [Int](repeating:-1000,count:128*72)
     private struct Neighbor {
@@ -329,10 +331,105 @@ struct PresenterMatte {
         return dComp50 >= max(dPrimary + 0.22 * span, dPrimary + 0.08)
     }
 
+    // A seat rectangle includes empty space above each shoulder. Before the next
+    // face reading, a new island there can join the torso through a strip of floor.
+    // Require a separate island at room depth or a substantial rear silhouette.
+    // A few far samples on a moving hand are common even with accurate coverage.
+    private mutating func rearGuard(matte: CVPixelBuffer, labels: [Int], areas: [Int], primary: Int, frame: Int,
+                           depth: [Float], width: Int, height: Int, output: CGSize) -> CIImage? {
+        guard let face = mainFace, frame - mainSeen <= 30, face.width > 0,
+              width == ForegroundRescue.depthWorkWidth, height == ForegroundRescue.depthWorkHeight,
+              depth.count == width * height else { return nil }
+        func disparity(_ i: Int) -> Float {
+            let x = (2 * (i % columns) + 1) * width / (2 * columns)
+            let y = (2 * (i / columns) + 1) * height / (2 * rows)
+            return depth[y * width + x]
+        }
+        let center = face.midX * CGFloat(columns)
+        let radius = face.width * CGFloat(columns)
+        let core = face.insetBy(dx: face.width / 4, dy: face.height / 4)
+            .applying(.init(scaleX: CGFloat(columns), y: CGFloat(rows)))
+        var head = [Float](), room = [Float]()
+        for i in labels.indices {
+            if labels[i] == 0 {
+                if i % 2 == 0 && (i / columns) % 2 == 0 { room.append(disparity(i)) }
+            } else if labels[i] == primary && core.contains(CGPoint(x: i % columns, y: i / columns)) {
+                head.append(disparity(i))
+            }
+        }
+        guard head.count >= 8, room.count >= 16 else { return nil }
+        head.sort()
+        room.sort()
+        let back = room[room.count / 2]
+        let span = head[head.count / 2] - back
+        guard span > 0.16 else { return nil }
+
+        let rear = (frame - farSeen <= 16 ? farFaces : []) + (frame - rearHumanSeen <= 16 ? rearHumans : [])
+        let halfFace = max(4, Int(radius * face.height * CGFloat(rows) / 2))
+        var farCounts = [SIMD2<Int>](repeating: .zero, count: areas.count)
+        var left = false, right = false
+        for i in labels.indices where labels[i] > 0 {
+            let x = CGFloat(i % columns) + 0.5
+            guard abs(x - center) >= radius, disparity(i) <= back else { continue }
+            let id = labels[i]
+            if id != primary && frame - lastAttached[i] <= 7 { continue }
+            let side = x < center ? 0 : 1
+            farCounts[id][side] += 1
+            let count = farCounts[id][side]
+            guard count >= 4 else { continue }
+            let separate = id != primary && count == areas[id]
+            let detected = rear.contains { ($0.midX < face.midX) == (x < center) }
+            guard separate || count >= halfFace || detected else { continue }
+            if x < center { left = true } else { right = true }
+        }
+        let cut = back + span * 0.35
+        guard left || right else {
+            if !hasActiveBystander(at: frame) { clearView = (frame, matte, depth, cut) }
+            return nil
+        }
+
+        // Open the distant region, then grow it back two samples short. The
+        // complement keeps the native edge and all nearer fingers and objects.
+        var protected = depth.map { !($0 < cut) }
+        for x in 0..<width {
+            let dx = (CGFloat(x) + 0.5) / CGFloat(width) - face.midX
+            if (left && dx < -face.width * 0.9) || (right && dx > face.width * 0.9) { continue }
+            for y in 0..<height { protected[y * width + x] = true }
+        }
+        let expanded = ForegroundRescue.dilateBinary(protected, w: width, h: height, radius: 3)
+        let distant = ForegroundRescue.dilateBinary(expanded.map(!), w: width, h: height, radius: 1)
+        let bounds = CGRect(origin: .zero, size: output)
+        func scale(_ image: CIImage) -> CIImage {
+            image.clampedToExtent()
+                .transformed(by: .init(scaleX: output.width / image.extent.width, y: output.height / image.extent.height))
+                .cropped(to: bounds)
+        }
+        func guide(_ cells: [Bool]) -> CIImage {
+            scale(CIImage(bitmapData: Data(cells.map { $0 ? 255 : 0 }), bytesPerRow: width,
+                          size: CGSize(width: width, height: height), format: .L8, colorSpace: nil))
+        }
+        let limit = guide(distant.map(!))
+        // In the sampling margin, an opaque floor can hide the native shoulder
+        // contour. Only use the last clear contour to limit that margin. Current
+        // near surfaces always win, and this guide can never add old coverage.
+        guard let clearView, frame - clearView.frame <= 90 else { return limit }
+        let clear = scale(CIImage(cvPixelBuffer: clearView.matte, options: [.colorSpace: NSNull()]))
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: output.width / 480])
+        // A newly raised hand has no outline in that view. Keep the sampling
+        // margin around every new near sample, including between spread fingers.
+        let arriving = depth.indices.map { depth[$0] >= cut && clearView.depth[$0] < clearView.cut }
+        let motion = ForegroundRescue.dilateBinary(arriving, w: width, h: height, radius: 2)
+        let current = guide(protected.indices.map { protected[$0] || motion[$0] })
+        let support = current.applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: clear])
+        return limit.applyingFilter("CIMinimumCompositing", parameters: [kCIInputBackgroundImageKey: support])
+            .cropped(to: bounds)
+    }
+
     mutating func selection(in matte: CVPixelBuffer, rescue: CVPixelBuffer? = nil,
                             depth: [Float]? = nil, depthWidth: Int = ForegroundRescue.depthWorkWidth,
                             depthHeight: Int = ForegroundRescue.depthWorkHeight,
-                            camera: CVPixelBuffer, frame: Int) -> Selection? {
+                            camera: CVPixelBuffer, frame: Int,
+                            output: CGSize = CGSize(width: W, height: H)) -> Selection? {
         crossingMilliseconds = 0
         guard CVPixelBufferGetPixelFormatType(matte) == kCVPixelFormatType_OneComponent8 else { return nil }
         CVPixelBufferLockBaseAddress(matte, .readOnly)
@@ -420,6 +517,10 @@ struct PresenterMatte {
             let y = min(rows-1,max(0,Int(face.midY*CGFloat(rows))))
             let id = labels[y*columns+x]
             if id > 0 { primary = id }
+        }
+        let guardImage = depth.flatMap {
+            rearGuard(matte: matte, labels: labels, areas: areas, primary: primary, frame: frame,
+                      depth: $0, width: depthWidth, height: depthHeight, output: output)
         }
         var keep = Set<Int>()
         // If the presenter leaves, do not promote a much smaller figure at the back.
@@ -594,7 +695,9 @@ struct PresenterMatte {
                 }
             }
         }
-        if keep.count == indices.count && !splitIsland && !excludedBystander && ownership == nil { return nil }
+        if keep.count == indices.count && !splitIsland && !excludedBystander && ownership == nil {
+            return guardImage.map { Selection(people: $0, ownership: nil, rearGuard: nil) }
+        }
         var buffer: CVPixelBuffer?
         guard CVPixelBufferCreate(nil, columns, rows, kCVPixelFormatType_OneComponent8, nil, &buffer) == kCVReturnSuccess,
               let buffer else { return nil }
@@ -602,12 +705,19 @@ struct PresenterMatte {
         let out = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
         let pitch = CVPixelBufferGetBytesPerRow(buffer)
         var guidePixels = [UInt8](repeating: 0, count: labels.count)
+        let head = mainFace.map {
+            $0.insetBy(dx: -$0.width / 4, dy: -$0.height / 2)
+                .applying(.init(scaleX: CGFloat(columns), y: CGFloat(rows)))
+        }
         for i in labels.indices where keep.contains(labels[i]) {
             guidePixels[i] = 255
             let x = i % columns, y = i / columns
             // Extend into uncertain native alpha for hair. Never extend back into an
             // island (or part of one) that the current frame positively excluded.
-            for v in max(0,y-2)...min(rows-1,y+2) {
+            // Reserve one more sample above the head for interpolation when the
+            // depth guide is protecting fine hair during a crossing.
+            let above = guardImage != nil && head?.contains(CGPoint(x: x, y: y)) == true ? 3 : 2
+            for v in max(0,y-above)...min(rows-1,y+2) {
                 for u in max(0,x-2)...min(columns-1,x+2) where labels[v*columns+u] == 0 {
                     guidePixels[v*columns+u] = 255
                 }
@@ -618,7 +728,7 @@ struct PresenterMatte {
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
         let guide = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
-            .transformed(by: CGAffineTransform(scaleX: W/CGFloat(columns),y: H/CGFloat(rows)))
-        return Selection(people:guide,ownership:ownership)
+            .transformed(by: CGAffineTransform(scaleX: output.width/CGFloat(columns),y: output.height/CGFloat(rows)))
+        return Selection(people: guide, ownership: ownership, rearGuard: guardImage)
     }
 }

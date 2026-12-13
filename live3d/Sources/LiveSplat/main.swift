@@ -3675,10 +3675,8 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // instead of letting PresenterMatte drop the presenter's shoulder as a detached island.
         let bystanderActive = hidesOthers && presenter.hasActiveBystander(at: frameCount)
         let rescueState: ForegroundRescue.MaskState?
-        var currentDepthMap: [Float]? = nil
+        let depthMap = fine == nil ? nil : depthTask?.wait()
         if let st = stage, fine != nil, !bystanderActive, !UIShot.active {
-            let depthMap = depthTask?.wait()
-            currentDepthMap = depthMap
             foregroundRescue.submit(camera: pb, personMask: maskPB, faceBox: st.lensFace,
                                     rejectedFaces: [], hasCurrentDepth: depthMap != nil, at: pts)
             if let depthMap {
@@ -3695,7 +3693,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             let rescue = rescuePB.map { CIImage(cvPixelBuffer: $0, options: [.colorSpace: NSNull()]) }
             probe("rescue", rescue ?? CIImage.black.cropped(to: mask.extent))
         }
-        let selection = hidesOthers ? fine.flatMap { presenter.selection(in: $0, rescue: rescuePB, depth: currentDepthMap, camera: pb, frame: frameCount) } : nil
+        let selection = hidesOthers ? fine.flatMap { presenter.selection(in: $0, rescue: rescuePB, depth: depthMap, camera: pb, frame: frameCount) } : nil
         // Stabilize native coverage only. Ownership is a current-frame decision:
         // remembering it briefly brings the rear person's hair and shirt back after a crossing.
         if let st = stage, fine != nil, steady {
@@ -3721,6 +3719,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if let selection {
             mask = mask.applyingFilter("CIMultiplyCompositing", parameters:[kCIInputBackgroundImageKey:selection.people])
             if let ownership=selection.ownership { mask=ownership.apply(to:mask,native:cameraPeople,rejected:&rejected) }
+            if let guardImage = selection.rearGuard {
+                mask = mask.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: guardImage])
+            }
         }
 
         if stage == nil, frameCount % 6 == 0 { measure(frame: frame, mask: mask) }      // about 5 times per second
