@@ -276,7 +276,7 @@ final class MetalRoomOutput {
             }
         }
 
-        var roomArgs = [SIMD4<Float>](repeating: .zero, count: 7)
+        var roomArgs = [SIMD4<Float>](repeating: .zero, count: 8)
         var needsGrade = false
         var activeCube: MTLTexture = dummyCube
         if let f = inFrame.recipe {
@@ -296,6 +296,7 @@ final class MetalRoomOutput {
                 SIMD4(f.tone.source, f.atlas.deepScales.x),
                 SIMD4(f.tone.destination, f.atlas.deepScales.y),
                 SIMD4(Float(f.view.code), f.atlas.amplitudeScale, 0, 0),
+                f.tone.daylight,
             ]
             for (i, im) in [f.atlas.old, f.atlas.current].enumerated() where im !== cachedAtlases[i] {
                 context.render(im, to: atlases[i], commandBuffer: cb, bounds: im.extent, colorSpace: linearSpace)

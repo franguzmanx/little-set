@@ -9,13 +9,26 @@ final class SeatDirectionTests: XCTestCase {
         var choice = RoomOrientation()
         choice.observe(-0.4, at: 0.0, maximumGap: 1)
         choice.observe(-0.4, at: 0.5, maximumGap: 1)
-        XCTAssertNil(choice.mirrored)
+        XCTAssertNil(choice.mirror(forKeyX: 1))
         XCTAssertFalse(choice.locked)
         choice.observe(-0.4, at: 1.0, maximumGap: 1)
-        XCTAssertEqual(choice.mirrored, true)
+        XCTAssertEqual(choice.mirror(forKeyX: 1), true)
         XCTAssertTrue(choice.locked)
         for t in 2...60 { choice.observe(0.6, at: Double(t), maximumGap: 1) }
-        XCTAssertEqual(choice.mirrored, true)
+        XCTAssertEqual(choice.mirror(forKeyX: 1), true)
+    }
+
+    func testOneCameraVoteResolvesEachAuthoredKeyIndependently() {
+        for side in [-0.4, 0.4, 0.0] {
+            var choice = RoomOrientation()
+            choice.observe(side, at: 0, maximumGap: 1)
+            choice.observe(side, at: 0.6, maximumGap: 1)
+            choice.lock()
+            XCTAssertEqual(choice.mirror(forKeyX: -0.72), side > 0)
+            XCTAssertEqual(choice.mirror(forKeyX: 0.72), side < 0)
+            XCTAssertEqual(choice.mirror(forKeyX: -0.03), false)
+            XCTAssertEqual(choice.mirror(forKeyX: -0.72), side > 0)
+        }
     }
 
     func testOrientationDefaultsToAuthoredRoomForWeakConflictingOrMissingLight() {
@@ -29,14 +42,14 @@ final class SeatDirectionTests: XCTestCase {
                 choice.observe(side, at: Double(i) * 0.5, maximumGap: 1)
             }
             for t in 2...50 { choice.observe(-0.8, at: Double(t), maximumGap: 1) }
-            XCTAssertEqual(choice.mirrored, false)
+            XCTAssertEqual(choice.mirror(forKeyX: 1), false)
             XCTAssertTrue(choice.locked)
         }
         var gap = RoomOrientation()
         gap.observe(-0.7, at: 0, maximumGap: 0.4)
         gap.observe(-0.7, at: 1.2, maximumGap: 0.4)
         gap.advance(to: 1.5)
-        XCTAssertEqual(gap.mirrored, false)
+        XCTAssertEqual(gap.mirror(forKeyX: 1), false)
         XCTAssertTrue(gap.locked)
     }
 
@@ -46,28 +59,28 @@ final class SeatDirectionTests: XCTestCase {
         settled.observe(-0.6, at: 0.0, maximumGap: 1)
         settled.observe(-0.6, at: 0.5, maximumGap: 1)
         settled.observe(-0.6, at: 1.0, maximumGap: 1)
-        XCTAssertEqual(settled.mirrored, true)
+        XCTAssertEqual(settled.mirror(forKeyX: 1), true)
         XCTAssertTrue(settled.locked)
         XCTAssertFalse(settled.readersChanged(true))
-        XCTAssertEqual(settled.mirrored, true)
+        XCTAssertEqual(settled.mirror(forKeyX: 1), true)
         for t in 2...60 { settled.observe(0.8, at: Double(t), maximumGap: 1) }
-        XCTAssertEqual(settled.mirrored, true)
+        XCTAssertEqual(settled.mirror(forKeyX: 1), true)
         XCTAssertFalse(settled.readersChanged(false))
         XCTAssertFalse(settled.readersChanged(true))
-        XCTAssertEqual(settled.mirrored, true)
+        XCTAssertEqual(settled.mirror(forKeyX: 1), true)
 
         // Case 2: Reader connects before decideSeconds elapses; orientation locks immediately
         // and ignores subsequent lighting changes or pauses (AE swings).
         var earlyCall = RoomOrientation()
         earlyCall.observe(-0.6, at: 0.0, maximumGap: 1)
         earlyCall.observe(-0.6, at: 0.2, maximumGap: 1)
-        XCTAssertNil(earlyCall.mirrored)
+        XCTAssertNil(earlyCall.mirror(forKeyX: 1))
         XCTAssertFalse(earlyCall.readersChanged(true))
         XCTAssertTrue(earlyCall.locked)
-        XCTAssertEqual(earlyCall.mirrored, false)
+        XCTAssertEqual(earlyCall.mirror(forKeyX: 1), false)
         earlyCall.pause(at: 1.0)
         for t in 2...30 { earlyCall.observe(-0.8, at: Double(t), maximumGap: 1) }
-        XCTAssertEqual(earlyCall.mirrored, false)
+        XCTAssertEqual(earlyCall.mirror(forKeyX: 1), false)
     }
 
     func testOrientationLockAtEndOfPreRollResolvesAccumulatedContrastAndFreezes() {
@@ -78,11 +91,11 @@ final class SeatDirectionTests: XCTestCase {
         // Even 50ms before decideSeconds completes, explicit lock() resolves accumulated contrast (>0.5s).
         replay.lock()
         XCTAssertTrue(replay.locked)
-        XCTAssertEqual(replay.mirrored, true)
+        XCTAssertEqual(replay.mirror(forKeyX: 1), true)
         // Mid-clip reversal or pause must never flip orientation.
         replay.pause(at: 1.0)
         for t in 2...20 { replay.observe(0.7, at: Double(t), maximumGap: 1) }
-        XCTAssertEqual(replay.mirrored, true)
+        XCTAssertEqual(replay.mirror(forKeyX: 1), true)
     }
 
     func testUnreadableArtworkKeepsTheAuthoredOrientation() {

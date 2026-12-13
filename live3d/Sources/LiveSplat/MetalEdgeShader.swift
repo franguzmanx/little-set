@@ -480,7 +480,7 @@ kernel void gradeRoom(Tex base [[texture(0)]], texture3d<float> viewCube [[textu
         float3 rgb = select(e / 12.92f, pow((e + 0.055f) / 1.055f, float3(2.4f)), e >= 0.04045f);
         x = preserveShadows(incident, rgb);
     }
-    x = roomToneRGB(x, u[4].xyz, u[5].xyz, float2(u[1].y, u[2].w), u[3].w) * b.a;
+    x = roomToneRGB(x, u[4].xyz, u[5].xyz, float2(u[1].y, u[2].w), u[3].w, u[7]) * b.a;
     float3 o = max(x * (1.0f - u[2].y * dot(d, d)), 0.0f);
     dst.write(float4(o, b.a), p);
 }

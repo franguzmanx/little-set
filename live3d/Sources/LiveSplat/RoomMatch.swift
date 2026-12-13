@@ -111,18 +111,20 @@ struct RoomOrientation {
     private var previous: (time: Double, side: Double?)?
     private var leftSeconds = 0.0
     private var rightSeconds = 0.0
-    private(set) var mirrored: Bool?
     private(set) var locked = false
     private var hadReaders: Bool?
 
-    /// Irreversibly freeze the room orientation for the active session/call.
-    /// If not yet decided, resolves immediately from accumulated cheek contrast.
+    /// Freeze the camera vote, not a particular room's reflection.
     mutating func lock() {
-        guard !locked else { return }
-        if mirrored == nil {
-            mirrored = leftSeconds >= Self.decideSeconds / 2 && leftSeconds >= 3 * rightSeconds
-        }
         locked = true
+    }
+
+    func mirror(forKeyX key: Double) -> Bool? {
+        guard locked else { return nil }
+        guard abs(key) > StateRule.softSide else { return false }
+        let opposite = key > 0 ? leftSeconds : rightSeconds
+        let same = key > 0 ? rightSeconds : leftSeconds
+        return opposite >= Self.decideSeconds / 2 && opposite >= 3 * same
     }
 
     /// Connecting a live call freezes orientation immediately instead of resetting it,
@@ -137,17 +139,16 @@ struct RoomOrientation {
 
     mutating func advance(to time: Double) {
         lastTick = time
-        guard !locked, mirrored == nil else { return }
+        guard !locked else { return }
         guard let start else { self.start = time; return }
         if time - start >= Self.decideSeconds {
-            mirrored = leftSeconds >= Self.decideSeconds / 2 && leftSeconds >= 3 * rightSeconds
-            locked = true
+            lock()
         }
     }
 
     mutating func pause(at time: Double) {
         guard !locked else { return }
-        if let start, let lastTick, mirrored == nil { self.start = start + max(0, time-lastTick) }
+        if let start, let lastTick { self.start = start + max(0, time-lastTick) }
         lastTick = time
         previous = nil
     }
@@ -155,7 +156,7 @@ struct RoomOrientation {
     mutating func observe(_ side: Double?, at time: Double, maximumGap: Double) {
         guard !locked else { return }
         advance(to: time)
-        guard !locked, mirrored == nil else { return }
+        guard !locked else { return }
         defer { previous = (time, side) }
         guard let old = previous, let a = old.side, let b = side else { return }
         let dt = time - old.time

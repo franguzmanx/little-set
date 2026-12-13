@@ -297,18 +297,22 @@ final class StateMix {
     }
 
     /// Dominant horizontal side (+right / -left) of the authored daytime sun or key window.
-    private func authoredDaySunSign(mean: [CGFloat]) -> Double {
-        guard let day = states["day"] else { return 1 }
-        var sunMoment = 0.0, allMoment = 0.0
+    func authoredDayKey(mean: [CGFloat]) -> Double? {
+        guard let day = states["day"] else { return nil }
+        var sunMoment = 0.0, allMoment = 0.0, sunPower = 0.0, allPower = 0.0
         for f in fixtures {
-            guard let x = f.source?.x, x != 0 else { continue }
+            guard let x = f.source?.x else { continue }
             let p = Double(day.level[f.at] * mean[f.at])
             guard p > 0 else { continue }
             allMoment += p * x
-            if f.sun || f.source?.kind == "sun" { sunMoment += p * x }
+            allPower += p
+            if f.sun || f.source?.kind == "sun" {
+                sunMoment += p * x
+                sunPower += p
+            }
         }
-        let m = abs(sunMoment) > 1e-6 ? sunMoment : allMoment
-        return m >= 0 ? 1 : -1
+        if abs(sunMoment) > 1e-6 { return sunMoment / sunPower }
+        return allPower > 0 ? allMoment / allPower : nil
     }
 
     func updateDirection(seen: LightSeen, elapsed: Double, mean: [CGFloat], col: [[CGFloat]]) {
@@ -333,7 +337,7 @@ final class StateMix {
         if daylightShare > 0, let dayShare = applied["day"], dayShare > 0,
            states["overcast"] != nil {
             let directFromLux = seen.lux.map { StateRule.ramp($0, StateRule.sunLux, StateRule.sunLuxFull) } ?? 0
-            let aligned = filtered * authoredDaySunSign(mean: mean)
+            let aligned = (authoredDayKey(mean: mean) ?? 0) < 0 ? -filtered : filtered
             let sunShare = max(directFromLux, StateRule.ramp(aligned, StateRule.softSide, StateRule.hardSideFull))
             if sunShare < 1 {
                 var softened = applied

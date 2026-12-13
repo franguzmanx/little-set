@@ -912,11 +912,7 @@ func runClip() -> Never {
                 // Lock room orientation when pre-roll finishes so clip frames never flip mid-clip.
                 engine.queue.sync {
                     engine.roomOrientation.lock()
-                    if let st = engine.stage, let mirrored = engine.roomOrientation.mirrored,
-                       st.mirror != (mirrored && st.permitsMirror) {
-                        st.mirror = mirrored && st.permitsMirror
-                        st.sx.reflectDirection()
-                    }
+                    engine.stage?.applyOrientation(engine.roomOrientation)
                     if opt["roomcheck"] == "1" { measuringShown = true }
                 }
                 tClip = CACurrentMediaTime()

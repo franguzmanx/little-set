@@ -425,6 +425,15 @@ final class Stage {
     var depth: [CGFloat] = [0, 0, 0, 0]                 // each light: + behind the person, - in front (for the map and the 3D look)
     let permitsMirror: Bool
     var mirror = false
+    private var authoredKeyX = 0.0
+
+    func applyOrientation(_ orientation: RoomOrientation) {
+        guard permitsMirror, let reflected = orientation.mirror(forKeyX: authoredKeyX),
+              mirror != reflected else { return }
+        mirror = reflected
+        sx.reflectDirection()
+    }
+
     var zoom = ManualZoom() {
         didSet {
             guard zoom.scale != oldValue.scale, calls > 0 else { return }
@@ -838,7 +847,7 @@ final class Stage {
     private var lensDue: Bool { lensFace != nil && (lastCaptureTime ?? 0) >= nextLensTime }
 
     /// Carry the camera fit while the new room is metered from its own plate.
-    func keepCameraState(from previous: Stage) {
+    func keepCameraState(from previous: Stage, orientation: RoomOrientation) {
         framing = previous.framing
         cameraHalf = previous.cameraHalf
         cameraLight = previous.cameraLight
@@ -847,7 +856,7 @@ final class Stage {
         captureLuma = previous.captureLuma
         toneOpening = previous.toneOpening
         seatHold = previous.seatHold
-        mirror = permitsMirror && previous.mirror
+        mirror = permitsMirror && (orientation.mirror(forKeyX: authoredKeyX) ?? false)
         sx.keepCameraLight(from: previous.sx, reflected: mirror != previous.mirror)
         roomExposure.restoreEV(previous.roomExposure.requestedEV, applied: previous.roomExposure.appliedEV)
         tone.startRoom(from: previous.tone)
@@ -923,12 +932,12 @@ final class Stage {
             : (presenterBlack == nil ? "held-torso" : "masked-torso")
         let room = URL(fileURLWithPath: directory).lastPathComponent
         let cctText = toneOpening.cameraCCT.map { String(format: "%.0fK", $0) } ?? "none"
-        return String(format: "tone: set %@ blackOffset=%.1f followGain=%.3f seatGain=%.3f trimEV=%.2f anchor=%@ source=%@ materialP1=%@ toeShift=%.1f grainRMS=%.2f addedGrainRMS=%.2f grainChroma=%.2f/%.2f grainSource=%@ wbCast=%+.1fm camCCT=%@ frame=%@",
+        return String(format: "tone: set %@ blackOffset=%.1f followGain=%.3f seatGain=%.3f trimEV=%.2f anchor=%@ source=%@ materialP1=%@ toeShift=%.1f grainRMS=%.2f addedGrainRMS=%.2f grainChroma=%.2f/%.2f grainSource=%@ wbCast=%+.1fm camCCT=%@ frame=%@ daylightFit=%@",
                       room, tone.blackOffset, exp2(captureLuma.exposureEV),
                       roomExposure.seatGain, roomExposure.appliedEV, anchor, source, roomMaterial.map { String(format: "%.1f", 255 * $0.tail.y) } ?? "none",
                       255 * (tone.value.destination.y - tone.value.source.y), grainCalibration.rms, grainCalibration.appliedRMS,
                       grainCalibration.chromaRMS.x, grainCalibration.chromaRMS.y, grainCalibration.source,
-                      cameraLight.residual, cctText, toneOpening.reason)
+                      cameraLight.residual, cctText, toneOpening.reason, String(describing: tone.value.daylight))
     }
 
     func refitLens() {
@@ -1339,6 +1348,9 @@ final class Stage {
         readPersonBank(dir: dir, json: json)
         dirs += sunDirs + extras.map { $0.dir } + sx.moreDirs
         readStates(json)
+        // Legacy rooms store the window in the first pass. Resolve once so a
+        // recipe change cannot flip the stage in the middle of a call.
+        authoredKeyX = sx.authoredDayKey(mean: mean) ?? Double(dirs[0].x)
         if sx.driven {
             surfaceMeter = RoomSurfaceMeter(directory: URL(fileURLWithPath: dir), geometry: geometry,
                 cameraHeight: metadata["cam_z"] as? Double, fixtures: sx.fixtures, cameraOnly: sx.noPerson, plates: bg)
@@ -2115,8 +2127,10 @@ final class Stage {
                 }
                 nextToneTime = time + 5
             }
-            if toneOpening.validFrame { tone.step(captureInterval) }
         }
+        if toneOpening.validFrame { tone.step(captureInterval, daylight: sx.daylightShare) }
+        let fitDaylight = tone.needsDaylight && toneOpening.validFrame && sx.driven
+            && sx.daylightShare > 0 && roomMatch.exposureFace != nil && tonePlate != nil
         let local = camMatch && matchLocal ? localWant : 0, sat = camMatch && matchSat ? satWant : CGFloat(captureResponse.saturation)
         let nextLocal: CGFloat, nextSat: CGFloat
         if toneOpening.validFrame {
@@ -2129,7 +2143,7 @@ final class Stage {
             nextSat = abs(sat - satNow) < 0.002 ? sat : satNow
         }
         let willUseRoomFinish = sparseOutputAvailable && glare == nil && exposure != nil && nextLocal == 0 && nextSat == 1 && finish && cameraEdges
-        let canCacheGraded = !castsShadow && !willUseRoomFinish && !camMatch && heldBase != nil && glare == nil && replayProbe == nil && fgEmpty
+        let canCacheGraded = !fitDaylight && !castsShadow && !willUseRoomFinish && !camMatch && heldBase != nil && glare == nil && replayProbe == nil && fgEmpty
         let gradedKey = heldBase.map {
             GradedRoomKey(base: ObjectIdentifier($0), balance: balance, camOn: camOn, camCurve: camCurve,
                           knee: knee, white: white, whitePoint: roomWhitePoint, finish: finish,
@@ -2162,6 +2176,12 @@ final class Stage {
             } else {
                 replayProbe?("optics", B)
             }
+            // Meter what the camera sees, including the room view transform
+            // and current framing. A missing wall survey must not veto this fit.
+            if fitDaylight {
+                tone.observeDaylight(camera: RoomTone.Daylight(image: frame.cropped(to: ext)),
+                                     room: RoomTone.Daylight(image: B.cropped(to: ext)))
+            }
             if tonePlate != nil {
                 B = tone.apply(B)
                 if !fgEmpty { F = tone.apply(F) }
@@ -2187,7 +2207,7 @@ final class Stage {
         }
         if finish {
             let protectToe = !roomView.usesCameraCurve || tone.value.source != .zero
-            // Measure grain on the unscaled, unclamped 720p camera frame so border
+            // Measure grain on the unscaled, unclamped camera frame so border
             // smearing and manual zoom scaling never attenuate or bias noise estimates.
             B = grainCalibration.apply(to:B,camera:frame.cropped(to:ext),people:people.cropped(to:ext),frame:calls,vignette:camOn ? 0 : 0.14,
                                      protectToe: protectToe,
@@ -3257,11 +3277,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                         guard let self else { return }
                         if readers == true {
                             self.roomOrientation.lock()
-                            if let st = self.stage, let mirrored = self.roomOrientation.mirrored,
-                               st.mirror != (mirrored && st.permitsMirror) {
-                                st.mirror = mirrored && st.permitsMirror
-                                st.sx.reflectDirection()
-                            }
+                            self.stage?.applyOrientation(self.roomOrientation)
                         }
                         self.virtualReaders = readers
                         self.updateCaptureDemand()
@@ -3626,10 +3642,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 }
             }
             st.lastCaptureTime = pts
-            if let mirrored = roomOrientation.mirrored, st.mirror != (mirrored && st.permitsMirror) {
-                st.mirror = mirrored && st.permitsMirror
-                st.sx.reflectDirection()
-            }
+            st.applyOrientation(roomOrientation)
             if pts >= st.nextMetadataTime {
                 let first = !st.nextMetadataTime.isFinite
                 st.nextMetadataTime = pts+0.5

@@ -11,6 +11,38 @@ final class RoomToneTests: XCTestCase {
             + Array(repeating: mid, count: 960) + Array(repeating: white, count: 20))!
     }
 
+    func testDaylightFitUsesBothTailsAndFollowsTheRoomRecipe() throws {
+        func field(_ black: Float, _ low: Float, _ high: Float, _ chroma: Float) throws -> RoomTone.Daylight {
+            var pixels = [SIMD3<Float>]()
+            for i in 0..<1000 {
+                if i < 20 { pixels.append(SIMD3(repeating: black)) }
+                else if i < 100 { pixels.append(SIMD3(repeating: low)) }
+                else if i < 400 { pixels.append(SIMD3(0.4 + chroma, 0.4, 0.4)) }
+                else if i < 900 { pixels.append(SIMD3(0.72, 0.70, 0.68)) }
+                else { pixels.append(SIMD3(repeating: high)) }
+            }
+            return try XCTUnwrap(RoomTone.Daylight(rgb: pixels))
+        }
+        let room = try field(0.01, 0.08, 0.90, 0.2)
+        let camera = try field(0.07, 0.19, 0.81, 0.1)
+        XCTAssertEqual(camera.correction(for: camera), .zero)
+        let blackShirt = try field(0.005, 0.19, 0.81, 0.1)
+        XCTAssertEqual(blackShirt.correction(for: room).x, 0)
+        var tone = RoomTone()
+        tone.observeDaylight(camera: camera, room: room)
+        tone.step(5)
+        let fit = tone.value.daylight
+        XCTAssertGreaterThan(fit.x, 0)
+        XCTAssertGreaterThan(fit.y, 0)
+        XCTAssertGreaterThan(fit.z, 0)
+        XCTAssertEqual(fit.w, 0)
+        tone.observeDaylight(camera: room, room: room)
+        tone.step(5)
+        XCTAssertEqual(tone.value.daylight, fit)
+        tone.step(5, daylight: 0)
+        XCTAssertEqual(tone.value.daylight, .zero)
+    }
+
     private func patch(_ low: Float, _ black: Float, _ high: Float) throws -> DarkMaterial {
         // With 1001 samples these ranks are the 2nd, 11th and 51st values.
         let levels = [low, low] + Array(repeating: black, count: 9)
