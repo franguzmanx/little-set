@@ -1,8 +1,6 @@
 // The menu bar and the menu bar extra of the product window (ported from the Commands in experiments/app-ui/shell/Room.swift).
 // Standard menus: App, File, Edit, View, Camera, Room, Window, Help. Title-style capitalisation; an ellipsis only where more input
 // follows; a checkmark on the current camera and room; items not ready yet are disabled, not hidden. Shortcuts: ⌘, Settings,
-// ⌘W Close Window, ⌃⌘F Enter Full Screen, ⌥⌘T Hide Controls, ⌥⌘O Turn Room Off. No bare-letter shortcuts here: the bench keys
-// (space, V, K, L, R, ...) stay in the key monitor in main.swift and act on the main window only. The menu bar extra has no shortcuts.
 // BENCH=1 keeps the old development menus (Cameras.swift, Clips.swift).
 import AppKit
 
@@ -57,6 +55,7 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
         top(app, in: bar)
 
         let file = NSMenu(title: L10n.t("menu.file"))
+        file.addItem(item(L10n.t("ui.newRoom"), #selector(newRoom), "n", target: self))
         file.addItem(item(L10n.t("menu.close_window"), #selector(NSWindow.performClose(_:)), "w"))
         top(file, in: bar)
 
@@ -68,6 +67,7 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
         top(edit, in: bar)
 
         let view = NSMenu(title: L10n.t("menu.view"))
+        view.addItem(item(L10n.t("ui.show_rooms"), #selector(toggleShelf), "r", target: self))
         view.addItem(item(L10n.t("menu.hide_controls"), #selector(toggleControls), "t", [.command, .option], target: self))
         view.addItem(.separator())
         view.addItem(item(L10n.t("menu.zoom_in"), #selector(zoomIn), "+", target: self))
@@ -90,6 +90,7 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
         NSApp.windowsMenu = window; top(window, in: bar)
 
         let help = NSMenu(title: L10n.t("menu.help"))                  // the system adds its search field
+        help.addItem(item(L10n.t("calls.guide"), #selector(showGuide), target: self))
         help.addItem(item(L10n.f("menu.app_help", appDisplayName), #selector(openHelp), "?", target: self))
         help.addItem(item(L10n.t("menu.send_feedback"), #selector(openFeedback), target: self))
         NSApp.helpMenu = help; top(help, in: bar)
@@ -104,10 +105,15 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
         if menu === cameraMenu { addCameras(to: menu) }
         else if menu === roomMenu {
             menu.addItem(item(L10n.t(model.on ? "menu.turn_room_off" : "menu.turn_room_on"), #selector(toggleOn), "o", [.command, .option], target: self))
-            addPictureCommands(to: menu)
+            if model.room?.isUserOwned == true {
+                menu.addItem(item(L10n.t("maker.rename"), #selector(rename), target: self))
+                menu.addItem(item(L10n.t("ui.copy"), #selector(copyRoom), target: self))
+                menu.addItem(item(L10n.t("maker.delete"), #selector(deleteRoom), target: self))
+            }
             menu.addItem(.separator())
             addRooms(to: menu)
         } else if menu === statusMenu {
+            menu.addItem(item(L10n.f("menu.open_app", appDisplayName), #selector(openMain), target: self))
             menu.addItem(item(L10n.t(model.on ? "menu.turn_room_off" : "menu.turn_room_on"), #selector(toggleOn), target: self))
             addPictureCommands(to: menu)
             menu.addItem(.separator())
@@ -120,7 +126,6 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
                 menu.addItem(item(L10n.t("menu.stop_recording_clip"), #selector(stopClip), target: self))
             }
             menu.addItem(.separator())
-            menu.addItem(item(L10n.f("menu.open_app", appDisplayName), #selector(openMain), target: self))
             if MainActor.assumeIsolated({ AppUpdater.shared.available }) {
                 menu.addItem(item(L10n.t("menu.check_updates"), #selector(checkForUpdates), target: self))
             }
@@ -161,7 +166,9 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
 
     func validateMenuItem(_ it: NSMenuItem) -> Bool {
-        if it.action == #selector(toggleControls) { it.title = L10n.t(model.controlsVisible && !model.idle ? "menu.hide_controls" : "menu.show_controls") }
+        if it.action == #selector(newRoom) { return model.canCreate && delegate?.window?.attachedSheet == nil }
+        if it.action == #selector(toggleShelf) { it.title = L10n.t(model.ui.stripOpen ? "ui.hide_rooms" : "ui.show_rooms") }
+        if it.action == #selector(toggleControls) { it.title = L10n.t(model.controlsVisible ? "menu.hide_controls" : "menu.show_controls") }
         if it.action == #selector(zoomIn) { return !model.engineCamera.isEmpty && model.zoom < ManualZoom.range.upperBound }
         if it.action == #selector(zoomOut) { return !model.engineCamera.isEmpty && model.zoom > ManualZoom.range.lowerBound }
         if it.action == #selector(resetZoom) { return !model.engineCamera.isEmpty }
@@ -183,12 +190,23 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
     @objc private func openSettings() { SettingsWindow.show(model: model) }
     @objc private func openMain() { delegate?.window?.makeKeyAndOrderFront(nil); NSApp.activate() }
-    @objc private func toggleControls() {                // faded for a resting pointer: show them; else the owner's own choice
-        if model.controlsVisible && model.idle { model.showControlsNow() } else { model.controlsVisible.toggle() }
+    @objc private func toggleControls() {
+        model.controlsVisible.toggle()
+        if model.controlsVisible { model.showControlsNow() } else { model.closeStrip() }
+    }
+    @objc private func toggleShelf() { openMain(); model.togglePill() }
+    @objc private func newRoom() { openMain(); model.openComposer(.create) }
+    @objc private func rename() { openMain(); model.beginRename(model.room) }
+    @objc private func copyRoom() { if let room = model.room { openMain(); model.openComposer(.edit(room)) } }
+    @objc private func deleteRoom() { openMain(); model.deleteTarget = model.room }
+    @objc private func showGuide() {
+        openMain()
+        model.controlsVisible = true
+        model.idle = false
+        model.showsGuide = true
     }
     @objc private func toggleOn() { model.toggle() }
     @objc private func togglePeople() { model.hidePeopleBehind.toggle() }
-    @objc private func recalibrate() { model.recalibrate() }
     @objc private func openHelp() { if let url = URL(string: L10n.t("help.url")) { NSWorkspace.shared.open(url) } }
     @objc private func openFeedback() { MainActor.assumeIsolated { FeedbackWindow.show(model: model) } }
     @objc private func stopClip() { if ClipUI.shared.recording { model.recordClip?() } }

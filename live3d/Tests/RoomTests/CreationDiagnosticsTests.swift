@@ -327,30 +327,18 @@ final class CreationDiagnosticsTests: XCTestCase {
                     XCTAssertTrue(window.contains(r), "\(layout) \(panel) leaves the window at \(Int(width)) pt")
                     XCTAssertGreaterThan(r.width, 150, "\(layout) \(panel) too narrow at \(Int(width)) pt")
                 }
-                // Clear of `···` and the update pill at the top right.
-                XCTAssertGreaterThanOrEqual(layout.frame(.rooms, in: size).minY, size.height * 0.70 > CreationLayout.topClearance ? CreationLayout.topClearance : 0)
             }
         }
     }
 
-    func testComposerGivesSeveralLinesAtTheDefaultWindow() {
-        let size = CGSize(width: 880, height: 495)
-        for layout in CreationLayout.allCases {
-            XCTAssertGreaterThanOrEqual(layout.frame(.composer, in: size).height, 130, "\(layout) composer too short for 3 lines")
+    func testRoomShelfPreservesWholePictureAtDefaultAndCompactWidths() {
+        for width in [608.0, 880, 960, 1280, 1920] {
+            let folded = CGSize(width: width, height: width * 9 / 16)
+            let expanded = CGSize(width: width, height: folded.height + ViewerLayout.shelfHeight)
+            XCTAssertEqual(ViewerLayout.picture(in: expanded, expanded: true), folded)
+            XCTAssertEqual(ViewerLayout.picture(in: folded, expanded: false), folded)
         }
-        for width in [640.0, 880, 1280, 1920, 2560] {
-            let window = CGSize(width: width, height: width * 9 / 16)
-            for layout in CreationLayout.allCases {
-                let panel = layout.frame(.composer, in: window).size
-                let lines = RoomComposer.lines(for: layout, panel: panel)
-                XCTAssertGreaterThanOrEqual(lines, width >= 880 ? 3 : 2, "\(layout) at \(width): only \(lines) lines")
-                XCTAssertLessThanOrEqual(RoomComposer.height(for: layout, panel: panel), panel.height,
-                                         "\(layout) at \(width): the composer grows past its panel, toward the face")
-                XCTAssertLessThanOrEqual(RoomComposer.height(for: layout, panel: panel, photo: true), panel.height,
-                                         "\(layout) at \(width): with a photo the composer grows past its panel")
-            }
-        }
-        XCTAssertEqual(CreationLayout.recommended, .side)
-        XCTAssertGreaterThan(RoomListPanel.tileSize(for: .side, panel: CreationLayout.side.frame(.rooms, in: size).size).width, 180)
+        XCTAssertEqual(RoomShelf.tileWidth(608), 172)
+        XCTAssertEqual(RoomShelf.tileWidth(960) * 6 + 5 * 12 + 40, 960, accuracy: 0.01)
     }
 }

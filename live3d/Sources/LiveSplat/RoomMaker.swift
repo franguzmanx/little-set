@@ -670,12 +670,14 @@ struct PendingRoomCreation: Codable {
         if let pending { finish(pending.id, charge: false) }
     }
 
-    func reserve(capture: Bool = false) throws -> PendingRoomCreation {
+    func reserve(capture: Bool = false, remote: Bool = false) throws -> PendingRoomCreation {
         guard pending == nil else { throw RoomMakerError.generationFailed("") }
-        guard ledger.remaining > 0 else { throw RoomMakerError.noCreditsRemaining }
+        // Remote jobs reserve against the account on the server, including purchased packs.
+        let amount = remote ? 0 : 1
+        guard ledger.remaining >= amount else { throw RoomMakerError.noCreditsRemaining }
         let id = UUID()
-        let record = PendingRoomCreation(id: id, startedAt: Date(), reservedCredit: 1, tempPhoto: capture ? photo(for: id) : nil)
-        ledger.remaining -= 1
+        let record = PendingRoomCreation(id: id, startedAt: Date(), reservedCredit: amount, tempPhoto: capture ? photo(for: id) : nil)
+        ledger.remaining -= amount
         ledger.pending = record
         persist()
         return record

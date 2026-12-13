@@ -1,0 +1,387 @@
+import AppKit
+import SwiftUI
+import AVFoundation
+
+enum ViewerLayout {
+    static let shelfHeight: CGFloat = 176
+
+    static func picture(in size: CGSize, expanded: Bool) -> CGSize {
+        let available = max(0, size.height - (expanded ? shelfHeight : 0))
+        let width = min(size.width, available * 16 / 9)
+        return CGSize(width: width, height: width * 9 / 16)
+    }
+
+    static func expanded(_ frame: NSRect, visible: NSRect) -> NSRect {
+        let growth = min(shelfHeight, max(0, frame.minY - visible.minY))
+        var result = frame
+        result.origin.y -= growth
+        result.size.height += growth
+        return result
+    }
+}
+
+struct CameraSurface: NSViewRepresentable {
+    let picture: NSView
+    func makeNSView(context: Context) -> NSView { picture }
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
+func configureViewer(_ window: NSWindow, model: AppUIModel, width: CGFloat) {
+    window.toolbarStyle = .unified
+    window.contentAspectRatio = .zero
+    window.contentMinSize = NSSize(width: 608, height: 342)
+    let height = width * 9 / 16 + (model.ui.stripOpen ? ViewerLayout.shelfHeight : 0)
+    let limit = UIShot.active ? height : (window.screen?.visibleFrame.height ?? height)
+    window.setContentSize(NSSize(width: width, height: min(height, limit)))
+    model.viewer = window
+}
+
+extension AppUIModel {
+    func resizeViewer(expanded: Bool) {
+        guard let window = viewer, !window.styleMask.contains(.fullScreen) else { return }
+        let frame = window.frame
+        if expanded {
+            let bounds = UIShot.active ? frame.insetBy(dx: -200, dy: -200) : window.screen?.visibleFrame ?? frame
+            foldedFrame = frame
+            window.setFrame(ViewerLayout.expanded(frame, visible: bounds), display: true)
+            expandedFrame = window.frame
+        } else {
+            defer { expandedFrame = nil; foldedFrame = nil }
+            if let foldedFrame, let expandedFrame {
+                guard frame.size == expandedFrame.size else { return }
+                var restored = frame
+                restored.size.height = foldedFrame.height
+                restored.origin.y = frame.maxY - restored.height
+                window.setFrame(restored, display: true)
+            } else {
+                // The first launch can start with the shelf already open.
+                let height = max(window.contentMinSize.height, frame.width * 9 / 16)
+                guard height < frame.height else { return }
+                window.setFrame(NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height), display: true)
+            }
+        }
+    }
+
+    var canCreate: Bool { credits.pending == nil && remotePreview == nil && !remotePreviewBusy }
+
+    func beginRename(_ room: RoomInfo?) {
+        guard let room, room.isUserOwned else { return }
+        proposedName = room.name
+        renameTarget = room
+    }
+}
+
+struct Viewer<Picture: View>: View {
+    @Environment(AppUIModel.self) private var model
+    @ViewBuilder var picture: () -> Picture
+
+    var body: some View {
+        let _ = LanguageStore.shared.revision
+        @Bindable var model = model
+        GeometryReader { space in
+            let size = ViewerLayout.picture(in: space.size, expanded: model.ui.stripOpen)
+            VStack(spacing: 0) {
+                ZStack {
+                    picture()
+                    if model.cameraAccess != .authorized, let room = model.room {
+                        EmptyRoom(room: room)
+                    }
+                    PictureDrag()
+                    FocusPullSheet()
+                }
+                .frame(width: size.width, height: size.height)
+                .clipped()
+                .overlay(alignment: .bottom) { bottom(size: size) }
+                .overlay(alignment: .top) { notices }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.black)
+                if model.ui.stripOpen { RoomShelf(width: space.size.width) }
+            }
+        }
+        .ignoresSafeArea()
+        .toolbar {
+            if model.creationStatus != .idle && model.composer == nil && model.variantPicker == nil {
+                ToolbarItem(placement: .automatic) { CreationButton() }
+            }
+            ToolbarSpacer(.flexible, placement: .automatic)
+            if model.callCameraLive || model.showsGuide ||
+                (model.controlsVisible && model.cameraAccess == .authorized && model.callCamera != .notIncluded) {
+                ToolbarItem(placement: .primaryAction) { CallsButton() }
+                ToolbarSpacer(.fixed)
+            }
+            if model.controlsVisible && model.cameraAccess == .authorized {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(L10n.t("ui.camera"), systemImage: "video") { model.showsCamera.toggle() }
+                        .popover(isPresented: $model.showsCamera, arrowEdge: .bottom) { CameraOptions() }
+                }
+            }
+        }
+        .onChange(of: model.ui.stripOpen) { _, expanded in model.resizeViewer(expanded: expanded) }
+        .sheet(isPresented: $model.showsCallsSheet) { CallsSheet() }
+        .sheet(isPresented: Binding(get: { model.composer != nil || model.remotePreview != nil || model.showBuyRooms ||
+            model.creationNotice != nil }, set: { if !$0 { _ = model.escapeKey() } })) {
+            RoomSheet()
+        }
+        .alert(L10n.t("maker.name"), isPresented: Binding(get: { model.renameTarget != nil }, set: { if !$0 { model.renameTarget = nil } }),
+               presenting: model.renameTarget) { room in
+            TextField(L10n.t("maker.name"), text: $model.proposedName)
+            Button(L10n.t("maker.cancel"), role: .cancel) {}
+            Button(L10n.t("maker.save")) { model.renameRoom(room, to: model.proposedName) }
+                .disabled(model.proposedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .alert(L10n.f("maker.confirmDelete", model.deleteTarget?.name ?? ""),
+               isPresented: Binding(get: { model.deleteTarget != nil }, set: { if !$0 { model.deleteTarget = nil } }),
+               presenting: model.deleteTarget) { room in
+            Button(L10n.t("maker.cancel"), role: .cancel) {}
+            Button(L10n.t("maker.remove"), role: .destructive) { model.confirmDelete(room) }
+        }
+    }
+
+    @ViewBuilder private func bottom(size: CGSize) -> some View {
+        if model.cameraAccess == .notDetermined {
+            Button(L10n.t("ui.previewCamera"), systemImage: "video") {
+                model.requestCamera?()
+                model.requestCamera = nil
+            }
+            .buttonStyle(.glass).controlSize(.extraLarge).padding(.bottom, 20)
+        } else if model.variantPicker != nil {
+            let layout = model.creationLayout
+            let panel = layout.frame(.picker, in: size)
+            VStack(spacing: CreationLayout.pickerGap) {
+                VariantPickerCard(panel: panel.size)
+                RoomControl(compact: true)
+            }
+            .padding(.bottom, 14)
+        } else if model.controlsVisible && !model.ui.stripOpen {
+            RoomControl().padding(.bottom, 20)
+        }
+    }
+
+    private var notices: some View {
+        VStack(spacing: 8) {
+            RecordingPill(compact: model.notice != nil)
+            if model.cameraAccess == .denied || model.cameraAccess == .restricted {
+                CameraAccessNotice()
+            } else if let n = model.notice {
+                Label(n.text, systemImage: n.symbol)
+                    .font(.callout.weight(.medium)).lineLimit(2)
+                    .padding(.horizontal, 16).padding(.vertical, 9)
+                    .glassEffect(.regular).allowsHitTesting(false)
+            }
+            SystemEffectsNotice()
+            if model.controlsVisible && !model.idle { UpdateAvailablePill() }
+        }
+        .padding(.horizontal, 24).padding(.top, 60)
+    }
+}
+
+private struct EmptyRoom: View {
+    let room: RoomInfo
+    @State private var image: NSImage?
+    var body: some View {
+        Color.black.overlay {
+            if let image { Image(nsImage: image).resizable().scaledToFit() }
+        }
+        .task(id: room.id) { image = RoomCatalog.picture(for: room, thumbnail: false) }
+    }
+}
+
+private struct RoomControl: View {
+    @Environment(AppUIModel.self) private var model
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            arrow(-1)
+            Button { model.togglePill() } label: {
+                HStack(spacing: 9) {
+                    if !model.on {
+                        Image(systemName: "rectangle.slash")
+                        Text(L10n.t("ui.room_off"))
+                    } else {
+                        if let image = model.roomPictures[model.roomID] {
+                            Image(nsImage: image).resizable().scaledToFill()
+                                .frame(width: 40, height: compact ? 22 : 28).clipShape(.rect(cornerRadius: 7))
+                        }
+                        Text(model.room?.displayTitle ?? L10n.t("ui.rooms")).lineLimit(1).frame(maxWidth: 200)
+                    }
+                    Image(systemName: "chevron.up").font(.caption.bold()).foregroundStyle(.secondary)
+                }
+                .font(.headline)
+            }
+            .help(L10n.t("ui.show_rooms"))
+            arrow(1)
+        }
+        .buttonStyle(.plain).padding(.horizontal, 4)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(height: compact ? 32 : 48)
+        .glassEffect(.regular)
+    }
+
+    private func arrow(_ delta: Int) -> some View {
+        Button { model.stepRoom(delta) } label: {
+            Label(L10n.t(delta < 0 ? "ui.previous_room" : "ui.next_room"),
+                  systemImage: delta < 0 ? "chevron.left" : "chevron.right")
+                .labelStyle(.iconOnly).frame(width: 40, height: compact ? 32 : 44).contentShape(.rect)
+        }
+        .disabled(model.filteredRooms.isEmpty || (model.filteredRooms.count == 1 && model.filteredRooms.first?.id == model.roomID))
+    }
+}
+
+extension RoomInfo {
+    var displayTitle: String { isUserOwned ? name : localizedName.capitalized }
+}
+
+struct RoomShelf: View {
+    @Environment(AppUIModel.self) private var model
+    let width: CGFloat
+
+    nonisolated static func tileWidth(_ width: CGFloat) -> CGFloat { width < 900 ? 172 : (width - 100) / 6 }
+
+    var body: some View {
+        @Bindable var model = model
+        let rooms = model.filteredRooms
+        VStack(spacing: 13) {
+            HStack(spacing: 12) {
+                Picker(L10n.t("ui.rooms"), selection: $model.roomsFilter) {
+                    Text(L10n.t("ui.included")).tag(AppUIModel.RoomsFilter.included)
+                    Text(L10n.t("ui.yours")).tag(AppUIModel.RoomsFilter.yours)
+                }.labelsHidden().pickerStyle(.segmented).frame(minWidth: 152).fixedSize()
+                Spacer(minLength: 0)
+                if model.roomsFilter == .yours {
+                    Menu(model.balanceLabel) {
+                        Button(L10n.t("ui.buyMore")) { model.openBuyRooms() }
+                    }.fixedSize().task { await model.refreshRemoteBalance() }
+                }
+                Button(L10n.t("ui.newRoom"), systemImage: "plus") { model.openComposer(.create) }
+                    .disabled(!model.canCreate)
+                Button(L10n.t("ui.hide_rooms"), systemImage: "chevron.down") { model.closeStrip() }
+                    .labelStyle(.iconOnly).buttonBorderShape(.circle).controlSize(.large)
+            }.padding(.horizontal, 20)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 12) {
+                        ForEach(rooms) { room in
+                            RoomTile(room: room, width: Self.tileWidth(width)).id(room.id)
+                        }
+                    }.padding(.horizontal, 20).padding(.vertical, 5)
+                }
+                .scrollIndicators(.hidden)
+                .overlay {
+                    if rooms.isEmpty { Text(L10n.t("ui.your_rooms_empty")).foregroundStyle(.secondary) }
+                }
+                .task {
+                    // Wait for the native scroll view to establish its document bounds.
+                    await Task.yield()
+                    if !Task.isCancelled { proxy.scrollTo(model.roomID, anchor: .center) }
+                }
+                .onChange(of: width) { _, _ in proxy.scrollTo(model.ui.focusedRoom ?? model.roomID) }
+                .onChange(of: model.ui.focusedRoom ?? model.roomID) { _, id in proxy.scrollTo(id) }
+                .onChange(of: rooms.map(\.id)) { _, ids in
+                    if let id = ids.contains(model.roomID) ? model.roomID : ids.first { proxy.scrollTo(id) }
+                }
+            }
+        }
+        .frame(height: ViewerLayout.shelfHeight)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct RoomTile: View {
+    @Environment(AppUIModel.self) private var model
+    let room: RoomInfo
+    let width: CGFloat
+
+    var body: some View {
+        let current = model.on && model.roomID == room.id
+        let focused = model.ui.focusedRoom == room.id
+        Button { model.selectRoom(room.id) } label: {
+            VStack(spacing: 7) {
+                Group {
+                    if let picture = model.roomPictures[room.id] {
+                        Image(nsImage: picture).resizable().scaledToFill()
+                    } else { Color.secondary.opacity(0.2).overlay { Image(systemName: room.symbol) } }
+                }
+                .frame(width: width, height: 80).clipShape(.rect(cornerRadius: 10))
+                .overlay {
+                    if current || focused || model.ui.highlighted == room.id {
+                        RoundedRectangle(cornerRadius: 13)
+                            .stroke(current || focused ? Color.accentColor : .secondary,
+                                    style: StrokeStyle(lineWidth: current ? 3 : 2, dash: focused && !current ? [5] : []))
+                            .padding(-3)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if current {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 18, weight: .medium))
+                            .symbolRenderingMode(.palette).foregroundStyle(.white, Color.accentColor).padding(6)
+                    }
+                }
+                .overlay { if model.loadingRoomID == room.id { ProgressView().controlSize(.small) } }
+                Text(room.displayTitle).font(.callout).fontWeight(current ? .semibold : .regular)
+                    .lineLimit(1).frame(width: width)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(room.displayTitle)
+        .accessibilityAddTraits(current ? .isSelected : [])
+        .help(room.displayTitle)
+        .onHover { model.hoverTile($0 ? room.id : nil) }
+        .contextMenu { if room.isUserOwned { actions } }
+        .overlay(alignment: .topTrailing) {
+            if room.isUserOwned {
+                Menu { actions } label: {
+                    Image(systemName: "ellipsis.circle.fill").font(.system(size: 19))
+                        .symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.65))
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel(L10n.t("ui.more")).padding(6)
+            }
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button(L10n.t("maker.rename")) { model.beginRename(room) }
+        Button(L10n.t("ui.copy")) { model.openComposer(.edit(room)) }.disabled(!model.canCreate)
+        Button(L10n.t("maker.delete"), role: .destructive) { model.deleteTarget = room }
+    }
+}
+
+private struct CameraOptions: View {
+    @Environment(AppUIModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        VStack(alignment: .leading, spacing: 14) {
+            Picker(L10n.t("ui.camera"), selection: Binding(get: { model.current }, set: model.pick)) {
+                if model.current.isEmpty { Text(L10n.t("ui.no_camera")).tag("") }
+                ForEach(model.cameras) { camera in Text(camera.name).tag(camera.id) }
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 7) {
+                Text(L10n.t("ui.people")).font(.headline)
+                Picker(L10n.t("ui.people"), selection: $model.hidePeopleBehind) {
+                    Text(L10n.t("ui.only_me")).tag(true)
+                    Text(L10n.t("ui.everyone")).tag(false)
+                }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
+            }
+            VStack(spacing: 4) {
+                HStack {
+                    Text(L10n.t("ui.zoom")).font(.headline)
+                    Spacer()
+                    Text(model.zoom.formatted(.number.precision(.fractionLength(0...2))) + "×").foregroundStyle(.secondary)
+                }
+                Slider(value: Binding(get: { model.zoom }, set: model.setZoom), in: ManualZoom.range)
+                    .accessibilityLabel(L10n.t("ui.zoom")).disabled(model.engineCamera.isEmpty)
+            }
+            Divider()
+            HStack {
+                Text(L10n.t("settings.mirror_preview"))
+                Spacer()
+                Toggle(L10n.t("settings.mirror_preview"), isOn: $model.mirrorPreview)
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            Text(L10n.t("settings.mirror_preview_help")).font(.callout).foregroundStyle(.secondary).padding(.top, -10)
+        }.padding(18).frame(width: 292)
+    }
+}

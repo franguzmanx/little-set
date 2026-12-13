@@ -1,8 +1,4 @@
-// The product window: the live picture fills the window under a hidden title bar, and the picture is the interface. At rest only the
-// room's name floats at the bottom in a Liquid Glass capsule; the room strip, the arrows, the `···` menu and the live badge are in
-// RoomsUI.swift. Notices sit in a capsule at the top. Settings (ShellSettings.swift), the menus and the menu bar extra
-// (ShellMenus.swift) use the same model.
-//
+// The product window hosts the camera layer and the room shelf in one SwiftUI hierarchy.
 // BENCH=1 (or a set without a 3D stage) keeps the development window as it was: status line, calibration map, key hints in the title.
 // SHOT=<png> is the capture mode at the end of this file: no camera, a generated person, one picture of the window, exit.
 // UI_SHOT=<png> is the off-screen interface capture (ShellShot.swift): a still picture, no engine, nothing on screen.
@@ -77,32 +73,29 @@ extension Engine: RoomSwitching {}
     var on = true
     var notice: Notice? = nil
     var controlsVisible = true                // View > Hide Controls: the owner's choice
-    var idle = false                          // the pointer has rested (or left the window): the controls fade until it moves
+    var idle = false                          // the pointer has rested (or left the window): the update prompt hides until it moves
     var cameraAccess: AVAuthorizationStatus = .notDetermined
     var callCamera: VirtualCam.Setup = .notInstalled          // Settings: what the camera extension reports
-    var callCameraLive = false {
-        didSet {
-            guard callCameraLive != oldValue else { return }
-            if callCameraLive { liveAppName = LiveBadge.currentAppName() }
-        }
-    }
-    var liveAppName: String?                                  // "Live in <app>": a known call app, or nil for "Live"
-    /// The rooms interface: room list, hover ring, menu (RoomsUI.swift).
+    var callCameraLive = false
+    var showsCamera = false
+    var showsGuide = false
+    var showsResult = false
+    var showsCallsSheet = false
+    var renameTarget: RoomInfo?
+    var deleteTarget: RoomInfo?
+    var proposedName = ""
+    @ObservationIgnored weak var viewer: NSWindow?
+    @ObservationIgnored var requestCamera: (() -> Void)?
+    @ObservationIgnored var foldedFrame: NSRect?
+    @ObservationIgnored var expandedFrame: NSRect?
     private(set) var ui: RoomsUIState
     /// The room the engine shows now. Hover never changes it; only a kept choice does.
     private(set) var shownRoomID: String
     /// The room change's focus pull is under way (RoomsUI.swift FocusPull).
     private(set) var focusPulling = false
     @ObservationIgnored private var pendingLoad: RoomInfo?
-    var callCameraUsedOnce = false
-    var callHintDismissed = false
     var openAtLoginEnabled = false
-    var loginOfferDismissed = false
-    var staleCallApps: [String] = []                          // running browsers/call apps launched before camera activated
-    var staleHintDismissed = false
-    static let callHintDismissedKey = "callCameraHintDismissed"
-    static let staleHintDismissedAtKey = "staleCallAppsDismissedAt"
-    static let loginOfferDismissedKey = "loginOfferDismissed"
+    var staleCallApps: [String] = []
     static let mirrorPreviewKey = "mirrorPreview"
     @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
     var showInMenuBar: Bool { didSet { defaults.set(showInMenuBar, forKey: "showInMenuBar"); onMenuBarChange?(showInMenuBar) } }
@@ -171,12 +164,21 @@ extension Engine: RoomSwitching {}
         }
         var canReroll: Bool { previewsUsed < maxPreviews }
     }
-    enum RoomsFilter: String, Equatable { case all, yours }
-    var roomsFilter: RoomsFilter = .all
+    enum RoomsFilter: String, Equatable { case included, yours }
+    var roomsFilter: RoomsFilter = .included {
+        didSet { if oldValue != roomsFilter { ui.resetFocus() } }
+    }
+    var filteredRooms: [RoomInfo] {
+        rooms.filter { $0.available && $0.isUserOwned == (roomsFilter == .yours) }
+    }
+    var balanceLabel: String {
+        if maker is RemoteRoomMaker && remoteRoomsRemaining == nil { return L10n.t("rooms.buy.title") }
+        let count = displayedRoomsRemaining
+        return count == 1 ? L10n.t("maker.roomsLeftOne") : L10n.f("maker.roomsLeft", count)
+    }
     var remoteRoomsRemaining: Int? = nil
     var remotePacks: [RemoteRoomPackOption] = []
     var remotePreview: RemotePreviewUIState? = nil
-    var remotePreviewConfirming = false
     var remotePreviewBusy = false
     var remotePreviewEditPrompt = ""
     var showBuyRooms = false
@@ -219,10 +221,10 @@ extension Engine: RoomSwitching {}
             RoomCatalog.picture(for: room).map { (room.id, $0) }
         })
         ui = RoomsUIState(rooms: installedRooms.filter(\.available).map(\.id), committed: startID)
+        roomsFilter = installedRooms.contains { $0.id == startID && $0.isUserOwned } ? .yours : .included
         showInMenuBar = defaults.object(forKey: "showInMenuBar") as? Bool ?? true
         mirrorPreview = defaults.object(forKey: Self.mirrorPreviewKey) as? Bool ?? true
         hidePeopleBehind = defaults.object(forKey: Engine.hideOthersKey) as? Bool ?? true
-        loginOfferDismissed = defaults.bool(forKey: Self.loginOfferDismissedKey)
         if !UIShot.active && Bundle.main.bundleURL.pathExtension == "app" {
             openAtLoginEnabled = SMAppService.mainApp.status == .enabled
         }
@@ -240,16 +242,6 @@ extension Engine: RoomSwitching {}
         guard !UIShot.active else { return }
         let apps = VirtualCam.currentStaleCallApps(defaults: defaults)
         if apps != staleCallApps { staleCallApps = apps }
-        if callCameraLive { let name = LiveBadge.currentAppName(); if name != liveAppName { liveAppName = name } }
-        let activatedAt = defaults.double(forKey: VirtualCam.extensionActivatedAtKey)
-        let dismissedAt = defaults.double(forKey: Self.staleHintDismissedAtKey)
-        staleHintDismissed = apps.isEmpty ? false : (activatedAt > 0 && dismissedAt >= activatedAt)
-    }
-
-    func dismissStaleCallHint() {
-        staleHintDismissed = true
-        let activatedAt = defaults.double(forKey: VirtualCam.extensionActivatedAtKey)
-        if activatedAt > 0 { defaults.set(activatedAt, forKey: Self.staleHintDismissedAtKey) }
     }
 
     func formattedStaleCallApps() -> String {
@@ -273,13 +265,13 @@ extension Engine: RoomSwitching {}
     }
 
     /// Interface capture only (ShellShot.swift): rooms and pictures given by hand, the strip and menu open or closed, the focus pull held.
-    func setForShot(rooms list: [RoomInfo], pictures: [String: NSImage], committed: String, stripOpen: Bool, menuOpen: Bool, pulling: Bool = false) {
+    func setForShot(rooms list: [RoomInfo], pictures: [String: NSImage], committed: String, stripOpen: Bool, pulling: Bool = false) {
         guard UIShot.active else { return }
         focusPulling = pulling
         rooms = list; roomPictures = pictures; roomID = committed; shownRoomID = committed
         ui = RoomsUIState(rooms: list.filter(\.available).map(\.id), committed: committed)
         if stripOpen { ui.togglePill() }
-        if menuOpen { ui.toggleMenu() }
+        roomsFilter = room?.isUserOwned == true ? .yours : .included
     }
 
     func openUserRoomsFolder() {
@@ -291,7 +283,9 @@ extension Engine: RoomSwitching {}
 
     /// The owner chose a room (strip, arrows, keys, Room menu, menu bar extra): load it and remember it.
     func pickRoom(_ room: RoomInfo) {
-        guard !readOnly, roomSwitcher != nil, room.directory != nil else { return }
+        guard room.directory != nil else { return }
+        guard (!readOnly || UIShot.active), roomSwitcher != nil else { return }
+        roomsFilter = room.isUserOwned ? .yours : .included
         if !on { setOn(true) }
         if loadingRoom { pendingLoad = room; return }
         guard room.id != roomID || shownRoomID != roomID else { syncCommitted(); return }
@@ -345,39 +339,35 @@ extension Engine: RoomSwitching {}
     }
 
     // Events from the rooms interface (RoomsUI.swift) and the keys (main.swift).
-    func togglePill() { withAnimation(CreationLayout.panelSpring) { ui.togglePill() } }
-    func toggleMenu() { ui.toggleMenu() }
-    func closeMenu() { ui.closeMenu() }
-    func closeStrip() { withAnimation(CreationLayout.panelSpring) { ui.closeStrip() } }
-    func selectRoom(_ id: String) { perform(withAnimation(CreationLayout.panelSpring) { ui.select(id) }) }
-    func stepRoom(_ delta: Int) { perform(ui.step(delta)) }
-    /// A click on the picture: closes the room list, the menu, a finished-room offer and the composer (its draft is kept).
-    func dismissFloating() {
-        if case .ready = creationStatus { creationStatus = .idle }
-        withAnimation(CreationLayout.panelSpring) {
-            composer = nil
-            ui.dismissAll()
-        }
+    func togglePill() {
+        controlsVisible = true
+        idle = false
+        ui.togglePill()
     }
-    /// The pointer is over a tile (nil: over none). Only the tile's ring follows it: hover never changes the room (L020).
+
+    func closeStrip() { ui.closeStrip() }
+    func selectRoom(_ id: String) { perform(ui.select(id)) }
+    func stepRoom(_ delta: Int) {
+        let ids = filteredRooms.map(\.id)
+        perform(ui.step(delta, within: ids))
+    }
+    func applyFocusedRoom() {
+        if let id = ui.focusedRoom { selectRoom(id) }
+    }
     func hoverTile(_ id: String?) { ui.hover(id) }
-    /// Escape: true when it closed something.
     func escapeKey() -> Bool {
-        if showBuyRooms { withAnimation(CreationLayout.panelSpring) { showBuyRooms = false }; return true }
-        if remotePreviewConfirming { withAnimation(CreationLayout.panelSpring) { remotePreviewConfirming = false }; return true }
-        if remotePreview != nil { withAnimation(CreationLayout.panelSpring) { dismissRemotePreview() }; return true }
-        if composer != nil { withAnimation(CreationLayout.panelSpring) { composer = nil }; return true }
-        if case .ready = creationStatus { creationStatus = .idle; return true }
+        if remotePreviewBusy { return true }
+        if showBuyRooms { dismissBuyRooms(); return true }
+        if remotePreview != nil { dismissRemotePreview(); return true }
+        if composer != nil { dismissComposer(); return true }
         if creationNotice != nil { creationNotice = nil; return true }
-        var handled = false
-        withAnimation(CreationLayout.panelSpring) { handled = ui.escape() }
-        return handled
+        return ui.escape()
     }
 
     func openBuyRooms() {
         syncRemoteRoomsRemaining()
+        refreshBalanceAfterChange()
         withAnimation(CreationLayout.panelSpring) {
-            ui.dismissAll()
             composer = nil
             creationNotice = nil
             showBuyRooms = true
@@ -404,15 +394,17 @@ extension Engine: RoomSwitching {}
     }
 
     /// Close the composer. What was written stays in the draft for the next time.
-    func dismissComposer() { withAnimation(CreationLayout.panelSpring) { composer = nil } }
+    func dismissComposer() {
+        composer = nil
+        creationNotice = nil
+    }
 
     /// keepDraft: reopen with what was written last time for this kind of request (Edit description after a failure).
-    func openComposer(_ mode: Composer, keepDraft: Bool = false) {
-        guard credits.pending == nil else { return }
+    func openComposer(_ mode: Composer, keepDraft: Bool = true) {
+        guard credits.pending == nil, remotePreview == nil, !remotePreviewBusy else { return }
         if case .edit(let room) = mode, !room.isUserOwned { return }
         if !keepDraft || draftMode != mode { draft = RoomDraft() }
         draftMode = mode
-        if case .ready = creationStatus { creationStatus = .idle }
         creationNotice = nil
         creationStatus = .idle
         syncRemoteRoomsRemaining()
@@ -420,7 +412,6 @@ extension Engine: RoomSwitching {}
             Task { @MainActor [weak self] in await self?.refreshRemoteBalance() }
         }
         withAnimation(CreationLayout.panelSpring) {
-            ui.dismissAll()
             composer = mode
         }
     }
@@ -450,7 +441,7 @@ extension Engine: RoomSwitching {}
         case .signIn:
             creationNotice = nil
             guard !readOnly else { return }
-            SettingsWindow.show(model: self)
+            SettingsWindow.show(model: self, account: true)
         }
     }
 
@@ -462,12 +453,13 @@ extension Engine: RoomSwitching {}
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.begin { [weak self] response in
-            if response == .OK, let url = panel.url { self?.draft.photo = .file(url) }
+            if response == .OK, let url = panel.url { self?.creationNotice = nil; self?.draft.photo = .file(url) }
         }
     }
 
     @MainActor func submitRoom(prompt: String, photo: RoomPhotoInput? = nil) {
         guard let mode = composer, credits.pending == nil else { return }
+        creationNotice = nil
         lastRequest = (mode, prompt, photo)
         if maker is ComingSoonRoomMaker {
             reportCreationError(RoomMakerError.comingSoon)
@@ -478,10 +470,10 @@ extension Engine: RoomSwitching {}
             return
         }
         let job: PendingRoomCreation
-        do { job = try credits.reserve(capture: photo?.needsTemporaryFile == true) }
+        do { job = try credits.reserve(capture: photo?.needsTemporaryFile == true, remote: maker is RemoteRoomMaker) }
         catch { reportCreationError(error); return }
-        withAnimation(CreationLayout.panelSpring) { composer = nil }
-        if case .camera = photo { creationStatus = .countdown(3) }
+        if !(maker is RemoteRoomMaker) { composer = nil }
+        if case .camera = photo { composer = nil; creationStatus = .countdown(3) }
         else { creationStatus = .working(editing: mode.editing, stage: nil, fraction: nil) }
         creationTask = Task { @MainActor in
             guard !Task.isCancelled, credits.pending?.id == job.id else { return }
@@ -543,7 +535,7 @@ extension Engine: RoomSwitching {}
                     if let captured = job.tempPhoto { try? FileManager.default.removeItem(at: captured) }
                     credits.finish(job.id, charge: false)
                     let remaining = session.roomsRemaining ?? remoteRoomsRemaining ?? displayedRoomsRemaining
-                    remotePreviewConfirming = false
+                    composer = nil
                     remotePreviewEditPrompt = ""
                     remotePreview = RemotePreviewUIState(
                         sessionId: session.sessionId,
@@ -635,6 +627,7 @@ extension Engine: RoomSwitching {}
         credits.finish(job.id, charge: false)
         syncRemoteRoomsRemaining()
         creationTask = nil
+        refreshBalanceAfterChange()
         creationStatus = .idle
         remotePreview = nil
         closeVariants()
@@ -653,7 +646,13 @@ extension Engine: RoomSwitching {}
         }
     }
 
+    private func refreshBalanceAfterChange() {
+        guard !readOnly, maker is RemoteRoomMaker else { return }
+        Task { @MainActor [weak self] in await self?.refreshRemoteBalance() }
+    }
+
     @MainActor func refreshRemoteBalance() async {
+        guard !readOnly else { return }
         guard let remote = maker as? RemoteRoomMaker else { return }
         if let balance = try? await remote.fetchBalance() {
             remoteRoomsRemaining = balance.roomsRemaining
@@ -684,7 +683,6 @@ extension Engine: RoomSwitching {}
                 session = try await remote.createPreview(prompt: prompt)
             }
             let remaining = session.roomsRemaining ?? remoteRoomsRemaining ?? displayedRoomsRemaining
-            remotePreviewConfirming = false
             remotePreviewEditPrompt = ""
             remotePreview = RemotePreviewUIState(
                 sessionId: session.sessionId,
@@ -713,7 +711,6 @@ extension Engine: RoomSwitching {}
         do {
             let session = try await remote.rerollPreview(sessionId: active.sessionId, prompt: prompt)
             let remaining = session.roomsRemaining ?? active.roomsRemaining
-            remotePreviewConfirming = false
             remotePreview = RemotePreviewUIState(
                 sessionId: session.sessionId,
                 previews: session.previews,
@@ -744,7 +741,6 @@ extension Engine: RoomSwitching {}
                 editPrompt: instruction
             )
             let remaining = session.roomsRemaining ?? active.roomsRemaining
-            remotePreviewConfirming = false
             remotePreviewEditPrompt = ""
             remotePreview = RemotePreviewUIState(
                 sessionId: session.sessionId,
@@ -765,15 +761,15 @@ extension Engine: RoomSwitching {}
     }
 
     @MainActor func confirmRemotePreviewBuild() {
-        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview, credits.pending == nil else { return }
+        guard !remotePreviewBusy, let remote = maker as? RemoteRoomMaker, let active = remotePreview, credits.pending == nil else { return }
         let job: PendingRoomCreation
-        do { job = try credits.reserve(capture: false) }
+        do { job = try credits.reserve(remote: true) }
         catch { reportCreationError(error); return }
+        creationNotice = nil
         let editing = active.kind == "edit"
         let sessionId = active.sessionId
         let previewId = active.selectedPreviewId
         remotePreview = nil
-        remotePreviewConfirming = false
         remotePreviewEditPrompt = ""
         withAnimation(CreationLayout.panelSpring) { composer = nil }
         creationStatus = .working(editing: editing, stage: .checking, fraction: 0.05)
@@ -808,9 +804,11 @@ extension Engine: RoomSwitching {}
     }
 
     func dismissRemotePreview() {
+        guard !remotePreviewBusy else { return }
         remotePreview = nil
-        remotePreviewConfirming = false
         remotePreviewEditPrompt = ""
+        creationNotice = nil
+        refreshBalanceAfterChange()
     }
 
     // MARK: Versions of the owner's room ("Use a photo of your room")
@@ -930,6 +928,8 @@ extension Engine: RoomSwitching {}
     func tryCreatedRoom() {
         guard case .ready(let id) = creationStatus else { return }
         creationStatus = .idle
+        showsResult = false
+        roomsFilter = .yours
         selectRoom(id)
     }
 
@@ -938,6 +938,7 @@ extension Engine: RoomSwitching {}
         // roomgen's own failures are logged in detail by the maker; this line also covers what fails before it runs.
         RoomMakerLog.write("room maker: notice \(notice.cause.rawValue) shown for \(SecretScrubber.scrub(String(describing: error)))")
         creationNotice = notice
+        refreshBalanceAfterChange()
     }
 
     func renameRoom(_ room: RoomInfo, to name: String) {
@@ -986,14 +987,12 @@ extension Engine: RoomSwitching {}
         cameraAccess = AVCaptureDevice.authorizationStatus(for: .video)
         callCamera = engine.vcam.setup
         callCameraLive = engine.vcam.state == "enviando"
-        callCameraUsedOnce = defaults.bool(forKey: VirtualCam.usedInCallKey)
-        callHintDismissed = defaults.bool(forKey: Self.callHintDismissedKey)
-        loginOfferDismissed = defaults.bool(forKey: Self.loginOfferDismissedKey)
         if !UIShot.active && Bundle.main.bundleURL.pathExtension == "app" {
             openAtLoginEnabled = SMAppService.mainApp.status == .enabled
         }
         refreshStaleCallApps()
-        let all = Engine.cameras().map(CameraChoice.init), fallback = readOnly ? engine.preferredCamera()?.uniqueID ?? "" : ""
+        let all = cameraAccess == .authorized ? Engine.cameras().map(CameraChoice.init) : []
+        let fallback = readOnly && cameraAccess == .authorized ? engine.preferredCamera()?.uniqueID ?? "" : ""
         engine.queue.async { [weak self] in
             let zoom = engine.stage?.zoom.target ?? 1
             let id = engine.cameraID, on = engine.matched
@@ -1009,7 +1008,7 @@ extension Engine: RoomSwitching {}
     }
 
     func pick(_ id: String) {
-        guard !readOnly, let engine, let dev = Engine.cameras().first(where: { $0.uniqueID == id }) else { return }
+        guard !readOnly, cameraAccess == .authorized, let engine, let dev = Engine.cameras().first(where: { $0.uniqueID == id }) else { return }
         engine.queue.async { [weak self] in
             if !engine.useCamera(dev) { logLine("camera: could not open \(dev.localizedName)") }
             DispatchQueue.main.async { self?.refresh() }
@@ -1050,18 +1049,6 @@ extension Engine: RoomSwitching {}
         flash(Notice(id: "recalibrate", symbol: "arrow.clockwise", text: L10n.t("notice.recalibrating")))
     }
 
-    /// Why calls do not get the room, in words for the main window. nil: calls are fine, or this copy has no camera for calls.
-    @MainActor var callsProblem: String? {
-        if callCamera == .notIncluded || callCamera == .installing { return nil }
-        if !AppAccount.shared.mayUseCallCamera { return L10n.t("notice.calls_locked") }
-        switch callCamera {
-        case .needsApproval: return L10n.t("notice.calls_needs_approval")
-        case .needsRestart: return L10n.t("notice.calls_needs_restart")
-        case .notInstalled: return L10n.t("notice.calls_not_installed")
-        default: return nil
-        }
-    }
-
     func restartCallCamera() {
         guard !readOnly, let engine else { return }
         engine.vcam.restart()
@@ -1076,50 +1063,6 @@ extension Engine: RoomSwitching {}
         return AppInstallLocation.needsMoveToApplications(bundleURL: Bundle.main.bundleURL, hasEmbeddedExtension: hasExt)
     }
 
-    /// True whenever an actionable onboarding/recovery notice is up (kept visible even when the pointer leaves the window).
-    @MainActor var hasActiveCallsNotice: Bool {
-        if callsProblem != nil { return true }
-        guard callCamera == .ready, AppAccount.shared.mayUseCallCamera else { return false }
-        if !staleCallApps.isEmpty && !staleHintDismissed { return true }
-        if !callCameraUsedOnce && !callHintDismissed { return true }
-        return false
-    }
-
-    func dismissCallHint() {
-        callHintDismissed = true
-        defaults.set(true, forKey: Self.callHintDismissedKey)
-    }
-
-    /// Gentle one-click offer after the user's first real video call to keep Little Set ready after reboot.
-    @MainActor var canShowLoginOffer: Bool {
-        guard callCamera == .ready, AppAccount.shared.mayUseCallCamera else { return false }
-        guard callCameraUsedOnce, !openAtLoginEnabled, !loginOfferDismissed, !needsMoveToApplications else { return false }
-        return UIShot.active || Bundle.main.bundleURL.pathExtension == "app"
-    }
-
-    func enableOpenAtLogin() {
-        if !UIShot.active && Bundle.main.bundleURL.pathExtension == "app" {
-            do {
-                try SMAppService.mainApp.register()
-            } catch {
-                logLine("login item offer register failed: \(error)")
-            }
-            openAtLoginEnabled = SMAppService.mainApp.status == .enabled
-        } else {
-            openAtLoginEnabled = true
-        }
-        loginOfferDismissed = true
-        defaults.set(true, forKey: Self.loginOfferDismissedKey)
-        if openAtLoginEnabled {
-            flash(Notice(id: "login-enabled", symbol: "checkmark.circle", text: L10n.t("notice.login_enabled_done")))
-        }
-    }
-
-    func dismissLoginOffer() {
-        loginOfferDismissed = true
-        defaults.set(true, forKey: Self.loginOfferDismissedKey)
-    }
-
     /// Turn the room effect on or off while retaining the camera's manual zoom.
     func setOn(_ value: Bool) {
         guard on != value else { return }
@@ -1129,13 +1072,26 @@ extension Engine: RoomSwitching {}
     }
 
     func toggle() {
-        setOn(!on)
+        guard on && (callCameraLive || engine?.vcam.state == "enviando") else {
+            setOn(!on)
+            return
+        }
+        guard let viewer, viewer.attachedSheet == nil else { return }
+        if !UIShot.active {
+            viewer.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+        }
+        let alert = NSAlert()
+        alert.messageText = L10n.t("calls.reveal")
+        alert.informativeText = L10n.t("calls.revealDetail")
+        alert.addButton(withTitle: L10n.t("maker.cancel")).keyEquivalent = "\r"
+        alert.addButton(withTitle: L10n.t("menu.turn_room_off"))
+        alert.beginSheetModal(for: viewer) { [weak self] response in
+            if response == .alertSecondButtonReturn { self?.setOn(false) }
+        }
     }
 
-    /// The controls show while the pointer moves over the window and fade 3 s after it rests, 1 s after it leaves, as the controls
-    /// of a video player do. Glass over the moving picture is drawn again for every camera frame; hidden, it costs nothing.
-    /// Never with VoiceOver on, and not while the pointer rests on the controls themselves. A timer in the default run loop mode
-    /// does not fire while a menu is open, so an open camera menu never loses its button.
+    /// Fade the update prompt after inactivity. The selector stays available until View > Hide Controls.
     func pointerMoved(overControls: Bool) {
         if idle { idle = false }
         idleTimer?.invalidate(); idleTimer = nil
@@ -1186,47 +1142,6 @@ extension Glass {
 
 // MARK: Main window
 
-/// Everything drawn over the live picture. The picture itself is the engine's display layer underneath.
-struct MainOverlay: View {
-    @Environment(AppUIModel.self) private var model
-
-    var body: some View {
-        ZStack {
-            FocusPullSheet().padding(-16)              // the room change, over the picture and under every control
-            // Not padded: the strip, the arrows and `···` measure themselves from the window's edges (RoomsUI.swift).
-            RoomsChrome().padding(-16)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // The notices lie over the top of the picture and take no height from the controls.
-        .overlay(alignment: .top) {
-            // They keep clear of the three window buttons at any window width: 68 more points on each side.
-            VStack(spacing: 8) {
-                if model.cameraAccess == .denied || model.cameraAccess == .restricted {
-                    CameraAccessNotice()
-                } else if let n = model.notice {
-                    Label(n.text, systemImage: n.symbol)
-                        .font(.callout.weight(.medium)).lineLimit(1).truncationMode(.tail)
-                        .padding(.horizontal, 16).padding(.vertical, 9)
-                        .glassEffect(.regular, in: .capsule)
-                        .allowsHitTesting(false)
-                }
-                // A system video effect the app cannot switch off (SystemEffects.swift). Its button must stay clickable.
-                SystemEffectsNotice()
-                // Active onboarding or recovery notices stay readable even when the pointer leaves
-                // the window (e.g. to open System Settings, Zoom, Meet, or WhatsApp).
-                if model.hasActiveCallsNotice || (model.controlsVisible && !model.idle) {
-                    CallsNotice().transition(.opacity)
-                }
-            }
-            .padding(.horizontal, 68)
-        }
-        .animation(.easeOut(duration: 0.25), value: model.idle)
-        .padding(16)
-        .background { PictureDrag() }                  // behind the controls: a drag on the picture moves it, a click closes the strip and menu
-        .ignoresSafeArea()                             // the picture and the controls run under the title bar
-    }
-}
-
 /// With zoom above 1x, a drag on the picture moves it under the pointer, up to the picture's edge.
 struct PictureDrag: View {
     @Environment(AppUIModel.self) private var model
@@ -1236,7 +1151,7 @@ struct PictureDrag: View {
         GeometryReader { box in
             Color.clear.contentShape(.rect)
                 .pointerStyle(model.zoom > 1 ? .grabIdle : .default)
-                .onTapGesture { model.dismissFloating() }
+                .onTapGesture { model.closeStrip() }
                 .gesture(DragGesture(minimumDistance: 2)
                     .onChanged { drag in
                         move(drag.translation, in: box.size, ended: false)
@@ -1299,120 +1214,6 @@ struct CameraAccessNotice: View {
     }
 }
 
-/// The picture in this window always works. This says when calls do not get it, and where to fix that.
-struct CallsNotice: View {
-    @Environment(AppUIModel.self) private var model
-
-    var body: some View {
-        let _ = LanguageStore.shared.revision
-        if let text = model.callsProblem {
-            // The button names what the owner gets, not the window it opens.
-            if !AppAccount.shared.mayUseCallCamera {
-                ActionNotice(text: text, symbol: "lock.fill", button: L10n.t("notice.unlock")) { SettingsWindow.show(model: model) }
-            } else if model.callCamera == .needsApproval {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label(text, systemImage: "hand.raised.fill")
-                        .font(.callout.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    // Visual cue matching macOS Sequoia/Tahoe's exact Extensions -> Little Set (i) -> Media Extension toggle.
-                    HStack(spacing: 8) {
-                        Image(systemName: "video.badge.checkmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text("Little Set")
-                            .font(.caption.weight(.semibold))
-                        Image(systemName: "info.circle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                        Text(L10n.t("notice.approval_visual_ext"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Capsule()
-                            .fill(Color.accentColor)
-                            .frame(width: 26, height: 15)
-                            .overlay(alignment: .trailing) {
-                                Circle().fill(.white).frame(width: 11, height: 11).padding(2)
-                            }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L10n.t("notice.approval_step_1"))
-                        Text(L10n.t("notice.approval_step_2"))
-                        Text(L10n.t("notice.approval_step_3"))
-                        Text(L10n.t("notice.approval_skip_bg"))
-                            .foregroundStyle(Color.helpText)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(Color.primary.opacity(0.82))
-                    .fixedSize(horizontal: false, vertical: true)
-                    Button {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") { NSWorkspace.shared.open(url) }
-                    } label: {
-                        Text(L10n.t("notice.open_system_settings"))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonBorderShape(.capsule)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-                .frame(maxWidth: 440)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            } else if model.callCamera == .needsRestart {
-                ActionNotice(text: text, symbol: "arrow.clockwise", button: L10n.t("notice.restart_camera")) {
-                    model.restartCallCamera()
-                }
-            } else if model.needsMoveToApplications {
-                ActionNotice(text: L10n.t("settings.reason_applications"), symbol: "folder.badge.plus", button: L10n.t("install.move_button")) {
-                    _ = AppInstallLocation.promptAndMoveIfNeeded()
-                }
-            } else {
-                ActionNotice(text: text, symbol: "exclamationmark.circle", button: L10n.t("notice.fix")) { SettingsWindow.show(model: model) }
-            }
-        } else if model.callCamera == .ready, AppAccount.shared.mayUseCallCamera,
-                  !model.staleCallApps.isEmpty, !model.staleHintDismissed {
-            ActionNotice(text: L10n.f("notice.stale_call_apps", model.formattedStaleCallApps()),
-                         symbol: "arrow.trianglehead.2.clockwise",
-                         button: L10n.t("notice.got_it")) {
-                model.dismissStaleCallHint()
-            }
-        } else if model.callCamera == .ready, AppAccount.shared.mayUseCallCamera,
-                  !model.callCameraUsedOnce, !model.callHintDismissed {
-            ActionNotice(text: L10n.t("notice.calls_pick_once"), symbol: "video.fill", button: L10n.t("notice.got_it")) {
-                model.dismissCallHint()
-            }
-        } else if model.canShowLoginOffer, model.notice == nil, model.controlsVisible, !model.idle {
-            ActionNotice(text: L10n.t("notice.login_offer"),
-                         symbol: "power.circle",
-                         button: L10n.t("notice.login_enable"),
-                         action: { model.enableOpenAtLogin() },
-                         onDismiss: { model.dismissLoginOffer() })
-        } else if model.callCamera == .ready, AppAccount.shared.mayUseCallCamera, !model.callCameraLive,
-                  model.notice == nil, model.controlsVisible, !model.idle {
-            // Ready, on hover. While a call gets the picture the "Live in <app>" badge says so instead (RoomsUI.swift).
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(Color.green.opacity(0.85))
-                    .frame(width: 7, height: 7)
-                Text(L10n.t("notice.calls_ready_pill"))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary.opacity(0.88))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .glassEffect(.regular, in: .capsule)
-            .allowsHitTesting(false)
-        }
-    }
-}
-
 /// While a test clip records: a red dot, the time, and a Stop button, top right (the window buttons are on the left). It stays
 /// when the other controls fade. With a notice up only the dot, the time and Stop stay, so the two never overlap. Drawn over the
 /// window only: it is not in the picture a call gets, and not in the clip.
@@ -1460,15 +1261,7 @@ final class PointerWatch: NSView {
     override func mouseExited(with e: NSEvent) { model?.pointerLeft() }
     private func report(_ e: NSEvent) {
         let p = convert(e.locationInWindow, from: nil)
-        // Where the rooms interface sits (RoomsUI.swift): the capsule at the bottom, the room-making panels where CreationLayout
-        // puts them, the arrows at the sides, `···` top right. CreationLayout measures from the top left.
-        let flipped = CGPoint(x: p.x, y: bounds.height - p.y)
-        let layout = model?.creationLayout ?? .recommended
-        let bottom = p.y < 60 || CreationLayout.Panel.allCases.contains { layout.frame($0, in: bounds.size).contains(flipped) }
-        let arrows = (p.x < 64 || p.x > bounds.width - 64) && abs(p.y - bounds.height / 2) < 40
-        let topRight = p.x > bounds.width - 240 && p.y > bounds.height - 84
-        let topCenterNotice = p.y > bounds.height - 96 && abs(p.x - bounds.width / 2) < 280
-        model?.pointerMoved(overControls: bottom || arrows || topRight || topCenterNotice)
+        model?.pointerMoved(overControls: p.y < 84 || p.y > bounds.height - 96)
     }
 }
 
@@ -1517,10 +1310,10 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
     w.title = appDisplayName
     w.isReleasedWhenClosed = false                    // closing the window keeps the app (and the menu bar extra) alive
     w.collectionBehavior.insert(.fullScreenPrimary)
-    w.contentAspectRatio = NSSize(width: 16, height: 9); w.contentMinSize = NSSize(width: 640, height: 360)
-    w.setContentSize(NSSize(width: 880, height: 495)); w.center()
-
-    let model = AppUIModel(engine: d.engine, setDir: directory); uiModel = model
+    let model = AppUIModel(engine: d.engine, setDir: directory)
+    uiModel = model
+    model.cameraAccess = AVCaptureDevice.authorizationStatus(for: .video)
+    if model.cameraAccess == .notDetermined { model.togglePill() }
     // Mirror the local preview layer when enabled; the virtual camera stream stays un-mirrored for call apps.
     func applyPreviewMirror(_ mirrored: Bool) {
         guard let display = d.engine.layer else { return }
@@ -1534,10 +1327,12 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
     if !isPackagedApp { model.recordClip = { [weak d] in if let d { toggleClipRecording(d) } } }      // the downloaded app has no test clips
     let watch = PointerWatch(frame: picture.bounds); watch.autoresizingMask = [.width, .height]; watch.model = model
     picture.addSubview(watch)
-    let host = NSHostingView(rootView: MainOverlay().environment(model))
-    host.sizingOptions = []                           // the window decides its size (16:9), not the controls
-    host.frame = picture.bounds; host.autoresizingMask = [.width, .height]
-    picture.addSubview(host)
+    w.contentView = nil
+    let host = NSHostingController(rootView: Viewer { CameraSurface(picture: picture) }.environment(model))
+    host.sizingOptions = []
+    w.contentViewController = host
+    configureViewer(w, model: model, width: 960)
+    w.center()
     model.showControlsNow()
     d.engine.onNotice = { [weak model] n in model?.show(n) }
     MainActor.assumeIsolated {
@@ -1564,7 +1359,10 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
         // (signed in and not bought yet only, at most once a minute).
         nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak model] _ in
             model?.refresh()
-            Task { @MainActor in await AppAccount.shared.refreshIfWaitingForPurchase() }
+            Task { @MainActor in
+                await AppAccount.shared.refreshIfWaitingForPurchase()
+                if AppAccount.shared.mayUseCallCamera { await model?.refreshRemoteBalance() }
+            }
         }
     }
     model.watch()

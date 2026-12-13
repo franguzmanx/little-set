@@ -1,24 +1,15 @@
 // Interface capture, for review screenshots only. Off unless UI_SHOT is set. It never shows anything on screen:
 //   - accessory activation policy (no Dock icon, never frontmost, never takes focus);
-//   - the window sits far outside every display; the window server still composites it and the process reads back its own window
+//   - the window sits outside the display or behind the desktop for popovers; the window server still composites it and the process reads back its own window
 //     (no screen recording permission);
 //   - no engine, no camera, no virtual camera, no network: the main window shows the set's still picture where the live picture goes,
 //     and the camera list is two generic names;
 //   - preferences go to a private defaults suite, removed at the end.
 // UI_SHOT=<png> UI_SCREEN=main|settings|menubar APPEARANCE=light|dark [ACCOUNT=free|pro] [RECORDING=1] [UI_WIDTH=<pt>]  LiveSplat <set> <out>
 //   menubar: the menu bar glyph as macOS tints a template image, on a light and a dark bar (no window at all).
-// Rooms interface (RoomsUI.swift), main screen only:
-//   UI_STATE=resting|hover|strip|menu|pull   resting: the pointer has left (only the room's name); hover: arrows and `···`; strip, menu:
-//     open; pull: the picture in the same video layer the live window uses, under the FocusPull sheet held at its softest.
-//   UI_DEMO_ROOMS=<n>   n made-up rooms from the given set's own picture (tinted), so no room installed on this Mac is shown.
-//   UI_SILHOUETTE=1     a plain grey head and shoulders where the person would be.  LIVE_APP=<name>  the app in "Live in <app>".
-// Room making (RoomsUI.swift CreationLayout; LITTLESET_CREATION_UI_LAYOUT=bottom|side|corner picks the layout):
-//   UI_STATE=create|edit|photo|making|countdown|ready|failure   UI_PROMPT=<text> typed in the composer   UI_FOCUS=1 focus the field
-//   UI_STAGE=checking|designing|lighting|finishing   UI_FAILURE=connection|generator|photo|person|wording
-//   UI_CAMERA_FRAME=<image>   a real camera frame fills the picture instead of the set's still, so face clearance can be judged.
-//   UI_STATE=variants|variants-loading  UI_VARIANTS_DIR=<session>   the versions picker of "Use a photo of your room", from a
-//     roomgen session folder (manifest.json and thumbs/); variants-loading shows the first UI_VARIANTS_READY (default 2) versions.
-//     It also prints the tray, pill and face box frames (window points) so the face overlap can be measured on the picture.
+// UI_STATE=welcome|strip|your-rooms|camera|guide|calls|create|remote-preview|buy-rooms|making|ready|result
+// UI_TOUR=<existing directory> records timestamped frames while moving through empty rooms.
+// UI_ROOMS_DIR can point at a catalog of public sample rooms, UI_CAMERA_FRAME at a synthetic test image.
 import SwiftUI
 import AppKit
 import AVFoundation
@@ -58,31 +49,43 @@ final class ShotWindow: NSWindow {
 
 /// The main window as the product shows it, with the set's still picture under the controls.
 private struct MainShot: View {
+    @Environment(AppUIModel.self) private var model
     let picture: NSImage?
     var silhouette = false
     var body: some View {
         ZStack {
-            if UIShot.env["UI_STATE"] == "pull", let pic = picture { VideoLayerPicture(picture: pic) }
+            if UIShot.env["UI_TOUR"] != nil, let room = model.room {
+                VideoLayerPicture(picture: RoomCatalog.picture(for: room, thumbnail: false) ?? NSImage()).id(room.id)
+            } else if UIShot.env["UI_STATE"] == "pull", let pic = picture { VideoLayerPicture(picture: pic) }
             else if let pic = picture { Image(nsImage: pic).resizable().aspectRatio(contentMode: .fill) } else { Color.gray }
             if silhouette { Silhouette() }
-            MainOverlay()
-                .defaultScrollAnchor(UIShot.env["UI_STATE"] == "strip-end" ? .trailing : .leading, for: .initialOffset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
         .ignoresSafeArea()
     }
 }
 
+private struct ShotRoomSwitcher: RoomSwitching {
+    func switchRoom(to directory: URL, swapDelay: TimeInterval, willSwap: (() -> Void)?, completion: @escaping (Bool) -> Void) {
+        willSwap?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + swapDelay) { completion(true) }
+    }
+}
+
 final class UIShotDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
-    private let far = NSPoint(x: -30000, y: -30000)
+    private var far = NSPoint(x: -6200, y: 140)
 
     func applicationDidFinishLaunching(_ n: Notification) {
         UserDefaults.standard.removePersistentDomain(forName: UIShot.suite)
         let store = UserDefaults(suiteName: UIShot.suite)!
         let screen = UIShot.env["UI_SCREEN"] ?? "main"
         let dark = UIShot.env["APPEARANCE"] == "dark"
-        let model = AppUIModel(engine: nil, setDir: platesDir, defaults: store)
+        let model = AppUIModel(engine: nil, setDir: platesDir, defaults: store, readCatalog: {
+            guard let root = UIShot.env["UI_ROOMS_DIR"] else { return discoverInstalledRooms() }
+            return RoomCatalog.discover(bundled: URL(fileURLWithPath: root), user: nil, development: nil, packaged: true)
+        }, roomSwitcher: ShotRoomSwitcher())
+        if let path = UIShot.env["UI_ICON"], let image = NSImage(contentsOfFile: path) { NSApp.applicationIconImage = image }
         model.readOnly = true
         model.cameras = [CameraChoice(id: "a", name: "Built-in Camera", symbol: "laptopcomputer"),
                          CameraChoice(id: "b", name: "External Camera", symbol: "web.camera")]
@@ -90,10 +93,9 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         switch UIShot.env["UI_CALL_CAM"] {
         case "needsApproval": model.callCamera = .needsApproval
         case "stale": model.callCamera = .ready; model.staleCallApps = ["Chrome", "WhatsApp"]
-        case "pickOnce": model.callCamera = .ready; model.callCameraUsedOnce = false; model.callHintDismissed = false
-        case "loginOffer": model.callCamera = .ready; model.callCameraUsedOnce = true; model.openAtLoginEnabled = false; model.loginOfferDismissed = false
-        case "live": model.callCamera = .ready; model.callCameraUsedOnce = true; model.openAtLoginEnabled = true; model.callCameraLive = true
-        case "ready": model.callCamera = .ready; model.callCameraUsedOnce = true; model.openAtLoginEnabled = true
+        case "setup": model.callCamera = .notInstalled
+        case "live": model.callCamera = .ready; model.callCameraLive = true
+        case "ready": model.callCamera = .ready
         default: model.callCamera = .notIncluded
         }
         if let id = UIShot.env["NOTICE"] { model.notice = Notice.named(id) }
@@ -101,18 +103,21 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         if let n = Int(UIShot.env["UI_DEMO_ROOMS"] ?? ""), n > 0, let demo = DemoRooms.make(count: n, from: URL(fileURLWithPath: platesDir)) {
             let state = UIShot.env["UI_STATE"] ?? "hover"
             model.setForShot(rooms: demo.rooms, pictures: demo.pictures, committed: demo.rooms[min(1, n - 1)].id,
-                             stripOpen: ["strip", "strip-end"].contains(state), menuOpen: state == "menu", pulling: state == "pull")
+                             stripOpen: ["strip", "strip-end"].contains(state), pulling: state == "pull")
             stillPicture = demo.pictures[demo.rooms[min(1, n - 1)].id]
-        } else if ["strip", "strip-end", "your-rooms"].contains(UIShot.env["UI_STATE"] ?? "") {
+        } else if ["strip", "strip-end", "your-rooms", "welcome"].contains(UIShot.env["UI_STATE"] ?? "") {
             if !model.ui.stripOpen { model.togglePill() }
-        } else if UIShot.env["UI_STATE"] == "menu" {
-            if !model.ui.menuOpen { model.toggleMenu() }
         }
+        if UIShot.env["UI_STATE"] == "welcome" { model.cameraAccess = .notDetermined }
         if let left = Int(UIShot.env["UI_ROOMS_LEFT"] ?? "") {
             model.remoteRoomsRemaining = left
         }
         switch UIShot.env["UI_STATE"] {
         case "create", "photo": model.openComposer(.create)
+        case "invalid":
+            model.openComposer(.create)
+            if let path = UIShot.env["UI_CAMERA_FRAME"] { model.draft.photo = .file(URL(fileURLWithPath: path)) }
+            model.creationNotice = CreationNotice.failure(RoomMakerError.personInPhoto(""))
         case "edit":
             if var room = model.room { room.isUserOwned = true; model.openComposer(.edit(room)) }
         case "your-rooms":
@@ -120,22 +125,23 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
             if model.userOwnedRooms.isEmpty {
                 var allRooms = model.rooms
                 var allPics = model.roomPictures
-                let sampleOwned = Array(model.rooms.prefix(2)).enumerated().map { idx, base in
+                let samples = [model.room, model.rooms.first { $0.id != model.roomID }].compactMap { $0 }
+                let sampleOwned = samples.enumerated().map { idx, base in
                     RoomInfo(id: "my-room-\(idx + 1)",
-                             name: idx == 0 ? "Warm Cedar Study" : "Sunlit Studio",
+                             name: idx == 0 ? "Brick Loft" : "Sunlit Studio",
                              detail: base.detail,
                              symbol: base.symbol,
                              directory: base.directory,
                              isUserOwned: true)
                 }
                 for (idx, owned) in sampleOwned.enumerated() {
-                    if let pic = model.roomPictures[model.rooms[idx].id] {
+                    if let pic = model.roomPictures[samples[idx].id] {
                         allPics[owned.id] = pic
                     }
                 }
                 allRooms.append(contentsOf: sampleOwned)
                 model.setForShot(rooms: allRooms, pictures: allPics, committed: sampleOwned.first?.id ?? model.roomID,
-                                 stripOpen: true, menuOpen: false)
+                                 stripOpen: true)
             }
         case "remote-preview", "remote-confirm":
             let paths = (UIShot.env["UI_PREVIEW_IMAGES"] ?? "")
@@ -166,7 +172,7 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
                 kind: "words",
                 sourceRoomURL: nil
             )
-            model.remotePreviewConfirming = (UIShot.env["UI_STATE"] == "remote-confirm")
+
         case "buy-rooms":
             model.openBuyRooms()
         case "making":
@@ -184,7 +190,13 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
                                         finished: !loading)
             for tile in ready { if let path = tile.thumbPath, let image = NSImage(contentsOfFile: path) { model.variantImages[tile.id] = image } }
             if loading { model.creationStatus = .working(editing: false, stage: .checking, fraction: 0.05 + 0.9 * Double(ready.count) / 3) }
-        case "ready": model.creationStatus = .ready(model.roomID)
+        case "ready", "result":
+            let created = RoomInfo(id: "demo-result", name: "Reading Room", detail: "", symbol: "books.vertical",
+                                   directory: URL(fileURLWithPath: platesDir), isUserOwned: true)
+            var pictures = model.roomPictures
+            pictures[created.id] = UIShot.env["UI_RESULT_IMAGE"].flatMap { NSImage(contentsOfFile: $0) }
+            model.setForShot(rooms: model.rooms + [created], pictures: pictures, committed: model.roomID, stripOpen: false)
+            model.creationStatus = .ready(created.id)
         case "failure":
             let errors: [String: RoomMakerError] = ["connection": .networkUnavailable(""), "photo": .photoUnusable(""),
                                                     "person": .personInPhoto(""), "wording": .policyRefused("")]
@@ -201,14 +213,16 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
 
         let w: NSWindow
         if screen == "main" {
-            let hc = NSHostingController(rootView: MainShot(picture: stillPicture, silhouette: UIShot.env["UI_SILHOUETTE"] == "1").environment(model).environment(\.controlActiveState, .key))
+            let hc = NSHostingController(rootView: Viewer {
+                MainShot(picture: stillPicture, silhouette: UIShot.env["UI_SILHOUETTE"] == "1")
+            }.environment(model).environment(\.controlActiveState, .key))
             hc.sizingOptions = []
             w = ShotWindow(contentViewController: hc)
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             let width = Double(UIShot.env["UI_WIDTH"] ?? "") ?? 880
-            w.setContentSize(NSSize(width: width, height: width * 9 / 16))
+            configureViewer(w, model: model, width: width)
             if let picker = model.variantPicker {
                 // The tray, the pill and the face box in window points, so a review can measure the overlap on the picture.
                 let size = CGSize(width: width, height: width * 9 / 16), layout = model.creationLayout
@@ -220,39 +234,121 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         } else {
             w = SettingsWindow.make(model: model, shot: true, defaults: store)
         }
+        // AppKit pins popovers to the visible screen. Keep their parent behind the desktop
+        // and align the toolbar with the matching screen edge so the arrow stays anchored.
+        if let state = UIShot.env["UI_STATE"], ["camera", "menu", "guide", "result"].contains(state),
+           let visible = NSScreen.main?.visibleFrame {
+            w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+            w.ignoresMouseEvents = true
+            far = NSPoint(x: state == "result" ? visible.minX : visible.maxX - w.frame.width, y: visible.midY - w.frame.height / 2)
+        }
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         w.setFrameOrigin(far)
         w.orderFrontRegardless()
         window = w
+        if let path = UIShot.env["UI_TOUR"], screen == "main" {
+            record(w, model: model, directory: URL(fileURLWithPath: path))
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            switch UIShot.env["UI_STATE"] {
+            case "camera", "menu": model.showsCamera = true
+            case "guide": model.showsGuide = true
+            case "calls": model.showsCallsSheet = true
+            case "result": model.showsResult = true
+            case "reveal": model.toggle()
+            default: break
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
             w.setFrameOrigin(far)                         // a size change from the pane moves the frame; put it back off-screen
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in shootChecked(w, tries: 5) }
         }
     }
 
+    /// Record the actual window server surfaces while exercising selection and a sheet.
+    /// The input is always the empty rooms, never a device. Frame names are elapsed milliseconds.
+    private func record(_ w: NSWindow, model: AppUIModel, directory: URL) {
+        let start = CACurrentMediaTime() + 0.8
+        let events: [(Double, () -> Void)] = [
+            (0.9, { model.togglePill() }),
+            (1.8, { model.stepRoom(-1) }),
+            (2.3, { model.applyFocusedRoom() }),
+            (3.5, { model.stepRoom(-1) }),
+            (3.9, { model.applyFocusedRoom() }),
+            (5.0, { model.closeStrip() }),
+            (6.1, { model.stepRoom(1) }),
+            (7.4, { model.openComposer(.create) }),
+            (9.6, { model.dismissComposer() }),
+        ]
+        var next = 0
+        Timer.scheduledTimer(withTimeInterval: 1 / 24, repeats: true) { [self] timer in
+            let elapsed = CACurrentMediaTime() - start
+            guard elapsed >= 0 else { return }
+            if next < events.count, elapsed >= events[next].0 {
+                events[next].1()
+                next += 1
+            }
+            if elapsed > 10.5 {
+                timer.invalidate()
+                UserDefaults.standard.removePersistentDomain(forName: UIShot.suite)
+                exit(0)
+            }
+            autoreleasepool {
+                let name = String(format: "%06d.jpg", Int(elapsed * 1000))
+                _ = shoot(w, frame: directory.appendingPathComponent(name))
+            }
+        }
+    }
+
     /// The window server sometimes hands back a partial read (seen: 4 x 2 px). Keep a picture only at the window's full size.
     private func shootChecked(_ w: NSWindow, tries: Int) {
-        if shoot(w) || tries <= 1 {
+        if shoot(w) {
             UserDefaults.standard.removePersistentDomain(forName: UIShot.suite)
             exit(0)
         }
+        if tries <= 1 { fail("no complete capture", 7) }
         w.setFrameOrigin(far)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in shootChecked(w, tries: tries - 1) }
     }
 
-    @discardableResult private func shoot(_ w: NSWindow) -> Bool {
+    @discardableResult private func shoot(_ w: NSWindow, frame: URL? = nil) -> Bool {
         // View.cacheDisplay draws nothing of SwiftUI's GPU layers (glass, pictures), so ask the window server for this one window.
         // A process may read its own windows without the screen recording permission. Looked up by name: the SDK hides the call.
         typealias WindowImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
         guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { fail("no window capture call", 3) }
         let create = unsafeBitCast(sym, to: WindowImage.self)
         let onlyThisWindow: UInt32 = 1 << 3, boundsIgnoreShadow: UInt32 = 1 << 0, bestResolution: UInt32 = 1 << 3
-        guard let cg = create(.null, onlyThisWindow, UInt32(w.windowNumber), boundsIgnoreShadow | bestResolution)?.takeRetainedValue() else { fail("no image", 4) }
+        let layers = NSApp.windows.filter { $0 !== w && $0.isVisible && $0.frame.width > 50 }
+        let cg: CGImage
+        if !layers.isEmpty {
+            guard layers.allSatisfy({ $0.frame.intersects(w.frame.insetBy(dx: -100, dy: -100)) }) else {
+                print("ui shot: detached surface", w.frame, layers.map(\.frame))
+                return false
+            }
+            // Native sheets and popovers are separate windows. Only include this process's windows.
+            typealias Group = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
+            var ids = (layers + [w]).map { UnsafeRawPointer(bitPattern: $0.windowNumber) }
+            guard let fn = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImageFromArray"),
+                  let array = CFArrayCreate(nil, &ids, ids.count, nil),
+                  let combined = unsafeBitCast(fn, to: Group.self)(.null, array, boundsIgnoreShadow | bestResolution)?.takeRetainedValue()
+            else { fail("no group image", 4) }
+            cg = combined
+        } else {
+            guard let image = create(.null, onlyThisWindow, UInt32(w.windowNumber), boundsIgnoreShadow | bestResolution)?.takeRetainedValue()
+            else { fail("no image", 4) }
+            cg = image
+        }
         let rep = NSBitmapImageRep(cgImage: cg)
         // A whole window has the window's shape and at least 1 px per point. The pixel scale may differ from backingScaleFactor
         // (a scaled display mode gave 1.8 px per point, 2026-11-24), so the scale itself is not checked.
         let ratio = (CGFloat(rep.pixelsWide) / max(CGFloat(rep.pixelsHigh), 1)) / (w.frame.width / w.frame.height)
-        guard CGFloat(rep.pixelsWide) >= w.frame.width - 2, abs(ratio - 1) < 0.01 else { print("ui shot: partial read \(rep.pixelsWide) x \(rep.pixelsHigh) px, trying again"); return false }
+        guard CGFloat(rep.pixelsWide) >= w.frame.width - 2, !layers.isEmpty || abs(ratio - 1) < 0.01 else { print("ui shot: partial read \(rep.pixelsWide) x \(rep.pixelsHigh) px, trying again"); return false }
+        if let frame {
+            guard let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.94]) else { return false }
+            do { try data.write(to: frame) } catch { fail("cannot write frame", 6) }
+            return true
+        }
         guard let png = rep.representation(using: .png, properties: [:]), let path = UIShot.env["UI_SHOT"] else { fail("no png", 5) }
         do { try png.write(to: URL(fileURLWithPath: path)) } catch { fail("cannot write \(path)", 6) }
         print(String(format: "ui shot: %@ %.0f x %.0f pt, %d x %d px", UIShot.env["UI_SCREEN"] ?? "main", w.frame.width, w.frame.height, rep.pixelsWide, rep.pixelsHigh))
