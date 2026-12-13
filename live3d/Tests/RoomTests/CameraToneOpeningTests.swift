@@ -214,11 +214,44 @@ final class CameraToneOpeningTests: XCTestCase {
         XCTAssertEqual(grain.source, "settled-flat-pairs")
     }
 
+    func testGrainSamplesNativePatchesInTheRightThirdOf1080p() {
+        let width = 1920, height = 1080
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        func frame(_ seed: UInt64) -> CIImage {
+            var rng = SeededGenerator(seed)
+            var data = [UInt8](repeating: 255, count: width * height * 4)
+            for y in 0..<height {
+                for x in 1280..<width {
+                    let level = UInt8(110 + rng.next() % 7)
+                    let i = (y * width + x) * 4
+                    data[i] = level
+                    data[i + 1] = level
+                    data[i + 2] = level
+                }
+            }
+            return CIImage(bitmapData: Data(data), bytesPerRow: width * 4, size: bounds.size,
+                           format: .RGBA8, colorSpace: srgb)
+        }
+        let frames = [frame(13), frame(14)]
+        let context = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!])
+        let room = CIImage(color: .black).cropped(to: bounds)
+        let mask = CIImage(color: .white).cropped(to: CGRect(x: 1280, y: 0, width: 640, height: height))
+            .composited(over: room)
+        var grain = CameraGrain()
+        for i in 0..<12 {
+            _ = grain.apply(to: room, camera: frames[i % 2], people: mask, frame: i, vignette: 0,
+                            protectToe: true, valid: true, reportedGain: 100, context: context)
+        }
+        XCTAssertEqual(grain.rms, 2, accuracy: 0.35)
+    }
+
     func testMissingGrainBandsInterpolateWithoutLiftingDeepShadows() {
-        XCTAssertEqual(CameraGrain.fillMissingBands(SIMD4(1.2, 0, 0.8, 0)), SIMD4(1.2, 1.0, 0.8, 0))
-        XCTAssertEqual(CameraGrain.fillMissingBands(SIMD4(0, 1.1, 0, 0)), SIMD4(1.1, 1.1, 1.1, 0))
-        XCTAssertEqual(CameraGrain.fillMissingBands(SIMD4(0, 0, 0.9, 0.4)), SIMD4(0.9, 0.9, 0.9, 0.4))
-        XCTAssertEqual(CameraGrain.fillMissingBands(.zero), .zero)
+        XCTAssertEqual(CameraGrain.fillMissingBands([1.2, nil, 0.8, nil]), SIMD4(1.2, 1.0, 0.8, 0))
+        XCTAssertEqual(CameraGrain.fillMissingBands([nil, 1.1, nil, nil]), SIMD4(1.1, 1.1, 1.1, 0))
+        XCTAssertEqual(CameraGrain.fillMissingBands([nil, nil, 0.9, 0.4]), SIMD4(0.9, 0.9, 0.9, 0.4))
+        XCTAssertEqual(CameraGrain.fillMissingBands([nil, nil, nil, nil]), .zero)
+        XCTAssertEqual(CameraGrain.fillMissingBands([0, nil, 2, nil]), SIMD4(0, 1, 2, 0))
     }
 
     func testChromaNoiseIsMeasuredOnColorFramesAndZeroOnMonochromeFrames() {

@@ -8,7 +8,15 @@ struct CameraGrain {
     private static let linear = CGColorSpace(name: CGColorSpace.linearSRGB)!
     private static let side = 128
     private static let sampleBounds = CGRect(x: 0, y: 0, width: 640, height: 360)
-    private static let sampleKernel = CIWarpKernel(source: "kernel vec2 patches() {vec2 p=destCoord();return floor(p/8.0)*16.0+mod(p,8.0)+4.0;}")
+    // One native 8x8 patch centred on each of the 80x45 matte cells.
+    // Scale the spacing, never the pixels used to estimate sensor noise.
+    private static let sampleKernel = CIWarpKernel(source: """
+    kernel vec2 patches(vec2 pitch, vec2 origin) {
+        vec2 p = destCoord();
+        vec2 center = floor((floor(p / 8.0) + 0.5) * pitch);
+        return origin + center + mod(p, 8.0) - 4.0;
+    }
+    """)
     private static let quiet = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5, colorSpace: linear)!)
         .cropped(to: CGRect(x: 0, y: 0, width: side, height: side * 3))
     struct Atlas { let old, current: CIImage; let phase: SIMD2<Float>; let blend, vignette: Float; let deepScales: SIMD2<Float>; var amplitudeScale: Float = 1 }
@@ -73,15 +81,11 @@ struct CameraGrain {
     /// Fill unmeasured midtone/highlight bands from neighbouring measured bands
     /// so a room lacking flat patches at one brightness does not drop to zero grain.
     /// Deep shadows (w, <= 16/255) remain conservative and stay 0 when unmeasured.
-    static func fillMissingBands(_ raw: SIMD4<Float>) -> SIMD4<Float> {
-        var out = raw
-        if out.x == 0 { out.x = out.y > 0 ? out.y : out.z }
-        if out.z == 0 { out.z = out.y > 0 ? out.y : out.x }
-        if out.y == 0 {
-            if out.x > 0 && out.z > 0 { out.y = 0.5 * (out.x + out.z) }
-            else { out.y = max(out.x, out.z) }
-        }
-        return out
+    /// Zero is a valid reading on a denoised surface. Only nil means missing.
+    static func fillMissingBands(_ bands: [Float?]) -> SIMD4<Float> {
+        let low = bands[0] ?? bands[1] ?? bands[2] ?? 0
+        let high = bands[2] ?? bands[1] ?? low
+        return SIMD4(low, bands[1] ?? (low + high) / 2, high, bands[3] ?? 0)
     }
 
     /// Box-Muller Gaussian unit-RMS noise (matches real CMOS sensor distribution
@@ -149,13 +153,16 @@ struct CameraGrain {
 
     private func sample(_ frame: CIImage, _ people: CIImage, context: CIContext) -> Sample? {
         let bounds = Self.sampleBounds
+        let pitch = CIVector(x: frame.extent.width / 80, y: frame.extent.height / 45)
+        let origin = CIVector(x: frame.extent.minX, y: frame.extent.minY)
         guard let small = Self.sampleKernel?.apply(extent: bounds, roiCallback: { _,_ in frame.extent },
-                                                   image: frame, arguments: []) else { return nil }
+                                                   image: frame, arguments: [pitch, origin]) else { return nil }
         var rgb = [UInt8](repeating: 0, count: 640*360*4)
         context.render(small, toBitmap: &rgb, rowBytes: 640*4, bounds: bounds, format: .RGBA8, colorSpace: Self.srgb)
         let maskSize = CGRect(x:0,y:0,width:80,height:45)
-        let mask = people.transformed(by: CGAffineTransform(scaleX: maskSize.width/people.extent.width,
-                                                             y: maskSize.height/people.extent.height))
+        let mask = people.transformed(by: CGAffineTransform(translationX: -people.extent.minX, y: -people.extent.minY))
+            .transformed(by: CGAffineTransform(scaleX: maskSize.width / people.extent.width,
+                                               y: maskSize.height / people.extent.height))
         var coverage = [UInt8](repeating:0,count:80*45)
         context.render(mask, toBitmap:&coverage, rowBytes:80, bounds:maskSize, format:.L8, colorSpace:nil)
         return Sample(rgb: rgb, coverage: coverage)
@@ -221,7 +228,9 @@ struct CameraGrain {
                     }
                 }
                 let spatialY = sqrt(lapY / (72 * 1.25))
-                let effectiveY = min(max(rms, spatialY), 2.0 * rms)
+                // Motion in a smooth gradient can raise the temporal reading
+                // without any matching high-frequency sensor detail.
+                let effectiveY = min(max(rms, spatialY), 2 * rms, 1.5 * spatialY)
                 let band = level <= 16 ? 3 : level < 96 ? 0 : level < 144 ? 1 : 2
                 bands[band].append(effectiveY)
                 if min(a.coverage[cell], b.coverage[cell]) > 250 {
@@ -243,17 +252,24 @@ struct CameraGrain {
         // At the same displayed brightness, the ISP may denoise a face and a
         // distant wall differently. Prefer stationary, independently verified
         // presenter patches when they cover a band. Otherwise use the sensor field.
-        var raw = SIMD4<Float>.zero
+        var raw = [Float?](repeating: nil, count: 4)
         for band in 0..<4 {
             let minimum = band == 3 ? 12 : 8
-            let trusted = foregroundBands[band].count >= minimum ? foregroundBands[band] : bands[band]
-            if trusted.count >= minimum { raw[band] = median(trusted) }
+            guard bands[band].count >= minimum else { continue }
+            let field = median(bands[band])
+            // Moving fabric can pass the flatness test. Bound a presenter
+            // outlier by the same exposure band across the sensor.
+            if foregroundBands[band].count >= minimum {
+                raw[band] = min(median(foregroundBands[band]), 1.5 * field + 0.35)
+            } else {
+                raw[band] = field
+            }
         }
         // Busy real rooms can split flat patches across brightness bands without
         // reaching 8 in any single band. Pool verified non-deep patches as fallback.
-        if raw.x == 0 && raw.y == 0 && raw.z == 0 {
+        if raw[0] == nil && raw[1] == nil && raw[2] == nil {
             let pooled = median(bands[0] + bands[1] + bands[2])
-            raw.x = pooled; raw.y = pooled; raw.z = pooled
+            for band in 0..<3 { raw[band] = pooled }
         }
         let luma = fillMissingBands(raw)
         let chroma = SIMD2(crReadings.count >= 8 ? median(crReadings) : 0,
@@ -304,13 +320,13 @@ struct CameraGrain {
         estimates.append(observed)
         if estimates.count > 3 { estimates.removeFirst() }
         guard estimates.count == 3 else { return }
-        var accepted = SIMD4<Float>.zero
+        var consensus = [Float?](repeating: nil, count: 4)
         for band in 0..<4 {
             let values = estimates.map { $0.luma[band] }.sorted()
             guard values[2]-values[0] <= max(0.25, 0.2*values[1]) else { continue }
-            accepted[band] = values[1]
+            consensus[band] = values[1]
         }
-        accepted = Self.fillMissingBands(accepted)
+        let accepted = Self.fillMissingBands(consensus)
         var acceptedChroma = SIMD2<Float>.zero
         for c in 0..<2 {
             let values = estimates.map { $0.chroma[c] }.sorted()
