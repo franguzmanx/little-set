@@ -39,7 +39,7 @@ struct RoomTone {
     // Compare displayed photographs, after seat exposure and the room's
     // view transform. Percentiles resist isolated lamps and specular pixels.
     struct Daylight {
-        let black, shadow, highlight, spread: Float
+        let black, shadow, upperMid, highlight, spread: Float
         let warmth: Float?
         let faceKey: Float?
 
@@ -50,6 +50,7 @@ struct RoomTone {
             let sorted = y.sorted()
             black = sorted[y.count / 100]
             shadow = sorted[y.count / 20]
+            upperMid = sorted[3 * y.count / 4]
             highlight = sorted[19 * y.count / 20]
             let chroma = rgb.map { $0.max() - $0.min() }
             spread = chroma.sorted()[4 * y.count / 5]
@@ -95,22 +96,58 @@ struct RoomTone {
             return min(0.29, (white - h) / (h * (1 - h * h * h)))
         }
 
+        private func desaturation(for room: Daylight) -> Float {
+            spread > 0.05 ? min(0.25, max(0, 0.65 * (1 - spread / max(0.01, room.spread)))) : 0
+        }
+
+        // A lamp or a view of the sky can dominate the bright tail. Require
+        // a broad lit area in the camera frame as well as a resolved face.
+        // Allow half a stop of falloff from that area into the room.
+        func interiorCorrection(for room: Daylight) -> SIMD4<Float> {
+            guard let faceKey, upperMid > 0.5, highlight - shadow > 0.4,
+                  room.highlight > 0.35 else { return .zero }
+            let mid = room.upperMid
+            let target = min(upperMid / 1.17, faceKey, 0.75)
+            // Leave a quarter stop for brighter parts of the wall and sky.
+            let white = min(highlight / 1.08, 0.88)
+            let high = room.highlight
+            var lift: Float = 0
+            if mid > 0.25, mid < target, high < white {
+                // Bound the same monotone curve at both measured levels.
+                let midLift = (target - mid) / (mid * (1 - mid * mid * mid))
+                let highLift = (white - high) / (high * (1 - high * high * high))
+                lift = min(0.29, midLift, highLift)
+            }
+            return SIMD4(0, -lift, desaturation(for: room), 0)
+        }
+
         func correction(for room: Daylight) -> SIMD4<Float> {
             guard highlight > 0.65, highlight - shadow > 0.4, room.highlight > 0.65 else { return .zero }
             // Require both lower percentiles to agree before raising the toe.
             let lift = max(0, min(0.10, 0.8 * (shadow - room.shadow), 1.6 * (black - room.black)))
             let roll = max(0, min(0.065, 0.7 * (room.highlight - highlight)))
-            let desaturate = spread > 0.05 ? min(0.25, max(0, 0.65 * (1 - spread / max(0.01, room.spread)))) : 0
             var tint: Float = 0
             if let warmth, let other = room.warmth {
                 tint = min(0.018, max(-0.018, (warmth - other) * 0.30))
             }
-            return SIMD4(lift, roll, desaturate, tint)
+            return SIMD4(lift, roll, desaturation(for: room), tint)
         }
     }
 
     private var opening: SIMD4<Float>?
     private var windowLift: Float?
+    private(set) var interiorCamera: Daylight?
+    private var interior: (seatEV: Double, fit: SIMD4<Float>)?
+
+    func needsInterior(seatEV: Double) -> Bool {
+        interior?.seatEV != seatEV
+    }
+
+    mutating func observeInterior(camera: Daylight?, room: Daylight?, seatEV: Double) {
+        guard needsInterior(seatEV: seatEV), let camera, let room else { return }
+        interiorCamera = camera
+        interior = (seatEV, camera.interiorCorrection(for: room))
+    }
 
     func needsDaylight(stableCheeks: Bool) -> Bool {
         windowLift == nil || (stableCheeks && opening == nil)
@@ -157,6 +194,7 @@ struct RoomTone {
     mutating func startRoom(from previous: Self) {
         self = Self()
         cameraWhite = previous.cameraWhite
+        interiorCamera = previous.interiorCamera
     }
 
     mutating func observeBlack(presenter: DarkMaterial?, material: DarkMaterial?) {
@@ -246,11 +284,11 @@ struct RoomTone {
     mutating func step(_ elapsed: Double, daylight: Double = 1, validFrame: Bool = true) {
         // Motion pauses new readings, but a settled daylight target must
         // finish its transition even when the presenter starts moving.
-        if let windowLift {
+        if windowLift != nil || interior != nil {
             var fit = opening ?? .zero
             // Positive y rolls off bright windows, negative y opens dim ones.
-            if windowLift > 0 { fit.y = -windowLift }
-            let goal = fit * Float(daylight)
+            if let windowLift, windowLift > 0 { fit.y = -windowLift }
+            let goal = fit * Float(daylight) + (interior?.fit ?? .zero) * Float(1 - daylight)
             value.daylight += (goal - value.daylight) * Float(-expm1(-max(0, elapsed) / 0.45))
             if simd_abs(value.daylight - goal).max() < 0.0005 { value.daylight = goal }
         }

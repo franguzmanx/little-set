@@ -76,6 +76,69 @@ final class RoomToneTests: XCTestCase {
         XCTAssertEqual(tone.value.daylight, .zero)
     }
 
+    func testBlueHourFitsTheInteriorOnceAtEachSeatExposure() throws {
+        func field(_ mid: Float, _ high: Float, chroma: Float = 0.1, key: Float? = nil) throws -> RoomTone.Daylight {
+            let shadow = [SIMD3<Float>](repeating: .init(repeating: 0.04), count: 100)
+            let wall = [SIMD3<Float>](repeating: .init(mid + chroma / 2, mid, mid - chroma / 2), count: 200)
+            let lights = [SIMD3<Float>](repeating: .init(repeating: high), count: 30)
+            return try XCTUnwrap(RoomTone.Daylight(rgb: shadow + wall + lights, faceKey: key))
+        }
+        let camera = try field(0.78, 0.85, key: 0.80)
+        let dim = try field(0.34, 0.53, chroma: 0.23)
+        let balanced = try field(0.71, 0.82)
+        XCTAssertEqual(camera.interiorCorrection(for: balanced), .zero)
+        XCTAssertEqual(camera.interiorCorrection(for: try field(0.51, 0.94)).y, 0)
+        XCTAssertEqual(try field(0.26, 0.92, key: 0.72).interiorCorrection(for: dim), .zero)
+        XCTAssertEqual(try field(0.78, 0.85).interiorCorrection(for: dim), .zero)
+
+        var tone = RoomTone()
+        tone.observeInterior(camera: camera, room: dim, seatEV: 0)
+        tone.step(5, daylight: 0, validFrame: false)
+        XCTAssertLessThan(tone.value.daylight.y, 0)
+        XCTAssertGreaterThan(tone.value.daylight.z, 0)
+        let ramp = render((0...255).map(Float.init), tone)
+        XCTAssertEqual(ramp[12], 12, accuracy: 0.01)
+        XCTAssertGreaterThan(ramp[128], 150)
+        XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
+        XCTAssertEqual(ramp[255], 255, accuracy: 0.01)
+
+        let held = tone.value
+        tone.observeInterior(camera: camera, room: balanced, seatEV: 0)
+        tone.step(5, daylight: 0)
+        XCTAssertEqual(tone.value, held)
+        tone.step(5, daylight: 0.5)
+        XCTAssertEqual(tone.value.daylight, held.daylight * 0.5)
+        tone.step(5, daylight: 1)
+        XCTAssertEqual(tone.value.daylight, .zero)
+        tone.observeInterior(camera: camera, room: balanced, seatEV: 0.5)
+        tone.step(5, daylight: 0)
+        XCTAssertEqual(tone.value.daylight, .zero)
+        tone.startRoom(from: tone)
+        XCTAssertTrue(tone.needsInterior(seatEV: 0.5))
+        XCTAssertEqual(tone.interiorCamera?.faceKey, camera.faceKey)
+        tone.observeInterior(camera: tone.interiorCamera, room: dim, seatEV: 0.5)
+        tone.step(5, daylight: 0, validFrame: false)
+        XCTAssertEqual(tone.value, held)
+    }
+
+    func testRoomSwitchCarriesOnlyAcceptedCheeksUntilLightingChanges() {
+        let face = RoomMatch.Face(luminance: 0.36, side: -0.02)
+        var hold = SeatExposureHold()
+        XCTAssertFalse(hold.lightChanged(lux: 20))
+        XCTAssertNil(hold.exposure(in: "first", measuredEV: nil, face: face))
+        XCTAssertNil(hold.meteredFace)
+        XCTAssertEqual(hold.exposure(in: "first", measuredEV: 0.5, face: face), 0.5)
+        hold.invalidate("second")
+        XCTAssertNil(hold.cached(in: "second"))
+        XCTAssertEqual(hold.meteredFace?.luminance, face.luminance)
+        XCTAssertTrue(hold.lightChanged(lux: 30))
+        XCTAssertNil(hold.meteredFace)
+        XCTAssertFalse(hold.lightChanged(lux: nil, faceLuminance: 0.36))
+        XCTAssertEqual(hold.exposure(in: "second", measuredEV: 0.2, face: face), 0.2)
+        XCTAssertTrue(hold.lightChanged(lux: nil, faceLuminance: 0.15))
+        XCTAssertNil(hold.meteredFace)
+    }
+
     func testFaceReferenceExcludesTheBrightWindowAndSpeculars() throws {
         let grid = RoomTone.Range.grid
         let box = CGRect(x: 12, y: 30, width: 24, height: 18)

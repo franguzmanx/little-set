@@ -83,6 +83,7 @@ struct SeatExposureHold {
     private var referenceLux: Double?
     private var referenceFace: Double?
     private var exposures: [String: Double] = [:]
+    private(set) var meteredFace: RoomMatch.Face?
 
     mutating func lightChanged(lux: Double?, faceLuminance: Double? = nil) -> Bool {
         if let lux, lux.isFinite, lux >= 0 {
@@ -94,6 +95,7 @@ struct SeatExposureHold {
             self.referenceLux = reading
             self.referenceFace = faceLuminance
             exposures.removeAll()
+            meteredFace = nil
             return true
         }
         // Without an ambient light sensor (desktop Mac, Continuity Camera, USB webcam),
@@ -103,6 +105,7 @@ struct SeatExposureHold {
             guard abs(log2(face / referenceFace)) >= 0.5 else { return false }
             self.referenceFace = face
             exposures.removeAll()
+            meteredFace = nil
             return true
         }
         return false
@@ -110,10 +113,11 @@ struct SeatExposureHold {
 
     func cached(in room: String) -> Double? { exposures[room] }
 
-    mutating func exposure(in room: String, measuredEV: Double?) -> Double? {
+    mutating func exposure(in room: String, measuredEV: Double?, face: RoomMatch.Face? = nil) -> Double? {
         if let held = exposures[room] { return held }
         guard let measuredEV, measuredEV.isFinite else { return nil }
         exposures[room] = measuredEV
+        meteredFace = face
         return measuredEV
     }
 

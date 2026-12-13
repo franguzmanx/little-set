@@ -1742,7 +1742,7 @@ final class Stage {
         nightReference = (dayLight.seat, ratio)
     }
 
-    private func meterRoom(seat: Double, exposure: CGFloat) {
+    private func meterRoom(seat: Double, exposure: CGFloat, face: RoomMatch.Face) {
         let time = lastCaptureTime ?? 0
         if time >= nextSurfaceTime {
             sampleSurfaces(exposure: exposure)
@@ -1751,15 +1751,15 @@ final class Stage {
         func sceneLevel(_ display: Float) -> Double? {
             roomView.usesCameraCurve && !camCurve ? Double(display) : neutralResponse.sceneLevel(display)
         }
-        let face = roomMatch.exposureFace, dayShare = sx.daylightShare, highlight = sceneLevel(0.95)
+        let dayShare = sx.daylightShare, highlight = sceneLevel(0.95)
         func faceLevel(daylight: Double) -> Double? {
-            face?.exposureLevel(confirmedSide: sx.direction.accepted, daylight: daylight, sceneLevel: sceneLevel)
+            face.exposureLevel(confirmedSide: sx.direction.accepted, daylight: daylight, sceneLevel: sceneLevel)
         }
         func preferredEV(_ response: RoomView.ExposureResponse?) -> Double {
             // Only lift a light/neutral surveyed wall (>= 0.22 linear display at 1x)
             // and bound the lift to +0.45 EV so dark-painted walls (e.g. Green Study)
             // are never washed out to cheek brightness.
-            guard surfaceMeter?.surveyedWall == true, let face, let response,
+            guard surfaceMeter?.surveyedWall == true, let response,
                   response.displayLevel(at: 1) >= 0.22,
                   let gain = response.sceneLevel(face.luminance), gain > 1 else { return 0 }
             return min(0.45, log2(gain))
@@ -2075,14 +2075,19 @@ final class Stage {
         }
         let firstRoomFrame = enteringRoom
         var heldEV: Double? = sx.driven ? seatHold.cached(in: directory) : nil
-        if sx.driven, toneOpening.validFrame, let face = roomMatch.exposureFace {
-            meterRoom(seat: seatY, exposure: expo)
+        // AWB or motion can interrupt the cheek window during a switch.
+        // Reuse the accepted reading, never the outgoing room's exposure.
+        let switchingInterior = enteringRoom && toneOpening.settled && sx.daylightShare == 0
+            && lensFace != nil && roomMatch.face != nil
+        let currentFace = toneOpening.validFrame ? roomMatch.exposureFace : nil
+        if sx.driven, let face = currentFace ?? (switchingInterior ? seatHold.meteredFace : nil) {
+            meterRoom(seat: seatY, exposure: expo, face: face)
             // Directional daylight uses both cheeks. Do not lock an opening
             // estimate made before that measurement has qualified.
             let ready = sx.daylightShare == 0 || abs(Double(face.side)) <= StateRule.softSide || sx.direction.accepted != nil
             let hasHeadroom = roomExposure.targetEV <= 0 || activeWall.peak != nil
             let measured = ready && seatY > 0 && hasHeadroom ? roomExposure.targetEV : nil
-            heldEV = seatHold.exposure(in: directory, measuredEV: measured)
+            heldEV = seatHold.exposure(in: directory, measuredEV: measured, face: face)
             if let heldEV, abs((roomExposure.heldTarget ?? log2(roomExposure.seatGain)) - heldEV) > 0.000001 {
                 tone.clearBlack()
                 nextToneTime = -.infinity
@@ -2133,8 +2138,11 @@ final class Stage {
         }
         tone.step(captureInterval, daylight: sx.daylightShare, validFrame: toneOpening.validFrame)
         let stableCheeks = roomMatch.exposureFace != nil
-        let fitDaylight = tone.needsDaylight(stableCheeks: stableCheeks) && toneOpening.validFrame && sx.driven
-            && sx.daylightShare > 0 && lensFace != nil && roomMatch.face != nil && tonePlate != nil
+        let canFit = toneOpening.validFrame && sx.driven && lensFace != nil && roomMatch.face != nil && tonePlate != nil
+        let fitDaylight = canFit && sx.daylightShare > 0 && tone.needsDaylight(stableCheeks: stableCheeks)
+        let seatEV = heldEV ?? 0
+        let fitInterior = (canFit || (switchingInterior && tone.interiorCamera != nil))
+            && sx.driven && tonePlate != nil && sx.daylightShare < 1 && tone.needsInterior(seatEV: seatEV)
         let local = camMatch && matchLocal ? localWant : 0, sat = camMatch && matchSat ? satWant : CGFloat(captureResponse.saturation)
         let nextLocal: CGFloat, nextSat: CGFloat
         if toneOpening.validFrame {
@@ -2147,7 +2155,7 @@ final class Stage {
             nextSat = abs(sat - satNow) < 0.002 ? sat : satNow
         }
         let willUseRoomFinish = sparseOutputAvailable && glare == nil && exposure != nil && nextLocal == 0 && nextSat == 1 && finish && cameraEdges
-        let canCacheGraded = !fitDaylight && !castsShadow && !willUseRoomFinish && !camMatch && heldBase != nil && glare == nil && replayProbe == nil && fgEmpty
+        let canCacheGraded = !fitDaylight && !fitInterior && !castsShadow && !willUseRoomFinish && !camMatch && heldBase != nil && glare == nil && replayProbe == nil && fgEmpty
         let gradedKey = heldBase.map {
             GradedRoomKey(base: ObjectIdentifier($0), balance: balance, camOn: camOn, camCurve: camCurve,
                           knee: knee, white: white, whitePoint: roomWhitePoint, finish: finish,
@@ -2166,6 +2174,15 @@ final class Stage {
                 glare = glare.map { scaled($0, gains) }
             }
             replayProbe?("plates", B)
+            if fitInterior {
+                // Meter at the final seat gain, independent of its easing,
+                // user trim and transient camera exposure. A late cheek
+                // reading replaces the provisional 1x measurement once.
+                let reference = roomView.render(B, glare: glare ?? dark, sensor: sensor, center: mid,
+                                                gain: CGFloat(exp2(seatEV)), extent: ext)
+                let camera = tone.interiorCamera ?? RoomTone.Daylight(image: frame.cropped(to: ext), face: lensFace)
+                tone.observeInterior(camera: camera, room: RoomTone.Daylight(image: reference), seatEV: seatEV)
+            }
             if camOn || cameraGain != 1 {
                 // Replay probes only: "optics" is the set after gain, corner darkening and glare (the lens), before the room's
                 // view transform. The camera kernel with the curve parked far above any light. The output is unchanged.
