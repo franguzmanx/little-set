@@ -41,9 +41,11 @@ struct RoomTone {
     struct Daylight {
         let black, shadow, highlight, spread: Float
         let warmth: Float?
+        let faceKey: Float?
 
-        init?(rgb: [SIMD3<Float>]) {
+        init?(rgb: [SIMD3<Float>], faceKey: Float? = nil) {
             guard rgb.count >= 256 else { return nil }
+            self.faceKey = faceKey
             let y = rgb.map { simd_dot($0, SIMD3(0.2126, 0.7152, 0.0722)) }
             let sorted = y.sorted()
             black = sorted[y.count / 100]
@@ -59,14 +61,38 @@ struct RoomTone {
             warmth = pale.count >= y.count / 12 ? median(pale) : nil
         }
 
-        init?(image: CIImage) {
+        init?(image: CIImage, face: CGRect? = nil, context: CIContext = ciContext) {
             let box = Range.grid
             var rgba = [SIMD4<UInt8>](repeating: .zero, count: Int(box.width * box.height))
-            ciContext.render(Range.thumbnail(image), toBitmap: &rgba, rowBytes: Int(box.width) * 4,
-                             bounds: box, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-            self.init(rgb: rgba.compactMap { p in
-                p.w == 255 ? SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)) / 255 : nil
-            })
+            context.render(Range.thumbnail(image), toBitmap: &rgba, rowBytes: Int(box.width) * 4,
+                           bounds: box, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            // Vision starts at the lower left, the rendered bitmap at the top.
+            // Stay inside the face and exclude isolated reflections.
+            let toPixels = CGAffineTransform(a: box.width, b: 0, c: 0, d: -box.height, tx: 0, ty: box.height)
+            let inset = face.map { $0.insetBy(dx: $0.width * 0.16, dy: $0.height * 0.16).applying(toPixels) }
+            let width = Int(box.width)
+            var skin = [Float]()
+            var rgb = [SIMD3<Float>]()
+            for (i, p) in rgba.enumerated() where p.w == 255 {
+                let color = SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)) / 255
+                rgb.append(color)
+                if let inset, inset.contains(CGPoint(x: CGFloat(i % width) + 0.5, y: CGFloat(i / width) + 0.5)) {
+                    skin.append(simd_dot(color, SIMD3(0.2126, 0.7152, 0.0722)))
+                }
+            }
+            self.init(rgb: rgb, faceKey: skin.count >= 24 ? skin.sorted()[9 * skin.count / 10] : nil)
+        }
+
+        // In an interior exposed for the presenter, leave roughly half a
+        // stop above the lit side of the face. Limit that reference by the
+        // camera's own bright surfaces and leave room for speculars.
+        func windowLift(for room: Daylight) -> Float {
+            guard let faceKey, highlight > 0.65, highlight - shadow > 0.4 else { return 0 }
+            let white = min(0.91, faceKey * 1.17, highlight + 0.035)
+            let h = room.highlight
+            guard h > 0.65, h < white else { return 0 }
+            // Solve the display curve at the room's 95th percentile.
+            return min(0.29, (white - h) / (h * (1 - h * h * h)))
         }
 
         func correction(for room: Daylight) -> SIMD4<Float> {
@@ -84,11 +110,17 @@ struct RoomTone {
     }
 
     private var opening: SIMD4<Float>?
-    var needsDaylight: Bool { opening == nil }
+    private var windowLift: Float?
 
-    mutating func observeDaylight(camera: Daylight?, room: Daylight?) {
-        guard needsDaylight, let camera, let room else { return }
-        opening = camera.correction(for: room)
+    func needsDaylight(stableCheeks: Bool) -> Bool {
+        windowLift == nil || (stableCheeks && opening == nil)
+    }
+
+    mutating func observeDaylight(camera: Daylight?, room: Daylight?, stableCheeks: Bool = true) {
+        guard let camera, let room else { return }
+        // Meter the key once, even when a turn delays the two-cheek colour fit.
+        if windowLift == nil { windowLift = camera.windowLift(for: room) }
+        if stableCheeks, opening == nil { opening = camera.correction(for: room) }
     }
 
     struct Fit: Equatable {
@@ -211,12 +243,18 @@ struct RoomTone {
         sampled = true
     }
 
-    mutating func step(_ elapsed: Double, daylight: Double = 1) {
-        if let opening {
-            let goal = opening * Float(daylight)
+    mutating func step(_ elapsed: Double, daylight: Double = 1, validFrame: Bool = true) {
+        // Motion pauses new readings, but a settled daylight target must
+        // finish its transition even when the presenter starts moving.
+        if let windowLift {
+            var fit = opening ?? .zero
+            // Positive y rolls off bright windows, negative y opens dim ones.
+            if windowLift > 0 { fit.y = -windowLift }
+            let goal = fit * Float(daylight)
             value.daylight += (goal - value.daylight) * Float(-expm1(-max(0, elapsed) / 0.45))
             if simd_abs(value.daylight - goal).max() < 0.0005 { value.daylight = goal }
         }
+        guard validFrame else { return }
         let blend = Float(-expm1(-max(0, elapsed) / 4))
         value.source += (target.source - value.source) * blend
         value.destination += (target.destination - value.destination) * blend
@@ -241,9 +279,14 @@ struct RoomTone {
             vec3 e = vec3(roomEncode(rgb.r), roomEncode(rgb.g), roomEncode(rgb.b));
             float luma = clamp(dot(e, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
             float lift = s.z > 0.0 ? 0.0 : look.x * (1.0 - luma) * (1.0 - luma);
-            float roll = shoulder > 0.0 ? 0.0 : look.y * luma * luma;
+            float roll = shoulder > 0.0 ? 0.0 : max(look.y, 0.0) * luma * luma;
             vec3 tint = vec3(1.0, -0.1963, -1.0) * (4.0 * luma * (1.0 - luma) * look.w);
             e = max(vec3(0.0), mix(e, vec3(luma), look.z) + vec3(lift - roll) + tint);
+            if (look.y < 0.0) {
+                // x + k*x*(1-x^3) is monotone for k < 1/3 and fixes white.
+                vec3 headroom = max(vec3(0.0), vec3(1.0) - e*e*e);
+                e += (-look.y * smoothstep(0.08, 0.25, luma)) * e * headroom;
+            }
             rgb = vec3(roomDecode(e.r), roomDecode(e.g), roomDecode(e.b));
         }
         float end = join.y;

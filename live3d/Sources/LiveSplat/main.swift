@@ -2131,9 +2131,10 @@ final class Stage {
                 nextToneTime = time + 5
             }
         }
-        if toneOpening.validFrame { tone.step(captureInterval, daylight: sx.daylightShare) }
-        let fitDaylight = tone.needsDaylight && toneOpening.validFrame && sx.driven
-            && sx.daylightShare > 0 && roomMatch.exposureFace != nil && tonePlate != nil
+        tone.step(captureInterval, daylight: sx.daylightShare, validFrame: toneOpening.validFrame)
+        let stableCheeks = roomMatch.exposureFace != nil
+        let fitDaylight = tone.needsDaylight(stableCheeks: stableCheeks) && toneOpening.validFrame && sx.driven
+            && sx.daylightShare > 0 && lensFace != nil && roomMatch.face != nil && tonePlate != nil
         let local = camMatch && matchLocal ? localWant : 0, sat = camMatch && matchSat ? satWant : CGFloat(captureResponse.saturation)
         let nextLocal: CGFloat, nextSat: CGFloat
         if toneOpening.validFrame {
@@ -2182,8 +2183,8 @@ final class Stage {
             // Meter what the camera sees, including the room view transform
             // and current framing. A missing wall survey must not veto this fit.
             if fitDaylight {
-                tone.observeDaylight(camera: RoomTone.Daylight(image: frame.cropped(to: ext)),
-                                     room: RoomTone.Daylight(image: B.cropped(to: ext)))
+                tone.observeDaylight(camera: RoomTone.Daylight(image: frame.cropped(to: ext), face: lensFace),
+                                     room: RoomTone.Daylight(image: B.cropped(to: ext)), stableCheeks: stableCheeks)
             }
             if tonePlate != nil {
                 B = tone.apply(B)

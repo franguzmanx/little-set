@@ -43,6 +43,53 @@ final class RoomToneTests: XCTestCase {
         XCTAssertEqual(tone.value.daylight, .zero)
     }
 
+    func testDaylightOpensDimWindowsWithoutClippingOrFollowingPose() throws {
+        func field(_ high: Float, key: Float? = nil) throws -> RoomTone.Daylight {
+            let dark = [SIMD3<Float>](repeating: .init(repeating: 0.05), count: 300)
+            let light = [SIMD3<Float>](repeating: .init(repeating: high), count: 100)
+            return try XCTUnwrap(RoomTone.Daylight(rgb: dark + light, faceKey: key))
+        }
+        let camera = try field(0.92, key: 0.82)
+        let dim = try field(0.76)
+        XCTAssertEqual(try field(0.92).windowLift(for: dim), 0)
+        XCTAssertEqual(try field(0.92, key: 0.52).windowLift(for: dim), 0)
+        XCTAssertEqual(camera.windowLift(for: try field(0.95)), 0)
+        XCTAssertEqual(camera.windowLift(for: try field(0.48)), 0)
+
+        var tone = RoomTone()
+        tone.observeDaylight(camera: camera, room: dim, stableCheeks: false)
+        tone.step(1.0 / 30)
+        tone.step(5, validFrame: false)
+        XCTAssertFalse(tone.needsDaylight(stableCheeks: false))
+        XCTAssertTrue(tone.needsDaylight(stableCheeks: true))
+        let ramp = render((0...255).map(Float.init), tone)
+        XCTAssertEqual(ramp[12], 12, accuracy: 0.01)
+        XCTAssertGreaterThan(ramp[128], 150)
+        XCTAssertGreaterThan(ramp[194], 220)
+        XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
+        XCTAssertEqual(ramp[255], 255, accuracy: 0.01)
+        let held = tone.value.daylight.y
+        tone.observeDaylight(camera: dim, room: dim)
+        tone.step(5)
+        XCTAssertEqual(tone.value.daylight.y, held)
+        tone.step(5, daylight: 0)
+        XCTAssertEqual(tone.value.daylight, .zero)
+    }
+
+    func testFaceReferenceExcludesTheBrightWindowAndSpeculars() throws {
+        let grid = RoomTone.Range.grid
+        let box = CGRect(x: 12, y: 30, width: 24, height: 18)
+        func tile(_ level: CGFloat, _ rect: CGRect) -> CIImage {
+            CIImage(color: CIColor(red: level, green: level, blue: level, colorSpace: srgb)!).cropped(to: rect)
+        }
+        let camera = tile(1, CGRect(x: 20, y: 36, width: 2, height: 2))
+            .composited(over: tile(0.78, box)).composited(over: tile(0.96, grid))
+        let face = box.applying(CGAffineTransform(scaleX: 1 / grid.width, y: 1 / grid.height))
+        let reading = try XCTUnwrap(RoomTone.Daylight(image: camera, face: face, context: CIContext()))
+        XCTAssertEqual(try XCTUnwrap(reading.faceKey), 0.78, accuracy: 0.005)
+        XCTAssertEqual(reading.highlight, 0.96, accuracy: 0.005)
+    }
+
     private func patch(_ low: Float, _ black: Float, _ high: Float) throws -> DarkMaterial {
         // With 1001 samples these ranks are the 2nd, 11th and 51st values.
         let levels = [low, low] + Array(repeating: black, count: 9)
