@@ -12,7 +12,8 @@ final class FastWaveFingerHazeTests: XCTestCase {
         frame: Int,
         useMetal: Bool,
         metalOutput: MetalRoomOutput? = nil,
-        explicitHistory: CIImage? = nil
+        explicitHistory: CIImage? = nil,
+        sensorFace: CGRect? = nil
     ) throws -> [Float] {
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.linearSRGB))
         let extent = person.extent
@@ -46,6 +47,7 @@ final class FastWaveFingerHazeTests: XCTestCase {
                 patched.seedScale = inputs.seedScale
                 inputs = patched
             }
+            inputs.sensorFace = sensorFace
             XCTAssertTrue(output.submit(inputs, into: buffer) { ok, _ in
                 XCTAssertTrue(ok)
                 complete.fulfill()
@@ -108,6 +110,46 @@ final class FastWaveFingerHazeTests: XCTestCase {
         XCTAssertEqual(level(125), 0.5, accuracy: 0.01)
     }
 
+    func testHairReconstructionFollowsTheFaceAndRejectsStraightJoints() throws {
+        let w = 2016, h = 1512
+        let extent = CGRect(x: 0, y: 0, width: w, height: h)
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // Repeat the same fine texture below the face. Only the upper copy
+        // belongs to the hair. The last three pixels of the curl have no matte.
+        func sample(_ x: Int, _ y: Int, mask: Bool) -> SIMD4<Float> {
+            let dy = y % 600 - 400
+            if x < 980 { return gray(mask ? 1 : 0.04) }
+            if abs(dy) < 40 && x < 996 && (x - dy / 3) % 7 < 4 {
+                return gray(mask ? 0.85 : 0.06)
+            }
+            if abs(dy) < 10 && x == 999 - dy * dy / 12 {
+                return gray(mask ? (x > 996 ? 0 : 0.45) : 0.22)
+            }
+            if x == 1004 && abs(dy) < 16 { return gray(mask ? 0.6 : 0.02) }
+            if x == 999 && dy > 12 { return gray(mask ? 0 : 0.43) }
+            return gray(mask ? 0 : 0.60)
+        }
+        let photo = try makeImage(width: w, height: h) { sample($0, $1, mask: false) }
+        let mask = try makeImage(width: w, height: h) { sample($0, $1, mask: true) }
+        let room = CIImage(color: .white).cropped(to: extent)
+        let renderer = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
+        func render(_ face: CGRect?) throws -> [Float] {
+            try renderComposite(edge: SubjectEdge(), room: room, person: photo, mask: mask,
+                                frame: 0, useMetal: true, metalOutput: renderer, sensorFace: face)
+        }
+        // CIImage bitmap rows run down from the top. Vision uses bottom-up sensor coordinates.
+        let hair = try render(CGRect(x: 640, y: 820, width: 340, height: 340))
+        let baseline = try render(nil)
+        XCTAssertLessThan(rgb(hair, width: w, x: 999, y: 400).x, 0.8)
+        XCTAssertEqual(rgb(baseline, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
+        XCTAssertEqual(rgb(hair, width: w, x: 1004, y: 400).x, 1, accuracy: 0.01)
+        for y in 416...445 {
+            XCTAssertEqual(rgb(hair, width: w, x: 999, y: y).x, 1, accuracy: 0.01)
+        }
+        let lower = (4 * w * 950)..<(4 * w * 1050)
+        XCTAssertTrue(hair[lower].elementsEqual(baseline[lower]))
+    }
+
     func testMetalKeepsFlatFingerEdgesWithinCameraAndRoomExposure() throws {
         let width = 2016, height = 1512
         let extent = CGRect(x: 0, y: 0, width: width, height: height)
@@ -126,7 +168,8 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
         let mask = CIImage(bitmapData: Data(alpha), bytesPerRow: width, size: extent.size, format: .L8, colorSpace: nil)
         let pixels = try renderComposite(edge: SubjectEdge(), room: flat(0.28), person: flat(0.18),
-                                         mask: mask, frame: 0, useMetal: true)
+                                         mask: mask, frame: 0, useMetal: true,
+                                         sensorFace: CGRect(x: 1000, y: 570, width: 380, height: 380))
         // Allow one sRGB output code of quantization in the linear readback.
         let background = rgb(pixels, width: width, x: 20, y: 20).x
         var fringe = 0

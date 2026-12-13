@@ -672,7 +672,97 @@ float4 widenSeed(Tex seed, float2 coord, float4 base, float3 targetRgb) {
     float outA = clamp(accA, 0.0f, 1.0f);
     return float4((accRgb / accW) * outA, outA);
 }
+// The matte can find a lock of hair without resolving its individual strands.
+// Estimate a shared backdrop for the lock, then solve opacity per sensor pixel.
+// Use only tiles within two of the boundary: the ridge pass covers seven, so
+// all samples in the 48 px radius have been written for this frame.
+kernel void sampleHairBackdrop(Tex photo [[texture(1)]], Tex lines [[texture(8)]],
+                               texture2d<float, access::write> backdrop [[texture(13)]],
+                               constant float4 &face [[buffer(14)]],
+                               device const uint *flags [[buffer(13)]], constant uint4 &dims [[buffer(6)]],
+                               uint2 p [[thread_position_in_grid]]) {
+    float2 center = (float2(p) + 0.5) * 8.0;
+    // Vision bounds the face, excluding the crown. Fade before the shoulders.
+    float2 offset = (center - face.xy) / max(face.zw, float2(1));
+    float head = (1.0 - smoothstep(1.0, 1.35, abs(offset.x)))
+        * smoothstep(-.38, -.12, offset.y) * (1.0 - smoothstep(1.35, 1.7, offset.y));
+    if (face.z <= 0 || head == 0 || !(flags[(p.y / 2) * dims.x + p.x / 2] & 4u)) {
+        backdrop.write(float4(0), p);
+        return;
+    }
+    float spacing = clamp(float(photo.get_width()) / 480.0, 2.0, 8.0);
+    float3 luma = float3(.2126, .7152, .0722);
+    float4 wall = float4(0);
+    float weightedLuma = 0, structure = 0, body = 0;
+    for (int y = -6; y <= 6; y++) {
+        for (int x = -6; x <= 6; x++) {
+            float2 q = center + float2(x, y) * spacing;
+            float2 line = lines.sample(border, q).rg;
+            float3 c = photo.sample(border, q).rgb;
+            float value = sqrt(max(0.0, dot(c, luma)));
+            float falloff = exp2(-0.040 * float(x*x + y*y));
+            // Require a cluster of fine structure inside the presenter.
+            // Smooth fingers and single silhouette steps have no such ridges.
+            structure += falloff * smoothstep(.025, .11, line.x) * smoothstep(.04, .42, line.y);
+            body += falloff * smoothstep(.32, .8, line.y) * (1.0 - smoothstep(.31, .64, value));
+            // Downweight dark strands that the matte marked as background.
+            float w = falloff * (1.0 - smoothstep(.015, .28, line.y))
+                * (1.0 - smoothstep(.02, .12, line.x)) * exp2(9.0 * (value - .7));
+            wall += float4(c, 1.0) * w;
+            weightedLuma += w * value;
+        }
+    }
+    float3 color = wall.rgb / max(wall.a, .001);
+    float mean = weightedLuma / max(wall.a, .001);
+    float variance = max(0.0, dot(color, luma) - mean * mean);
+    float confidence = head * smoothstep(.12, 1.35, structure) * smoothstep(.04, 1.0, body)
+        * smoothstep(.25, 2.0, wall.a) * smoothstep(.37, .58, mean)
+        * (1.0 - smoothstep(.0018, .009, variance));
+    backdrop.write(float4(color, 1.0) * confidence, p);
+}
+
+// A joint in a cabinet can end at the hairline. Count aligned samples
+// on both sides together so the middle and the ends get the same decision.
+float straightSeam(Tex lines, Tex photo, float2 q) {
+    float best = 0;
+    for (int k = 0; k < 2; k++) {
+        float2 axis = k == 0 ? float2(0, 1) : float2(1, 0);
+        float2 side = axis.yx;
+        float aligned = 0, outside = 0;
+        for (int i = -7; i <= 7; i++) {
+            float2 p = q + axis * float(2 * i);
+            float2 line = ridgeAt(lines, p);
+            float peak = max(line.r, max(ridgeAt(lines, p - side).r, ridgeAt(lines, p + side).r));
+            float sideAlpha = max(ridgeAt(lines, p - 4 * side).g, ridgeAt(lines, p + 4 * side).g);
+            aligned += smoothstep(.22, .37, peak) * (1.0 - smoothstep(.13, .35, sideAlpha));
+            // Check narrower flanks on weak seams next to a curl. The
+            // six-pixel ridge filter can land inside the curl itself.
+            float contrast = flank(photo, p, 2.0 * side) - L(photo, p);
+            outside += smoothstep(.015, .035, contrast) * (1.0 - smoothstep(.015, .08, line.g));
+        }
+        best = max(best, max(smoothstep(4.5, 6.5, aligned), smoothstep(7.0, 10.0, outside)));
+    }
+    return best;
+}
+
+float4 resolveHair(float4 subject, Tex photo, float2 q, float2 line, float4 backdrop) {
+    float3 luma = float3(.2126, .7152, .0722);
+    float3 c = rgbAt(photo, q);
+    float3 wall = backdrop.rgb / backdrop.a;
+    float y = dot(c, luma), bg = dot(wall, luma);
+    // Keep the observed detail in dense strands. In transparent strands
+    // estimate the transmitted wall light instead of multiplying by alpha again.
+    float transmission = clamp((y - .018) / max(bg - .018, .04), 0.0, 1.0);
+    float coverage = 1.0 - transmission;
+    float3 pigment = clamp(c - wall * transmission, float3(0), float3(coverage));
+    float ridge = smoothstep(.018, .068, line.r);
+    float support = smoothstep(.0, .12, line.g);
+    float confidence = backdrop.a * max(ridge, support) * (1.0 - smoothstep(.87, .995, line.g));
+    return mix(subject, float4(pigment, coverage), confidence);
+}
+
 kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
+                  Tex hairBackdrop [[texture(13)]],
                   Tex inner [[texture(3)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
                   constant float4 *params [[buffer(9)]], Tex outer [[texture(4)]],
                   constant float4 &placement [[buffer(10)]], Tex history [[texture(6)]],
@@ -687,11 +777,18 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     SampledTex alphaS = makeMask(alpha, photo, maskParams);
     float2 q = float2(p) + 0.5;
     float nativeA = at(alphaS, q).r;
+    float2 here = ridgeAt(lines, q);
+    float4 backdrop = hairBackdrop.sample(border, q / 8.0);
+    float seam = 0;
+    if (backdrop.a > .001 && here.r > .018 && nativeA < .94)
+        seam = straightSeam(lines, photo, q) * (1.0 - smoothstep(.78, .94, nativeA));
     if (nativeA == 0) {
-        output.write(float4(0.0f), p);
+        float4 hair = float4(0);
+        if (backdrop.a > .001 && here.r > .018)
+            hair = resolveHair(hair, photo, q, here, backdrop);
+        output.write(hair * (1.0 - seam), p);
         return;
     }
-    float2 here = ridgeAt(lines, q);
     float v = 0;
     if (here.g > 0.01 && here.g < 0.80 && here.r > 0.21) {
         for (int k = 0; k < 8; k++) {
@@ -708,9 +805,12 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     float4 wideOut = (nativeA > 0.01f && nativeA < 0.985f && min(inSample.a, outSample.a) < 0.065f)
         ? widenSeed(outer, seedCoord, outSample, at(photoS, q).rgb)
         : outSample;
-    output.write(boundary(roomPixel(room, prior, grain, placed, params), photoS, alphaS,
-                          inSample, outSample, wideOut,
-                          at(history, q), traced, q), p);
+    float4 subject = boundary(roomPixel(room, prior, grain, placed, params), photoS, alphaS,
+                              inSample, outSample, wideOut, at(history, q), traced, q);
+    if (nativeA < .995 && backdrop.a > .001 && traced.r < .15)
+        subject = resolveHair(subject, photo, q, here, backdrop);
+    seam *= smoothstep(.018, .05, here.r) * smoothstep(.001, .12, backdrop.a);
+    output.write(subject * (1.0 - seam), p);
 }
 kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
                          Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],

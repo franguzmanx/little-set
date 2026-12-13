@@ -2255,6 +2255,9 @@ final class Stage {
                     frame:calls,pose:edgePose,cameraToMatte:cameraToMatte,
                     hasOwnership:hasOwnership,useMetal:sparseOutputAvailable,placement:placement) {
                 if sparseOutputAvailable {
+                    subjectEdge.metalInputs?.sensorFace = lensFace.map {
+                        $0.applying(CGAffineTransform(scaleX: W, y: H)).applying(matteToCamera)
+                    }
                     subjectEdge.metalInputs?.foregroundEmpty = fgEmpty && veto == nil
                     if handSupport == nil, !fine, let directMatte {
                         subjectEdge.metalInputs?.directMask = directMatte

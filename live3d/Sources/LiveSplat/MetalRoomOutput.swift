@@ -23,6 +23,7 @@ struct BackgroundRecord {
 struct BoundaryInputs {
     var placement = CGAffineTransform.identity
     var camera: CVPixelBuffer?
+    var sensorFace: CGRect?
     var directMask: CVPixelBuffer?
     var directMaskFlipped = false
     var directMaskInset: Float = 0
@@ -73,7 +74,7 @@ final class MetalRoomOutput {
     private var memory: (CVPixelBuffer, CVMetalTexture, MTLTexture)?
     private let historyPool: BufPool
     private let inputs: [MTLTexture]
-    private let subject, lines: MTLTexture
+    private let subject, lines, hairBackdrop: MTLTexture
     private var seeds: [MTLTexture] = []
     private var seedSize = SIMD2<Int>.zero
     private let counts: [MTLBuffer]
@@ -108,7 +109,7 @@ final class MetalRoomOutput {
             let library = try gpu.makeLibrary(source: MetalEdgeShader.source, options: nil)
             cameraInput = MetalCameraInput.requested ? MetalCameraInput(library: library) : nil
             var result = [String: MTLComputePipelineState]()
-            for name in ["clearCount", "gradeRoom", "mark", "neighbours", "seedNeighbours", "ridge", "support", "blurSeed", "edges", "placeSubject", "recordBackground"] {
+            for name in ["clearCount", "gradeRoom", "mark", "neighbours", "seedNeighbours", "ridge", "sampleHairBackdrop", "support", "blurSeed", "edges", "placeSubject", "recordBackground"] {
                 guard let function = library.makeFunction(name: name) else { return nil }
                 result[name] = try gpu.makeComputePipelineState(function: function)
             }
@@ -132,11 +133,13 @@ final class MetalRoomOutput {
               let depth = texture(.r16Float, width, height),
               let graded = texture(.rgba16Float, width, height),
               let ridge = texture(.rg16Float, sensorWidth, sensorHeight),
+              let backdrop = texture(.rgba16Float, (sensorWidth + 7) / 8, (sensorHeight + 7) / 8),
               let subject = texture(.rgba16Float, sensorWidth, sensorHeight) else { return nil }
         shadowField = field
         receiverDepth = depth
         gradedRoom = graded
         lines = ridge
+        hairBackdrop = backdrop
         self.subject = subject
         let n = ((sensorWidth + 15) / 16) * ((sensorHeight + 15) / 16)
         counts = (0..<3).compactMap { _ in gpu.makeBuffer(length: 12, options: .storageModePrivate) }
@@ -433,6 +436,14 @@ final class MetalRoomOutput {
             e.dispatchThreadgroups(indirectBuffer: counts[list], indirectBufferOffset: 0, threadsPerThreadgroup: threads)
         }
         work("ridge", 1, block)
+        e.memoryBarrier(resources: [lines])
+        let face = inFrame.sensorFace ?? .zero
+        var head = SIMD4<Float>(Float(face.midX), Float(face.midY), Float(face.width), Float(face.height))
+        e.setBytes(&head, length: MemoryLayout.size(ofValue: head), index: 14)
+        e.setTexture(hairBackdrop, index: 13)
+        kernel("sampleHairBackdrop")
+        e.dispatchThreads(MTLSize(width: hairBackdrop.width, height: hairBackdrop.height, depth: 1),
+                          threadsPerThreadgroup: halfBlock)
         if inFrame.preparedSeeds == nil {
             e.setBuffer(tiles[2], offset: 0, index: 5)
             e.setTextures([seeds[0], seeds[1]], range: 9..<11)
@@ -448,7 +459,7 @@ final class MetalRoomOutput {
             }
             e.setBuffer(tiles[1], offset: 0, index: 5)
         }
-        e.memoryBarrier(resources: [seeds[0], seeds[1], lines])
+        e.memoryBarrier(resources: [seeds[0], seeds[1], hairBackdrop])
         work("edges", 0, block)
 
         if let freshWall {
