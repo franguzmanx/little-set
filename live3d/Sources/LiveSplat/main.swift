@@ -712,7 +712,7 @@ final class Stage {
     /// noise levels measure the transfer from peak atlas codes to flat residual.
     private func measurePlate(_ sharp: CIImage, mask: ([UInt8], Int, Int), renderQueue: DispatchQueue, completion: (() -> Void)? = nil) {
         let floor = baselineLensSoftness
-        let gain = Double(setGain) * exp2(captureLuma.exposureEV)
+        let gain = Double(cameraGain)
         let settledAtlas = grainCalibration.settledAtlasID
         guard let atlasID = settledAtlas ?? (completion == nil ? nil : grainCalibration.activeAtlasID) else {
             completion?()
@@ -933,7 +933,7 @@ final class Stage {
         let room = URL(fileURLWithPath: directory).lastPathComponent
         let cctText = toneOpening.cameraCCT.map { String(format: "%.0fK", $0) } ?? "none"
         return String(format: "tone: set %@ blackOffset=%.1f followGain=%.3f seatGain=%.3f trimEV=%.2f anchor=%@ source=%@ materialP1=%@ toeShift=%.1f grainRMS=%.2f addedGrainRMS=%.2f grainChroma=%.2f/%.2f grainSource=%@ wbCast=%+.1fm camCCT=%@ frame=%@ daylightFit=%@",
-                      room, tone.blackOffset, exp2(captureLuma.exposureEV),
+                      room, tone.blackOffset, exp2(followEV),
                       roomExposure.seatGain, roomExposure.appliedEV, anchor, source, roomMaterial.map { String(format: "%.1f", 255 * $0.tail.y) } ?? "none",
                       255 * (tone.value.destination.y - tone.value.source.y), grainCalibration.rms, grainCalibration.appliedRMS,
                       grainCalibration.chromaRMS.x, grainCalibration.chromaRMS.y, grainCalibration.source,
@@ -958,7 +958,6 @@ final class Stage {
         clearPlateReference()
         recentPeople = nil
         detailConfidence = RoomBandwidth.DetailConfidence()
-        sensorFit = RoomRealism.Sensor()
         shadowSide = 0
         bandwidth = RoomBandwidth.Fit()
         protectedWallBlur = nil
@@ -1006,6 +1005,7 @@ final class Stage {
     }
 
     private func resetCameraTone() {
+        sensorFit = RoomRealism.Sensor()
         roomMaterial = nil
         roomMaterialKey = nil
         bareRoomLuma = nil
@@ -1046,11 +1046,6 @@ final class Stage {
             let adjusting = toneOpening.reason == "AWB" || toneOpening.reason == "AE" || toneOpening.reason == "exposure"
             detailConfidence.observe(stable: toneOpening.validFrame, adjusting: adjusting, seconds: captureInterval)
         }
-        if realism.exposure {
-            sensorFit.observe(seconds: metadata["exposureSeconds"] ?? capturePhoto.seconds,
-                              iso: metadata["iso"] ?? capturePhoto.iso, kelvin: toneOpening.cameraCCT,
-                              lumaEV: captureLuma.exposureEV, dt: captureInterval)
-        }
         if wasReady && !toneOpening.settled {
             resetCameraTone()
             sx.resetCamera()
@@ -1066,6 +1061,13 @@ final class Stage {
         if toneOpening.validFrame {
             if sx.driven {
                 captureLuma.observe(sample, seconds: wasReady ? captureInterval : 0)
+            }
+            // A camera can open several stops below its settled exposure.
+            // Admit the hardware reference on the same frames as the image meter.
+            if realism.exposure {
+                sensorFit.observe(seconds: metadata["exposureSeconds"] ?? capturePhoto.seconds,
+                                  iso: metadata["iso"] ?? capturePhoto.iso, kelvin: toneOpening.cameraCCT,
+                                  lumaEV: captureLuma.exposureEV, dt: captureInterval)
             }
             let hardwareOwnsWB = toneOpening.hasHardwareCCT && sx.roomK != nil
             if hardwareOwnsWB || captureResponse.castTarget == .zero {
@@ -1113,6 +1115,8 @@ final class Stage {
     var capturePhoto=CapturePhotometry()
     var measuredFX:Double?
     var setGain: CGFloat { toneOpening.settled ? roomExposure.value : 1 }
+    private var followEV: Double { realism.exposure ? sensorFit.ev : captureLuma.exposureEV }
+    var cameraGain: CGFloat { setGain * CGFloat(exp2(followEV)) }
     var m0: CGFloat { max(mean0 - base[1] * mean[1] * (1 - keyK), 1e-4) }
     /// set.json "key": scale for the key light. The key falls mostly on the person; too strong and the app, which exposes for the face, shows the room at half brightness (it read as night in daylight).
     var keyK: CGFloat = 1
@@ -1481,7 +1485,7 @@ final class Stage {
             return
         }
 
-        let gain = Double(setGain) * exp2(captureLuma.exposureEV)
+        let gain = Double(cameraGain)
         let floor = naturalLensFloor
         let resBlur = cameraResolutionBlur
         let dimBlur = lowLightBlur
@@ -2088,8 +2092,7 @@ final class Stage {
             roomExposure.step(seconds: captureInterval, enteringRoom: enteringRoom && heldEV != nil, heldEV: heldEV ?? roomExposure.heldTarget ?? log2(roomExposure.seatGain))
         }
         if !enteringRoom || heldEV != nil || calls > 2 { enteringRoom = false }
-        let cameraGain = setGain * CGFloat(exp2(realism.exposure ? sensorFit.ev : captureLuma.exposureEV))
-        if captureLuma.exposureEV != 0, tone.blackOffset > 0 {
+        if followEV != 0, tone.blackOffset > 0 {
             tone.observeBlack(presenter: nil, material: nil)
         }
         let sensor = CIVector(x: knee, y: camCurve ? roomWhitePoint : white, z: camCurve ? CamLook.whiteAt : 0, w: finish && camOn ? 0.14 : 0)
@@ -2105,7 +2108,7 @@ final class Stage {
                     tone.observeWhite(room: RoomTone.Range(image: reference))
                 }
                 // Exposure gain already follows a corroborated camera change.
-                if captureLuma.exposureEV == 0 {
+                if followEV == 0 {
                     let matKey = RoomMaterialKey(plate: ObjectIdentifier(tonePlate), balance: balance,
                                                  setGain: setGain, camCurve: camCurve, whitePoint: roomWhitePoint)
                     if roomMaterial == nil || roomMaterialKey != matKey {
@@ -2171,7 +2174,7 @@ final class Stage {
                 B = roomView.render(B, glare: glare ?? dark, sensor: sensor, center: mid, gain: cameraGain, extent: ext)
                 if !fgEmpty {
                     let frontSensor = CIVector(x: sensor.x, y: sensor.y, z: sensor.z, w: 0)
-                    F = roomView.render(F, glare: glare ?? dark, sensor: frontSensor, center: mid, gain: setGain * CGFloat(exp2(captureLuma.exposureEV)), extent: ext)
+                    F = roomView.render(F, glare: glare ?? dark, sensor: frontSensor, center: mid, gain: cameraGain, extent: ext)
                 }
             } else {
                 replayProbe?("optics", B)
@@ -3862,10 +3865,10 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 let faceExposure: String
                 if st.sx.driven {
                     let cheeks = st.roomMatch.face.map { String(format: "%.2f", $0.luminance) } ?? "sin lectura"
-                    faceExposure = " · mejillas " + cheeks + String(format: " · exposición set x%.2f", st.setGain)
+                    faceExposure = " · mejillas " + cheeks + String(format: " · exposición set x%.2f", st.cameraGain)
                 } else {
                     let face = st.faceLum.map { String(format: "%.2f", $0) } ?? "sin lectura"
-                    faceExposure = " · cara " + face + String(format: " → exposición set x%.2f", st.setGain)
+                    faceExposure = " · cara " + face + String(format: " → exposición set x%.2f", st.cameraGain)
                 }
                 let s = String(format: "SET 3D · %.0f fps · ", fps) + (0..<4).map { String(format: "%d %@ %.1f", $0 + 1, Stage.keys[$0], st.w[$0]) }.joined(separator: " · ")
                     + String(format: " · tamaño %.0f%% · reiluminar %@", st.size * 100, st.relight > 0 ? "sí" : "no") + String(format: " · luz real %+.2f · luz set %+.2f", st.realX, st.setX) + (tip.map { String(format: " · dedo %.2f,%.2f", $0.x, $0.y) } ?? "") + st.clockText + st.extraText

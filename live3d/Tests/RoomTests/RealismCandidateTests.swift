@@ -200,6 +200,24 @@ final class RealismCandidateTests: XCTestCase {
         }
     }
 
+    func testISORampCannotBrightenAnUnchangedImage() {
+        var sensor = RoomRealism.Sensor()
+        for iso in [160.0, 480, 80, 480] {
+            for _ in 0..<90 {
+                sensor.observe(seconds: 1.0/30, iso: iso, kelvin: nil, lumaEV: 0, dt: 1.0/30)
+                XCTAssertEqual(sensor.ev, 0)
+            }
+        }
+        for _ in 0..<120 {
+            sensor.observe(seconds: 1.0/30, iso: 480, kelvin: nil, lumaEV: -0.5, dt: 1.0/30)
+        }
+        XCTAssertEqual(sensor.ev, -0.5, accuracy: 0.001)
+        for _ in 0..<120 {
+            sensor.observe(seconds: 1.0/30, iso: 480, kelvin: nil, lumaEV: 0, dt: 1.0/30)
+        }
+        XCTAssertEqual(sensor.ev, 0)
+    }
+
     func testAEAndWhiteBalanceFollowRelativeChangesOnce() {
         var sensor = RoomRealism.Sensor()
         sensor.observe(seconds: 0.01, iso: 100, kelvin: 5200, lumaEV: 0, dt: 1.0/30)

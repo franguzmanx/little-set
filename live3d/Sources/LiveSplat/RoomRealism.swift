@@ -23,9 +23,16 @@ struct RoomRealism {
             if let seconds, let iso, seconds.isFinite, iso.isFinite, seconds > 0, iso > 0 {
                 let gain = log2(seconds) + log2(iso)
                 if referenceEV == nil { referenceEV = gain }
-                target = min(1.5, max(-1.5, gain - (referenceEV ?? gain)))
+                // The ISP can raise ISO to compensate for less light while
+                // leaving the picture unchanged. Follow the hardware only
+                // when the wall and presenter confirm the same exposure shift.
+                let delta = gain - (referenceEV ?? gain)
+                if delta * lumaEV > 0, abs(delta - lumaEV) <= 0.20 {
+                    target = delta
+                }
             }
             ev += step * (target - ev)
+            if target == 0, abs(ev) < 0.005 { ev = 0 }
             if let kelvin, (1800...20000).contains(kelvin) {
                 let illuminant = PersonLight.rgb(kelvin: kelvin)
                 let normalized = illuminant / illuminant.y

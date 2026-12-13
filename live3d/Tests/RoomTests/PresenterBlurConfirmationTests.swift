@@ -315,9 +315,18 @@ final class PresenterBlurConfirmationTests: XCTestCase {
 
         // Rule 5 floor & no double bokeh on DSLR sources:
         XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 0.70, matched: nil, wall: nil, ceiling: 0), 0.70, accuracy: 1e-9)
-        XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 0.70, matched: 0.82, wall: nil, ceiling: 3.40), 3.40, accuracy: 1e-9)
+        XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 0.70, matched: 0.82, wall: nil, ceiling: 1.10), 1.10, accuracy: 1e-9)
         XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.70, lens: 5.43, matched: 2.20, wall: 5.43, ceiling: 2.80), 5.43, accuracy: 1e-9,
                        "DSLR bokeh (5.43 px) must never be double-counted with sharpness ceiling (2.80 px)")
+    }
+
+    func testWindowContrastCannotOverrideMeasuredBandwidthOrWallDefocus() {
+        let modest = CameraLensFit.outputBlur(baseline: 0.70, lens: 0.70, matched: 0.82, wall: nil, ceiling: 3.40)
+        XCTAssertEqual(modest, 0.82 / PersonSharpnessCeiling.targetRatio, accuracy: 1e-9)
+        let river = CameraLensFit.outputBlur(baseline: 0.73, lens: 0.8, matched: 1.25, wall: nil, ceiling: 8.5)
+        XCTAssertEqual(river, 1.25 / PersonSharpnessCeiling.targetRatio, accuracy: 1e-9)
+        let wall = CameraLensFit.outputBlur(baseline: 0.73, lens: 0.8, matched: 1.25, wall: 3.2, ceiling: 8.5)
+        XCTAssertEqual(wall, 3.2)
     }
 
     func testPersonSharpnessCeilingMeasuresFaceHeadOnlyIgnoringTexturedClothes() throws {

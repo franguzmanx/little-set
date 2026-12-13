@@ -166,12 +166,14 @@ struct CameraLensFit {
 
     /// A fitted wall plane is the complete optical measurement. Texture on a
     /// jacket must not add another defocus pass to a shallow-focus lens.
-    /// When a live person-sharpness ceiling is supplied, enforce it monotonically
-    /// via max so the room never renders sharper than the person without double-counting bokeh.
+    /// Mean gradient also measures subject matter. A wide window frame can
+    /// retain the same integrated contrast after several pixels of defocus.
     static func outputBlur(baseline: Double, lens: Double, matched: Double?, wall: Double?, ceiling: Double? = nil) -> Double {
         let optical = max(baseline, wall ?? matched ?? lens)
-        guard let ceiling, ceiling.isFinite, ceiling > 0 else { return optical }
-        return max(optical, ceiling)
+        guard wall == nil, let ceiling, ceiling.isFinite, ceiling > optical else { return optical }
+        // For a Gaussian edge, peak gradient falls as 1/sigma. Allow the
+        // intended softening margin once, relative to the optical match.
+        return min(ceiling, optical / PersonSharpnessCeiling.targetRatio)
     }
 
     /// A defocus disk has per-axis sigma diameter/4. The measured edge
