@@ -335,7 +335,8 @@ struct PresenterMatte {
     // face reading, a new island there can join the torso through a strip of floor.
     // Require a separate island at room depth or a substantial rear silhouette.
     // A few far samples on a moving hand are common even with accurate coverage.
-    private mutating func rearGuard(matte: CVPixelBuffer, labels: [Int], areas: [Int], primary: Int, frame: Int,
+    private mutating func rearGuard(matte: CVPixelBuffer, weakCells: [Int],
+                           labels: [Int], areas: [Int], primary: Int, frame: Int,
                            depth: [Float], width: Int, height: Int, output: CGSize) -> CIImage? {
         guard let face = mainFace, frame - mainSeen <= 30, face.width > 0,
               width == ForegroundRescue.depthWorkWidth, height == ForegroundRescue.depthWorkHeight,
@@ -383,18 +384,42 @@ struct PresenterMatte {
             if x < center { left = true } else { right = true }
         }
         let cut = back + span * 0.35
-        guard left || right else {
+        // A moving object can register as translucent fragments without
+        // ever crossing the component threshold. Check those samples away
+        // from the face, only when there is no stronger crossing decision.
+        let fragmentCut = back + span * 0.65
+        let fragments = !left && !right
+        var margin = [Bool]()
+        if fragments {
+            let attached = labels.indices.map { labels[$0] == primary || frame - lastAttached[$0] <= 7 }
+            margin = ForegroundRescue.dilateBinary(attached, w: columns, h: rows, radius: 1)
+        }
+        guard !fragments || weakCells.contains(where: { i in
+            let x = CGFloat(i % columns) + 0.5
+            return !margin[i] && abs(x - center) > radius && disparity(i) < fragmentCut
+        }) else {
             if !hasActiveBystander(at: frame) { clearView = (frame, matte, depth, cut) }
             return nil
         }
 
         // Open the distant region, then grow it back two samples short. The
         // complement keeps the native edge and all nearer fingers and objects.
-        var protected = depth.map { !($0 < cut) }
-        for x in 0..<width {
-            let dx = (CGFloat(x) + 0.5) / CGFloat(width) - face.midX
-            if (left && dx < -face.width * 0.9) || (right && dx > face.width * 0.9) { continue }
-            for y in 0..<height { protected[y * width + x] = true }
+        var protected: [Bool]
+        if fragments {
+            // Preserve a margin around the complete presenter, held objects
+            // and recently attached hands even when their depth is unreliable.
+            protected = depth.indices.map { i in
+                let x = (i % width) * columns / width, y = (i / width) * rows / height
+                return margin[y * columns + x] || abs(CGFloat(x) + 0.5 - center) <= radius
+                    || !(depth[i] < fragmentCut)
+            }
+        } else {
+            protected = depth.map { !($0 < cut) }
+            for x in 0..<width {
+                let dx = (CGFloat(x) + 0.5) / CGFloat(width) - face.midX
+                if (left && dx < -face.width * 0.9) || (right && dx > face.width * 0.9) { continue }
+                for y in 0..<height { protected[y * width + x] = true }
+            }
         }
         let expanded = ForegroundRescue.dilateBinary(protected, w: width, h: height, radius: 3)
         let distant = ForegroundRescue.dilateBinary(expanded.map(!), w: width, h: height, radius: 1)
@@ -412,7 +437,7 @@ struct PresenterMatte {
         // In the sampling margin, an opaque floor can hide the native shoulder
         // contour. Only use the last clear contour to limit that margin. Current
         // near surfaces always win, and this guide can never add old coverage.
-        guard let clearView, frame - clearView.frame <= 90 else { return limit }
+        guard !fragments, let clearView, frame - clearView.frame <= 90 else { return limit }
         let clear = scale(CIImage(cvPixelBuffer: clearView.matte, options: [.colorSpace: NSNull()]))
             .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: output.width / 480])
         // A newly raised hand has no outline in that view. Keep the sampling
@@ -449,14 +474,18 @@ struct PresenterMatte {
         } else {
             bridgeX0 = 1; bridgeX1 = 0
         }
+        var weakCells = [Int]()
         var labels = [Int](repeating: 0, count: columns*rows)
         for y in 0..<rows {
             let start = ((2*y+1)*height/(2*rows))*stride
             // A motion-blurred wrist is often less opaque than the hand it connects.
             for x in 0..<columns {
                 let threshold: UInt8 = (x >= bridgeX0 && x <= bridgeX1) ? 64 : 150
-                if pixels[start+(2*x+1)*width/(2*columns)] >= threshold {
+                let value = pixels[start+(2*x+1)*width/(2*columns)]
+                if value >= threshold {
                     labels[y*columns+x] = -1
+                } else if value >= 2 && depth != nil {
+                    weakCells.append(y*columns+x)
                 }
             }
         }
@@ -519,7 +548,8 @@ struct PresenterMatte {
             if id > 0 { primary = id }
         }
         let guardImage = depth.flatMap {
-            rearGuard(matte: matte, labels: labels, areas: areas, primary: primary, frame: frame,
+            rearGuard(matte: matte, weakCells: weakCells,
+                      labels: labels, areas: areas, primary: primary, frame: frame,
                       depth: $0, width: depthWidth, height: depthHeight, output: output)
         }
         var keep = Set<Int>()

@@ -10,7 +10,7 @@ final class PresenterDepthTests: XCTestCase {
 
     // The shoulder makes the seat wider than the head. A new island above it
     // can be inside the seat rectangle despite having no contact with the caller.
-    private func scene(joined: Bool, hand: Bool = false, alone: Bool = false) throws -> (CVPixelBuffer, [Float]) {
+    private func scene(joined: Bool, hand: Bool = false, alone: Bool = false, fragments: Bool = false) throws -> (CVPixelBuffer, [Float]) {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_OneComponent8, nil, &buffer)
         XCTAssertEqual(status, kCVReturnSuccess)
@@ -46,6 +46,10 @@ final class PresenterDepthTests: XCTestCase {
                 paint(x..<(x + 35), 545..<725, near: true)
             }
         }
+        if fragments {
+            paint(70..<180, 620..<760, near: false, alpha: 95)
+            paint(70..<180, 880..<990, near: true, alpha: 95)
+        }
         return (matte, depth)
     }
 
@@ -58,6 +62,29 @@ final class PresenterDepthTests: XCTestCase {
         CIContext().render(image, toBitmap: &values, rowBytes: width,
                            bounds: CGRect(origin: .zero, size: output), format: .L8, colorSpace: nil)
         return values
+    }
+
+    func testWeakDetachedRoomFragmentsKeepNearMotionAndNativeEdges() throws {
+        let (matte, depth) = try scene(joined: false, hand: true, alone: true, fragments: true)
+        var presenter = PresenterMatte()
+        presenter.observe([face], frame: 1)
+        XCTAssertNil(presenter.selection(in: matte, camera: matte, frame: 1, output: output))
+        let selected = try XCTUnwrap(presenter.selection(in: matte, depth: depth, camera: matte,
+                                                         frame: 2, output: output))
+        let guide = coverage(selected)
+        XCTAssertEqual(guide[700 * width + 120], 0)
+        XCTAssertEqual(guide[940 * width + 120], 255)
+        CVPixelBufferLockBaseAddress(matte, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(matte, .readOnly) }
+        let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(matte)).assumingMemoryBound(to: UInt8.self)
+        let pitch = CVPixelBufferGetBytesPerRow(matte)
+        var changed = 0
+        for y in 0..<height {
+            for x in 400..<width where pixels[y * pitch + x] > 0 && guide[y * width + x] != 255 {
+                changed += 1
+            }
+        }
+        XCTAssertEqual(changed, 0)
     }
 
     func testDetachedRoomDepthIslandInsideSeatBeforeNextFaceReading() throws {
