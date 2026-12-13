@@ -81,6 +81,61 @@ final class FastWaveFingerHazeTests: XCTestCase {
         return SIMD3(pixels[i], pixels[i + 1], pixels[i + 2])
     }
 
+    func testFaintStrandsRequireLocalContrastAndCurrentCoverage() throws {
+        let w = 160, h = 96
+        func gray(_ level: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: level), 1) }
+        let room = try makeImage(width: w, height: h) { _, _ in gray(0.5) }
+        let mask = try makeImage(width: w, height: h) { x, y in
+            if x < 40 { return gray(1) }
+            if x == 100 || (abs(y - 48) <= 3 && [53, 66, 80].contains(x)) { return gray(0.12) }
+            return gray(0)
+        }
+        let photo = try makeImage(width: w, height: h) { x, y in
+            if x < 40 || x == 100 { return gray(0.05) }
+            if abs(y - 48) <= 3 {
+                if x == 53 || x == 125 { return gray(0.30) }
+                if x == 66 { return gray(0.70) }
+            }
+            return gray(0.50)
+        }
+        let pixels = try renderComposite(edge: SubjectEdge(), room: room, person: photo,
+                                         mask: mask, frame: 0, useMetal: true)
+        func level(_ x: Int) -> Float { rgb(pixels, width: w, x: x, y: 48).x }
+        XCTAssertLessThan(level(53), 0.47)
+        XCTAssertGreaterThan(level(66), 0.53)
+        XCTAssertEqual(level(80), 0.5, accuracy: 0.01)
+        XCTAssertEqual(level(100), 0.5, accuracy: 0.01)
+        XCTAssertEqual(level(125), 0.5, accuracy: 0.01)
+    }
+
+    func testMetalKeepsFlatFingerEdgesWithinCameraAndRoomExposure() throws {
+        let width = 2016, height = 1512
+        let extent = CGRect(x: 0, y: 0, width: width, height: height)
+        func flat(_ level: CGFloat) -> CIImage {
+            CIImage(color: CIColor(red: level, green: level, blue: level)).cropped(to: extent)
+        }
+        var alpha = [UInt8](repeating: 0, count: width * height)
+        for finger in 0..<5 {
+            let left = 1100 + 62 * finger
+            let tip = 746 + 5 * finger
+            for y in 599...tip {
+                for x in left...left+37 {
+                    alpha[y * width + x] = x == left || x == left+37 || y == tip ? 128 : 255
+                }
+            }
+        }
+        let mask = CIImage(bitmapData: Data(alpha), bytesPerRow: width, size: extent.size, format: .L8, colorSpace: nil)
+        let pixels = try renderComposite(edge: SubjectEdge(), room: flat(0.28), person: flat(0.18),
+                                         mask: mask, frame: 0, useMetal: true)
+        // Allow one sRGB output code of quantization in the linear readback.
+        let background = rgb(pixels, width: width, x: 20, y: 20).x
+        var fringe = 0
+        for i in alpha.indices where alpha[i] == 128 && pixels[4 * i] > background + 0.005 {
+            fringe += 1
+        }
+        XCTAssertEqual(fringe, 0)
+    }
+
     // Reproduces fast-wave wide semi-alpha finger haze WITHOUT prior background history.
     // A wide 80px semi-transparent matte (a = 0.65) spans the gap between two waving fingers,
     // causing tight sigma=4.5 seeds to decay to zero so raw old backdrop leaks into the room.

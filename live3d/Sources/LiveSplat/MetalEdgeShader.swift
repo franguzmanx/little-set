@@ -86,6 +86,62 @@ typedef float3 vec3;
 typedef float4 vec4;
 \(SubjectEdge.backlitRim)
 \(SubjectEdge.residualRim)
+// Estimate only the coverage lost during background removal. The native
+// presenter mask still bounds the sum, even on a high-contrast strand.
+float4 strandDetail(SampledTex photo, SampledTex alpha, float2 pos,
+                  float3 camera, float a, float coverage, float history, float veto) {
+    float3 w = float3(0.2126, 0.7152, 0.0722);
+    float y = dot(camera, w);
+    float2 size = photo.photoSize;
+    float radius = clamp(size.x / 640.0, 2.0, 6.0);
+    float2 margin = min(pos, size - pos) - float2(0.5);
+    if (min(margin.x, margin.y) < 3.0 * radius) { return float4(0.0); }
+
+    // Use the closer flank in luminance. A single step edge gives
+    // zero contrast, even with a very bright window on one side.
+    float ridge = 0.0;
+    float3 flank = camera;
+    for (int k = 0; k < 4; k++) {
+        float angle = float(k) * 0.78539816;
+        float2 d = float2(cos(angle), sin(angle)) * radius;
+        float3 left = rgbAt(photo, pos + d), right = rgbAt(photo, pos - d);
+        float u = dot(left, w) - y, v = dot(right, w) - y;
+        float peak = a - 0.5 * (rgbAt(alpha, pos + d).r + rgbAt(alpha, pos - d).r);
+        float contrast = max(min(u, v), min(-u, -v)) * smoothstep(-0.025, 0.025, peak);
+        if (contrast > ridge) {
+            ridge = contrast;
+            flank = abs(u) < abs(v) ? left : right;
+        }
+    }
+    if (ridge <= 0.006) { return float4(0.0); }
+
+    // A straight join in the original room can also peak in the
+    // matte. Look for its continuation along either image axis.
+    float line = 0.0;
+    for (int k = 0; k < 4; k++) {
+        float angle = float(k) * 1.57079633;
+        float2 d = float2(cos(angle), sin(angle)) * radius;
+        float2 n = float2(-d.y, d.x);
+        float2 q = pos + 3.0 * d;
+        float center = dot(rgbAt(photo, q), w);
+        float l = dot(rgbAt(photo, q + 0.6 * n), w), r = dot(rgbAt(photo, q - 0.6 * n), w);
+        float u = dot(rgbAt(photo, q + 1.5 * n), w), v = dot(rgbAt(photo, q - 1.5 * n), w);
+        float dark = min(u, v) - min(center, min(l, r));
+        float bright = max(center, max(l, r)) - max(u, v);
+        line = max(line, smoothstep(0.14, 0.24, max(dark, bright)));
+    }
+
+    // Infer a conservative strand colour by removing the photographed
+    // flank. Add only the missing portion of native coverage.
+    float bg = dot(flank, w);
+    float span = bg > y ? bg : 1.0 - bg;
+    float fit = min(1.0, 1.4 * ridge / max(span, 0.08));
+    float3 pigment = clamp(flank + (camera - flank) / max(fit, 0.01), float3(0.0), float3(1.0));
+    float confidence = smoothstep(0.006, 0.032, ridge) * smoothstep(0.005, 0.055, a)
+        * (1.0 - smoothstep(0.75, 0.94, a)) * (1.0 - smoothstep(0.28, 0.51, history))
+        * (1.0 - veto) * (1.0 - line);
+    return float4(pigment, 1.0) * (confidence * max(0.0, min(a, fit) - coverage));
+}
 \(SubjectEdge.photographicRim(samplerType: "SampledTex"))
 float coloredBackdropShadow(float3 p, float3 bg, float a, float solidInterior) {
     float3 w = float3(0.2126, 0.7152, 0.0722);
@@ -341,6 +397,11 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
     c = replaceRimLight(c, p.rgb, room.rgb, a, own, old, min(inner.a, outer.a));
     c = removeWallSpill(c, p.rgb, room.rgb, opacity, rimNear, rimFar, old, rimSupport);
     float4 subject = float4(max(c - room.rgb * (1.0 - opacity), float3(0)), opacity) * (1.0 - remove);
+    if (a > 0.005 && a < 0.94 && opacity < a && history.a < 0.51 && traced.r < 0.2) {
+        float4 detail = strandDetail(photo, alpha, pos, p.rgb, a, opacity, history.a,
+                                    max(darkMullion, smoothstep(0.0, 0.2, traced.r)));
+        subject += detail * (1.0 - remove);
+    }
     return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, float2(photo.tex.get_width(), photo.tex.get_height()), min(inner.a, outer.a), traced.r);
 }
 // Each threadgroup owns a 16×16 tile. The count also forms the indirect argument.
