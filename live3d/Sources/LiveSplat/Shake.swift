@@ -165,7 +165,7 @@ final class Shake {
     }
 
     /// Populate quarter-res log-luma (`cur`) and dilated background weight (`wt`) directly
-    /// from steadyMatte's already-linearized half-res guide (640x360) and matte (1280x720)
+    /// from steadyMatte's already-linearized half-res guide and full-resolution matte
     /// IOSurface buffers, avoiding a synchronous Core Image GPU pass + readback.
     private func loadDirect(small: CVPixelBuffer, matte: CVPixelBuffer, flipped: Bool) -> Bool {
         #if arch(arm64)
@@ -176,7 +176,10 @@ final class Shake {
         if matteFmt == kCVPixelFormatType_OneComponent16Half { matteStep = 1 }
         else if matteFmt == kCVPixelFormatType_64RGBAHalf { matteStep = 4 }
         else { return false }
-        guard sw == gw * 2, sh == gh * 2, mw == gw * 4, mh == gh * 4,
+        // Keep the calibrated 320x180 solver. Sample opposite guide corners and
+        // the central four coverage samples in each cell, at either resolution.
+        let cell = sw / gw
+        guard (cell == 2 || cell == 3), sw == gw * cell, sh == gh * cell, mw == sw * 2, mh == sh * 2,
               CVPixelBufferGetPixelFormatType(small) == kCVPixelFormatType_64RGBAHalf else { return false }
         guard CVPixelBufferLockBaseAddress(small, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(small, .readOnly) }
@@ -192,22 +195,23 @@ final class Shake {
         tmpLuma.withUnsafeMutableBufferPointer { luma in
             rawMask.withUnsafeMutableBufferPointer { mask in
                 for y in 0..<h {
-                    let sy0 = flipped ? (sh - 1 - 2 * y) : (2 * y)
-                    let sy1 = flipped ? (sh - 2 - 2 * y) : (2 * y + 1)
+                    let sy0 = flipped ? sh - 1 - cell * y : cell * y
+                    let sy1 = sy0 + (flipped ? 1 - cell : cell - 1)
                     let r0 = sy0 * sStride, r1 = sy1 * sStride
-                    let my0 = flipped ? (mh - 2 - 4 * y) : (4 * y + 1)
-                    let my1 = flipped ? (mh - 3 - 4 * y) : (4 * y + 2)
+                    let mid = (2 * y + 1) * cell
+                    let my0 = flipped ? mh - mid : mid - 1
+                    let my1 = my0 + (flipped ? -1 : 1)
                     let mr0 = my0 * mStride, mr1 = my1 * mStride
                     let dstRow = y * w
                     for x in 0..<w {
-                        let sx = x * 8 // 2 pixels * 4 channels
-                        let i00 = r0 + sx, i01 = i00 + 4, i10 = r1 + sx, i11 = i10 + 4
+                        let sx = x * cell * 4, span = (cell - 1) * 4
+                        let i00 = r0 + sx, i01 = i00 + span, i10 = r1 + sx, i11 = i10 + span
                         let r = Float(sp[i00]) + Float(sp[i01]) + Float(sp[i10]) + Float(sp[i11])
                         let g = Float(sp[i00 + 1]) + Float(sp[i01 + 1]) + Float(sp[i10 + 1]) + Float(sp[i11 + 1])
                         let b = Float(sp[i00 + 2]) + Float(sp[i01 + 2]) + Float(sp[i10 + 2]) + Float(sp[i11 + 2])
                         luma[dstRow + x] = (0.2126 * r + 0.7152 * g + 0.0722 * b) * 0.25
-                        // Center 2x2 average of the 4x4 matte block
-                        let mx0 = (4 * x + 1) * matteStep, mx1 = mx0 + matteStep
+                        // Center 2x2 average of the matte block
+                        let mx0 = ((2 * x + 1) * cell - 1) * matteStep, mx1 = mx0 + matteStep
                         let ma = Float(mp[mr0 + mx0]) + Float(mp[mr0 + mx1]) + Float(mp[mr1 + mx0]) + Float(mp[mr1 + mx1])
                         mask[dstRow + x] = ma > 2.0 ? 1 : 0
                     }
@@ -518,7 +522,7 @@ final class Shake {
         viewMoved.y += vy
         lidAcc = CGPoint(x: lidAcc.x * Shake.leak, y: lidAcc.y * Shake.leak + ((lidMoving || benchLid || follow) ? vy : 0))
         var a = CGPoint(x: img.x - lidAcc.x, y: img.y - lidAcc.y)
-        let lim: CGFloat = 16 / max(scale, 0.1)
+        let lim: CGFloat = 16 * pixelScale / max(scale, 0.1)
         a = CGPoint(x: min(max(a.x, -lim), lim), y: min(max(a.y, -lim), lim))
         out = CGPoint(x: a.x * scale, y: a.y * scale)
         applied = a
@@ -534,7 +538,7 @@ final class Shake {
     /// What the last placement did: pan pulled in by this many px, zoom, the share of the shake that fitted.
     var coverPan: CGFloat = 0, coverZoom: CGFloat = 1, coverShake: CGFloat = 1, drawn = CGPoint.zero, room: CGFloat = 0
     /// How far the shake may move the set (output px): the set is built this much larger than the frame on every side.
-    static let pad: CGFloat = 12
+    static let pad: CGFloat = 12 * pixelScale
     static let keep: CGFloat = 4          // shake room the pan is pulled in for; more is used only where the set already has it
     var coverLogged = ""
     /// Bench: count frames where the set leaves frame pixels uncovered (checked with a plain white render through the same view).

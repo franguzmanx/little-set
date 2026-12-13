@@ -782,6 +782,7 @@ kernel void guideBlur(Tex src [[texture(0)]], texture2d<float, access::write> ds
     constexpr float invSum = 1.0f / (w0 + 2.0f * (w12 + w3));
     float2 q = float2(p) + 0.5f;
     float2 d = axis ? float2(0.0f, 1.0f) : float2(1.0f, 0.0f);
+    d *= max(1.0f, float(dst.get_height()) / 360.0f);
     float4 c = src.sample(border, q) * w0
              + (src.sample(border, q - off12 * d) + src.sample(border, q + off12 * d)) * w12
              + (src.sample(border, q - 3.0f * d) + src.sample(border, q + 3.0f * d)) * w3;
@@ -798,6 +799,7 @@ kernel void estimateFlowKernel(Tex nowGuide [[texture(0)]], Tex prevGuide [[text
                                uint2 p [[thread_position_in_grid]]) {
     if (p.x >= flowOut.get_width() || p.y >= flowOut.get_height()) return;
     float2 gSize = float2(nowGuide.get_width(), nowGuide.get_height());
+    float scale = max(1.0f, gSize.y / 360.0f);
     float2 fSize = float2(flowOut.get_width(), flowOut.get_height());
     float2 center = (float2(p) + 0.5f) * (gSize / fSize);
 
@@ -805,7 +807,7 @@ kernel void estimateFlowKernel(Tex nowGuide [[texture(0)]], Tex prevGuide [[text
     float diffSum = 0.0f;
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
-            float2 q = center + float2(float(dx), float(dy)) * 2.0f;
+            float2 q = center + float2(float(dx), float(dy)) * (2.0f * scale);
             diffSum += abs(flowLuma(nowGuide, q) - flowLuma(prevGuide, q));
         }
     }
@@ -819,7 +821,7 @@ kernel void estimateFlowKernel(Tex nowGuide [[texture(0)]], Tex prevGuide [[text
         float sxx = 0.0f, syy = 0.0f, sxy = 0.0f, sxt = 0.0f, syt = 0.0f;
         for (int dy = -2; dy <= 2; dy++) {
             for (int dx = -2; dx <= 2; dx++) {
-                float2 q = center + float2(float(dx), float(dy)) * 2.0f;
+                float2 q = center + float2(float(dx), float(dy)) * (2.0f * scale);
                 float2 qp = q - v;
                 float iNow = flowLuma(nowGuide, q);
                 float iPrev = flowLuma(prevGuide, qp);
@@ -839,8 +841,8 @@ kernel void estimateFlowKernel(Tex nowGuide [[texture(0)]], Tex prevGuide [[text
         if (det > 1e-6f) {
             float2 dv = float2(c * sxt - b * syt, a * syt - b * sxt) / det;
             float mag = length(dv);
-            if (mag > 8.0f) dv *= (8.0f / mag);
-            v = clamp(v + dv, float2(-20.0f), float2(20.0f));
+            if (mag > 8.0f * scale) dv *= (8.0f * scale / mag);
+            v = clamp(v + dv, float2(-20.0f * scale), float2(20.0f * scale));
         }
     }
     flowOut.write(float4(v / gSize, 0.0f, 0.0f), p);
@@ -896,8 +898,9 @@ kernel void steadyMatteKernel(Tex rawMask [[texture(0)]], Tex prevMatte [[textur
                 float2 camSize = float2(camTex.get_width(), camTex.get_height());
                 float2 cq = float2(q.x, dstSize.y - q.y) * camSize / dstSize;
                 float3 c0 = camTex.sample(border, cq).rgb;
-                float2 stepC = float2(2.0f) * camSize / dstSize;
-                float2 stepR = float2(2.0f) * rSize / dstSize;
+                float stepPx = 2.0f * max(1.0f, dstSize.y / 720.0f);
+                float2 stepC = stepPx * camSize / dstSize;
+                float2 stepR = stepPx * rSize / dstSize;
                 float ySign = rescueYUp ? -1.0f : 1.0f;
                 float sumR = 0.0f, sumW = 0.0f;
                 for (int dy = -2; dy <= 2; dy++) {

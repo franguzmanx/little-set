@@ -7,7 +7,7 @@
 // RECORD  key R or menu "Test Clips" in the running app. The raw frames, before any processing, go to
 //         <repo>/private/clips/<yyyy-mm-dd_hhmmss>.mov with a .json next to it (camera, lens, calibration, and the sensors frame by frame).
 //         60 s at most, then it stops by itself. A red dot shows in the window while it records.
-// REPLAY  LiveSplat <set> <out> clip <clip.mov> [every=2] [pre=120] [frames=shown|all] [dump=10,200] [max=seconds] [movie=hevc|prores|none]
+// REPLAY  LiveSplat <set> <out> clip <clip.mov> [every=2] [pre=120] [frames=shown|all] [dump=10,200] [max=seconds] [movie=hevc|prores|none] [size=1280x720|1920x1080]
 //         every: seconds between stills · pre: frames of run-in on the clip's first frame, so the set is fitted before the clip starts
 //         (pre=0: the fit happens inside the clip) · frames=shown (default with a sidecar): only the frames the live app built are built,
 //         in the same order, so the engine goes through the same steps as it did live; frames=all: also the ones it had no time for ·
@@ -453,6 +453,26 @@ private final class ClipMovie {
     }
 }
 
+// Resolve once at startup. Live capture, the extension and other benches stay at 720p.
+enum ReplaySize: String {
+    case hd = "1280x720"
+    case fullHD = "1920x1080"
+
+    static func resolve(_ arguments: [String]) -> ReplaySize? {
+        guard arguments.count > 4, arguments[3] == "clip" else { return .hd }
+        let sizes = arguments.dropFirst(5).filter { $0.hasPrefix("size=") }
+        guard let option = sizes.first else { return .hd }
+        guard sizes.count == 1 else { return nil }
+        return ReplaySize(rawValue: String(option.dropFirst(5)))
+    }
+
+    var dimensions: CGSize {
+        self == .hd ? CGSize(width: 1280, height: 720) : CGSize(width: 1920, height: 1080)
+    }
+
+    var pixelScale: CGFloat { dimensions.height / ReplaySize.hd.dimensions.height }
+}
+
 func runClip() -> Never {
     let clip = ClipPaths.real(args[4])
     var opt: [String: String] = [:]
@@ -568,7 +588,7 @@ func runClip() -> Never {
     let compareNative = opt["objectcheck"] == "1"
     var measuringShown = false
     if opt["roomcheck"] == "1" {
-        let bounds = CGRect(x: 0, y: 0, width: W / 16, height: H / 16)
+        let bounds = CGRect(x: 0, y: 0, width: W / 16, height: ceil(H / 16))
         let pool = BufPool(Int(bounds.width), Int(bounds.height))
         st.onReplayMatte = { actual, native in
             if measuringShown {
@@ -587,7 +607,7 @@ func runClip() -> Never {
                 }
             }
             let matte = actual.applyingFilter("CIMaximumCompositing",parameters:[kCIInputBackgroundImageKey:native])
-            let small = matte.applyingFilter("CIMorphologyMaximum", parameters: ["inputRadius": 12])
+            let small = matte.applyingFilter("CIMorphologyMaximum", parameters: ["inputRadius": 12 * pixelScale])
                 .transformed(by: CGAffineTransform(scaleX: 1/16.0, y: 1/16.0)).cropped(to: bounds)
             if measuringShown, firstOccupied == nil { firstOccupied = pool.keep(small,bounds,nil) }
             let union = occupied.map { small.applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: $0]) } ?? small
@@ -648,7 +668,19 @@ func runClip() -> Never {
     var fixtureLevelsAtProbe = [String: [String: Double]]()
     var materialViews = [String: CIImage]()
     var gpuTimes = [Double]()
-    if opt["gpuTrace"] == "1" { engine.onReplayGPU = { gpuTimes.append($0) } }
+    var visionTimes = [Double]()
+    var latency = [Double]()
+    var arrivals = [Int: CFTimeInterval]()
+    let traceGPU = opt["gpuTrace"] == "1"
+    if traceGPU {
+        engine.onReplayGPU = { gpuTimes.append($0) }
+        engine.onReplayVision = { ms, mask, quality in
+            if visionTimes.isEmpty {
+                logLine("clip: \(quality) \(CVPixelBufferGetWidth(mask))x\(CVPixelBufferGetHeight(mask)) format=\(CVPixelBufferGetPixelFormatType(mask)), output \(Int(W))x\(Int(H))")
+            }
+            visionTimes.append(ms)
+        }
+    }
     var opticsTrace = [[String: Any]]()
     if opt["opticsTrace"] == "1" {
         engine.onReplayOptics = { stage, time in
@@ -689,7 +721,12 @@ func runClip() -> Never {
         lock.unlock()
     }
     engine.onPresent = { pb, pts in                  // frames queue
-        lock.lock(); let m = meta.removeValue(forKey: Int(pts.value)); lock.unlock()
+        lock.lock()
+        let m = meta.removeValue(forKey: Int(pts.value))
+        if let start = arrivals.removeValue(forKey: Int(pts.value)) {
+            latency.append((CACurrentMediaTime() - start) * 1000)
+        }
+        lock.unlock()
         guard let m, let st = engine.stage else { return }
         let done = CIImage(cvPixelBuffer: pb, options: [.colorSpace: clipSRGB])
         func pair(_ raw: CVPixelBuffer) -> CIImage { done.transformed(by: CGAffineTransform(translationX: W, y: 0)).composited(over: rawImage(raw)).cropped(to: CGRect(x: 0, y: 0, width: 2 * W, height: H)) }
@@ -805,7 +842,10 @@ func runClip() -> Never {
             if let surfacePool { guard let owned=surfacePool.acquire(pb) else { return }; source=owned } else { source=pb }
             let stamp = m.clip < 0 ? CMTime(value:Int64(n-pre),timescale:30) : CMTimeConvertScale(m.t,timescale:1_000_000,method:.default)
             let capturePTS = CMTimeConvertScale(stamp,timescale:1_000_000,method:.default)
-            lock.lock(); meta[Int(capturePTS.value)] = m; lock.unlock()
+            lock.lock()
+            meta[Int(capturePTS.value)] = m
+            if traceGPU { arrivals[Int(capturePTS.value)] = CACurrentMediaTime() }
+            lock.unlock()
             var fmt: CMVideoFormatDescription?
             CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: source, formatDescriptionOut: &fmt)
             var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: capturePTS, decodeTimeStamp: .invalid)
@@ -907,8 +947,8 @@ func runClip() -> Never {
             finished.wait()
         }
         if !zoomTrace.isEmpty, let data = try? JSONSerialization.data(withJSONObject:zoomTrace) { try? data.write(to:outURL.appendingPathComponent("framing-trace.json")) }
-        if !matteSeries.isEmpty { try? matteSeries.write(to:outURL.appendingPathComponent("matte-160x90.bin")) }
-        if !nativeSeries.isEmpty { try? nativeSeries.write(to:outURL.appendingPathComponent("apple-160x90.bin")) }
+        if !matteSeries.isEmpty { try? matteSeries.write(to:outURL.appendingPathComponent("matte-\(Int(W)/8)x\(Int(H)/8).bin")) }
+        if !nativeSeries.isEmpty { try? nativeSeries.write(to:outURL.appendingPathComponent("apple-\(Int(W)/8)x\(Int(H)/8).bin")) }
         if let occupied { png(occupied, "foreground.png") }
         if let firstOccupied { png(firstOccupied, "first-foreground.png") }
 
@@ -929,7 +969,11 @@ func runClip() -> Never {
                    "calibration_at_end": ["dist": jn(c.dist), "tilt": jn(c.tilt), "side": jn(c.side), "mirrored": c.mirrored, "setTilt": jn(st.tiltNow), "fw": jn(c.fw)] as [String: Any],
                    "calibration_live_at_start": side?["calibration"] ?? NSNull()]
         }
-        if !gpuTimes.isEmpty { res["metal_gpu_ms"] = gpuTimes }
+        if traceGPU {
+            res["metal_gpu_ms"] = gpuTimes
+            res["vision_request_ms"] = visionTimes
+            res["input_to_output_ms"] = latency
+        }
         if !opticsTrace.isEmpty { res["opticsTrace"] = opticsTrace }
         let js = (try? JSONSerialization.data(withJSONObject: res, options: [.prettyPrinted, .sortedKeys])) ?? Data()
         try? js.write(to: outURL.appendingPathComponent("replay.json"))

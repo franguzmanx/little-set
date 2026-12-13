@@ -96,7 +96,12 @@ if let mode, benchModes.contains(mode) || flags.contains("--headless") {
     fputs("Missing headless check.\n", stderr)
     exit(2)
 }
-let W: CGFloat = 1280, H: CGFloat = 720
+guard let replaySize = ReplaySize.resolve(args) else {
+    fputs("clip: choose one size=1280x720 or size=1920x1080\n", stderr)
+    exit(2)
+}
+let W = replaySize.dimensions.width, H = replaySize.dimensions.height
+let pixelScale = replaySize.pixelScale
 let GW = 64, GH = 36                      // measurement grid
 let linearSpace = CGColorSpace(name: CGColorSpace.linearSRGB)!
 let ciContext = CIContext(options: [.workingColorSpace: linearSpace])
@@ -601,16 +606,16 @@ final class Stage {
     private var lastCameraSize: CGSize?
     /// Physical minimum optical blur for this room's wall distance and current zoom.
     var naturalLensFloor: Double {
-        CameraLensFit.naturalFloor(wallMetres: wallMetres, zoomScale: Double(zoom.scale))
+        CameraLensFit.naturalFloor(wallMetres: wallMetres, zoomScale: Double(zoom.scale)) * pixelScale
     }
-    /// Nyquist softness when the native camera is upscaled into the 1280x720 output.
+    /// Nyquist softness when the native camera is upscaled into the selected output.
     var cameraResolutionBlur: Double {
-        CameraLensFit.upscaleSigma(cameraSize: lastCameraSize, zoomScale: Double(zoom.scale))
+        CameraLensFit.upscaleSigma(cameraSize: lastCameraSize, outputSize: ext.size, zoomScale: Double(zoom.scale))
     }
     /// ISP denoising softness in dim, high-ISO, or noisy scenes.
     private var acceptedLowLight: Double?
     var lowLightBlur: Double {
-        acceptedLowLight ?? CameraLensFit.lowLightSigma(grainRMS: 0, lux: sx.lux, iso: nil)
+        (acceptedLowLight ?? CameraLensFit.lowLightSigma(grainRMS: 0, lux: sx.lux, iso: nil)) * pixelScale
     }
     /// Deterministic optical floor before edge measurement: wall depth-of-field in
     /// quadrature with camera resolution upscaling and low-light ISP denoising.
@@ -1804,7 +1809,7 @@ final class Stage {
         matchPlateResidual()
         if toneOpening.validFrame {
             let dim = CameraLensFit.lowLightSigma(grainRMS: Double(grainCalibration.rms), lux: sx.lux, iso: capturePhoto.iso)
-            let current = lowLightBlur, limit = 0.05 * captureInterval
+            let current = lowLightBlur / pixelScale, limit = 0.05 * captureInterval
             acceptedLowLight = current + min(limit, max(-limit, dim-current))
             lens.softness = lens.advance(lens.softness, seconds: captureInterval)
         }
@@ -2351,7 +2356,7 @@ final class Stage {
 let warpKernel = CIKernel(source: "kernel vec4 warp(sampler src, sampler rel, float k) { vec2 d = destCoord(); float r = sample(rel, samplerTransform(rel, d)).r; return sample(src, samplerTransform(src, d - vec2(r * k, 0.0))); }")
 func warp(_ im: CIImage, _ rel: CIImage, _ k: CGFloat) -> CIImage {
     guard let kern = warpKernel else { return im }
-    return kern.apply(extent: im.extent, roiCallback: { i, r in i == 0 ? r.insetBy(dx: -90, dy: 0) : r }, arguments: [im, rel, k]) ?? im
+    return kern.apply(extent: im.extent, roiCallback: { i, r in i == 0 ? r.insetBy(dx: -90 * pixelScale, dy: 0) : r }, arguments: [im, rel, k]) ?? im
 }
 
 /// Depth of the live frame (Depth Anything V2 small, Core ML), a few times per second.
@@ -2361,7 +2366,7 @@ final class LiveDepth {
     let q = DispatchQueue(label: "depth")
     var ms = 0.0
     private var busy = false
-    private let lock = NSLock(), pool = BufPool(640, 360)
+    private let lock = NSLock(), pool = BufPool(Int(W / 2), Int(H / 2))
     private var last: (im: CIImage, pose: HeadPose?)?        // the result before, for smoothing over time
     var follow = true
     init?() {
@@ -2398,21 +2403,21 @@ final class LiveDepth {
             // Extend the person's depth outward, so the warp does not tear at the silhouette.
             // Far from the person the relief is 0 (no shift): otherwise the wall around them samples their edge and draws a ghost.
             let big = CIVector(x: 1e4, y: 0, z: 0, w: 0)
-            let grown0 = dm.applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: 40]).cropped(to: ext)
+            let grown0 = dm.applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: 40 * pixelScale]).cropped(to: ext)
             let near = grown0.applyingFilter("CIColorMatrix", parameters: ["inputRVector": big, "inputGVector": big, "inputBVector": big])
                 .applyingFilter("CIColorClamp", parameters: ["inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0), "inputMaxComponents": CIVector(x: 1, y: 1, z: 1, w: 1)])
             let flat = CIImage(color: CIColor(red: dp, green: dp, blue: dp, colorSpace: linearSpace)!).cropped(to: ext)
             let grown = grown0.applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: flat, kCIInputMaskImageKey: near])
             let dExt = d.applyingFilter("CIBlendWithRedMask", parameters: [kCIInputBackgroundImageKey: grown, kCIInputMaskImageKey: m])
-                .clampedToExtent().applyingGaussianBlur(sigma: 5).cropped(to: ext)
+                .clampedToExtent().applyingGaussianBlur(sigma: 5 * pixelScale).cropped(to: ext)
             var rel = dExt.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: -1 / dp, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
                 "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputBiasVector": CIVector(x: 1, y: 0, z: 0, w: 1)])
                 .applyingFilter("CIColorClamp", parameters: ["inputMinComponents": CIVector(x: -0.35, y: 0, z: 0, w: 1), "inputMaxComponents": CIVector(x: 0.35, y: 0, z: 0, w: 1)])
-                .transformed(by: CGAffineTransform(scaleX: 640 / ext.width, y: 360 / ext.height))
-            let half = CGRect(x: 0, y: 0, width: 640, height: 360)
+                .transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
+            let half = CGRect(x: 0, y: 0, width: W / 2, height: H / 2)
             // green: how deep inside the person each spot is in THIS frame (the matte, blurred like the soft silhouette the shading uses)
             let q4 = CGAffineTransform(scaleX: 0.25, y: 0.25)
-            let inside = m.cropped(to: ext).transformed(by: q4).clampedToExtent().applyingGaussianBlur(sigma: 10).transformed(by: CGAffineTransform(scaleX: 2, y: 2)).cropped(to: half)
+            let inside = m.cropped(to: ext).transformed(by: q4).clampedToExtent().applyingGaussianBlur(sigma: 10 * pixelScale).transformed(by: CGAffineTransform(scaleX: 2, y: 2)).cropped(to: half)
             rel = packKernel?.apply(extent: half, arguments: [rel, inside]) ?? rel
             if let l = self.last {          // smooth over time: depth flickers frame to frame
                 // the result before belongs to where the head was then: bring it to where the head is in this frame before mixing.
@@ -2423,7 +2428,7 @@ final class LiveDepth {
             }
             guard let kept = self.pool.keep(rel, half, nil) else { return }
             self.last = (kept, pose)
-            let out = kept.transformed(by: CGAffineTransform(scaleX: ext.width / 640, y: ext.height / 360))
+            let out = kept.transformed(by: CGAffineTransform(scaleX: 2, y: 2))
             self.ms = (CACurrentMediaTime() - t0) * 1000
             done(out, pose)
         }
@@ -2772,7 +2777,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         } else {
             fusedM = m
         }
-        let small = frame.cropped(to: ext).clampedToExtent().applyingGaussianBlur(sigma: 2).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5)).cropped(to: half)
+        let small = frame.cropped(to: ext).clampedToExtent().applyingGaussianBlur(sigma: 2 * pixelScale).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5)).cropped(to: half)
         func stabilized(_ now: CIImage) -> CIImage {
             let native = fusedM.cropped(to: ext)
             guard let previous = lastMatte, let guide = lastSmall else { return native }
@@ -3000,6 +3005,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var pool: CVPixelBufferPool?
     let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     // Test hooks (Synth.swift feeds made-up frames and reads these). All nil in the normal app.
+    var onReplayVision: ((Double, CVPixelBuffer, String) -> Void)?
     var onReplayGPU: ((Double) -> Void)?
     var onReplayOptics: ((Stage, Double) -> Void)?
     var onPresent: ((CVPixelBuffer, CMTime) -> Void)?
@@ -3488,6 +3494,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if renderRoom {
                 self.wasRenderingRoom = true
                 self.matteLabel = label
+                if let matte { self.onReplayVision?(requestSeconds * 1000, matte, label) }
                 self.segMs += ((tSeg - tIn) * 1000 - self.segMs) * 0.1
                 self.frameMeter?.lastMatteMS = (tSeg-tIn)*1000
                 self.process(sampleBuffer, nativeCamera: original.imageBuffer, framing:framing, exposure:exposure, photometry:photometry, fine: matte, faceReading:faceReading, depthTask: depthTask)
@@ -3634,13 +3641,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                     st.capturePhoto.seconds=tl.v("exposureSeconds");st.capturePhoto.iso=tl.v("iso")
                     st.capturePhoto.aperture=tl.v("fNumber");st.capturePhoto.focalMM=tl.v("focalMM")
                     st.capturePhoto.subjectMetres=tl.v("subjectMetres")
-                    if let fx=tl.v("focalPx720") { st.measuredFX=fx }
+                    if let fx=tl.v("focalPx720") { st.measuredFX=fx * pixelScale }
                 } else { st.capturePhoto = photometry }
                 if first { logLine("capture metadata: focus distance " + (st.capturePhoto.subjectMetres == nil ? "unavailable" : "available")) }
             }
         }
         frameCount += 1; fpsCount += 1
-        let raw = CIImage(cvPixelBuffer: pb)       // the camera may deliver 1080p; work at 720p
+        let raw = CIImage(cvPixelBuffer: pb)
         var frame = raw.transformed(by: CGAffineTransform(scaleX: W / raw.extent.width, y: H / raw.extent.height))
         // The original sample retains exposure metadata that a geometry conversion can drop.
         var maskPB = fine
@@ -3684,6 +3691,10 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             rescueState = nil
         }
         let rescuePB = rescueState?.buffer
+        if let probe = stage?.replayProbe {
+            let rescue = rescuePB.map { CIImage(cvPixelBuffer: $0, options: [.colorSpace: NSNull()]) }
+            probe("rescue", rescue ?? CIImage.black.cropped(to: mask.extent))
+        }
         let selection = hidesOthers ? fine.flatMap { presenter.selection(in: $0, rescue: rescuePB, depth: currentDepthMap, camera: pb, frame: frameCount) } : nil
         // Stabilize native coverage only. Ownership is a current-frame decision:
         // remembering it briefly brings the rear person's hair and shirt back after a crossing.
