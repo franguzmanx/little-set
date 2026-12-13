@@ -763,9 +763,22 @@ final class ForegroundRescue {
         // 3. Geodesic depth connectivity from solid presenter seeds (`personMask >= 240`).
         //    Allows stepping onto closer held objects (positive depth jump) and smooth
         //    surfaces, while blocking sharp drops deeper into background chairs/pillows/walls.
+        // Exhaust paths above the bottom 1/32 before expanding through that band.
+        // A tabletop can join a distant chair to an elbow, even before erosion.
+        let bottomStart = (height - max(1, height / 32)) * width
         var geoNear = [Bool](repeating: false, count: count)
-        var bfsQueue = [Int]()
-        bfsQueue.reserveCapacity(count / 6)
+        var viaBottom = [Bool](repeating: false, count: count)
+        var upper = [Int]()
+        var lower = [Int]()
+        func enqueue(_ i: Int, throughBottom: Bool) {
+            geoNear[i] = true
+            if throughBottom || i >= bottomStart {
+                viaBottom[i] = true
+                lower.append(i)
+            } else {
+                upper.append(i)
+            }
+        }
 
         for y in 0..<height {
             let row = y * width
@@ -780,17 +793,15 @@ final class ForegroundRescue {
                 for n in [n0, n1, n2, n3] where n >= 0 {
                     if !geoNear[n] && nearCand[n] && personMask[n] < 246 {
                         if depth[n] >= d0 - maxDrop {
-                            geoNear[n] = true
-                            bfsQueue.append(n)
+                            enqueue(n, throughBottom: false)
                         }
                     }
                 }
             }
         }
 
-        var head = 0
-        while head < bfsQueue.count {
-            let idx = bfsQueue[head]; head += 1
+        let anyBody = !upper.isEmpty || !lower.isEmpty
+        while let idx = upper.popLast() ?? lower.popLast() {
             let x = idx % width, y = idx / width
             let d0 = depth[idx]
             let n0 = x > 0 ? idx - 1 : -1
@@ -801,8 +812,7 @@ final class ForegroundRescue {
                 if !geoNear[n] && nearCand[n] && personMask[n] < 246 {
                     let dn = depth[n]
                     if dn >= d0 - maxDrop {
-                        geoNear[n] = true
-                        bfsQueue.append(n)
+                        enqueue(n, throughBottom: viaBottom[idx])
                     }
                 }
             }
@@ -884,7 +894,6 @@ final class ForegroundRescue {
             }
         }
 
-        let anyBody = !bfsQueue.isEmpty
         let dExtremeFront = max(max(dFace, dP50) + 1.25 * span, max(dFace, dP50) + 0.22)
         guard anyHead || anyBody || anyFaceHole || dMax >= dExtremeFront else { return out }
 
@@ -928,6 +937,10 @@ final class ForegroundRescue {
             let rimDepthFloor = dBg + 0.45 * span
             var rDist = [Int16](repeating: -1, count: count)
             var rTip = [Int16](repeating: 0, count: count)
+            // Reconstructions overlap. A shorter one can reach part of the
+            // chair without reaching the border, so resolve vetoes last.
+            enum BodyDecision { case none, rescue, veto }
+            var decision = [BodyDecision](repeating: .none, count: count)
 
             for start in 0..<count where rawCore[start] && !visitedCore[start] {
                 // Collect one depth-smooth core component.
@@ -1039,15 +1052,33 @@ final class ForegroundRescue {
                 let isSideFurniture = touchesSideBorder
                     && (compD75 < dFurnitureCeil || outsideChestColumn || (fgFrac < 0.35 && compD75 < max(dStrongFront, dFurnitureCeil + 0.12 * span)))
                 if !isSideFurniture {
-                    for idx in grown {
-                        bodyRescued[idx] = true
-                        anyBodyRescued = true
+                    // Measure the exterior core alone. Neither the tabletop nor a
+                    // supported object over the chest can lend it instance support.
+                    var exteriorCount = 0
+                    var supportedCount = 0
+                    if touchesSideBorder {
+                        for idx in grown where rawCore[idx] && idx < bottomStart && viaBottom[idx] {
+                            let x = idx % width
+                            guard x < chestLeft || x > chestRight else { continue }
+                            exteriorCount += 1
+                            if fgAlpha[idx] >= 120 { supportedCount += 1 }
+                        }
+                    }
+                    let rejectBridge = exteriorCount >= 22 * scale * scale
+                        && supportedCount * 100 < 35 * exteriorCount
+                    for idx in grown where decision[idx] != .veto {
+                        let independentLink = geoNear[idx] && !viaBottom[idx]
+                        decision[idx] = rejectBridge && !independentLink ? .veto : .rescue
                     }
                 }
                 for idx in grown {
                     rDist[idx] = -1
                     rTip[idx] = 0
                 }
+            }
+            for idx in 0..<count where decision[idx] == .rescue {
+                bodyRescued[idx] = true
+                anyBodyRescued = true
             }
         }
 

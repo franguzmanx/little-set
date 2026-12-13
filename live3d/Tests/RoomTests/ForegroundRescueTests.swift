@@ -306,6 +306,83 @@ final class ForegroundRescueTests: XCTestCase {
         XCTAssertEqual(rescue[220 * w + 225], 0, "Foreground desk/parapet with fgAlpha=0 must stay 0")
     }
 
+    private func bottomEdgeRescue(width: Int, height: Int, object: CGRect,
+                                  bridgeRows: Int, supportedRows: Int, mirrored: Bool = false,
+                                  tableLip: CGRect = .zero) -> [UInt8] {
+        var person = [UInt8](repeating: 0, count: width * height)
+        var alpha = person
+        var depth = [Float](repeating: 0.12, count: person.count)
+        for y in (height / 3)..<height {
+            for x in (width / 4)..<width {
+                let i = y * width + (mirrored ? width - 1 - x : x)
+                if x < width * 3 / 4 {
+                    person[i] = 255
+                    depth[i] = 0.52
+                }
+                let point = CGPoint(x: x, y: y)
+                let inside = object.contains(point)
+                if inside || tableLip.contains(point) || (y >= height - bridgeRows && x >= width / 2) {
+                    person[i] = 0
+                    depth[i] = 0.80
+                    if inside && y < Int(object.minY) + supportedRows { alpha[i] = 255 }
+                }
+            }
+        }
+        return ForegroundRescue.composeDepthAnchoredRescueMask(
+            fgAlpha: alpha, labels: alpha.map { $0 > 0 ? 2 : 0 }, personMask: person,
+            depth: depth, width: width, height: height, faceBox: nil
+        )
+    }
+
+    func testSideFurnitureConnectedOnlyByThinTabletopIsRejected() {
+        for (width, height, rows) in [(256, 256, 2), (320, 180, 4), (512, 512, 12)] {
+            let chair = CGRect(x: width * 7 / 8, y: height * 3 / 4, width: width / 8, height: height / 4)
+            for mirrored in [false, true] {
+                let rescue = bottomEdgeRescue(width: width, height: height, object: chair,
+                                              bridgeRows: rows, supportedRows: mirrored ? 5 : 0, mirrored: mirrored)
+                let left = mirrored ? 0 : Int(chair.minX)
+                var rescued = 0
+                for y in Int(chair.minY)..<height {
+                    let start = y * width + left
+                    rescued += rescue[start..<(start + Int(chair.width))].filter { $0 != 0 }.count
+                }
+                XCTAssertEqual(rescued, 0, "Furniture at \(width)x\(height), mirrored: \(mirrored)")
+            }
+        }
+    }
+
+    func testShorterTabletopReconstructionCannotRestorePartOfRejectedChair() {
+        // The thicker lip survives erosion. It can grow into the chair but
+        // cannot reach the frame edge within the reconstruction budget.
+        let rescue = bottomEdgeRescue(
+            width: 256, height: 256, object: CGRect(x: 224, y: 192, width: 32, height: 64),
+            bridgeRows: 2, supportedRows: 0, tableLip: CGRect(x: 128, y: 249, width: 76, height: 7)
+        )
+        let chair = (192..<256).flatMap { y in rescue[(y * 256 + 224)..<((y + 1) * 256)] }
+        XCTAssertEqual(chair.filter { $0 != 0 }.count, 0)
+    }
+
+    func testLowHeldObjectsAndCroppedHandStayConnected() {
+        let cases: [(String, CGRect, Int, Int)] = [
+            ("low phone", CGRect(x: 168, y: 202, width: 24, height: 54), 0, 0),
+            ("low mug", CGRect(x: 160, y: 218, width: 52, height: 38), 0, 38),
+            ("bottle", CGRect(x: 175, y: 136, width: 26, height: 120), 0, 0),
+            ("wide book", CGRect(x: 92, y: 192, width: 164, height: 64), 0, 0),
+            ("cropped hand", CGRect(x: 164, y: 218, width: 92, height: 38), 0, 0),
+            ("supported object at edge", CGRect(x: 224, y: 192, width: 32, height: 64), 2, 64)
+        ]
+        for (name, object, bridgeRows, supportedRows) in cases {
+            let rescue = bottomEdgeRescue(width: 256, height: 256, object: object,
+                                          bridgeRows: bridgeRows, supportedRows: supportedRows)
+            // Exclude the one-pixel feather, but include the unfiltered frame boundary.
+            let right = object.maxX == 256 ? 256 : Int(object.maxX) - 1
+            for y in (Int(object.minY) + 1)..<256 {
+                let row = rescue[(y * 256 + Int(object.minX) + 1)..<(y * 256 + right)]
+                XCTAssertEqual(row.min(), 255, "\(name) at row \(y)")
+            }
+        }
+    }
+
     func testDepthAnchoredNativeHairAndSpreadFingersKeepEveryMattePixel() {
         let width = 2016, height = 1512, side = 512
         var native = [UInt8](repeating: 0, count: width * height)
@@ -342,6 +419,15 @@ final class ForegroundRescueTests: XCTestCase {
             faceBox: CGRect(x: 500.0 / 2016, y: 1 - 740.0 / 1512, width: 300.0 / 2016, height: 360.0 / 1512)
         )
         XCTAssertEqual(rescue.filter { $0 != 0 }.count, 0, "Rule 4: open hand, spread fingers, and hair must produce 0 rescue pixels")
+        var changed = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let original = native[y * width + x]
+                let addition = rescue[(y * side / height) * side + x * side / width]
+                if max(original, addition) != original { changed += 1 }
+            }
+        }
+        XCTAssertEqual(changed, 0, "Every native alpha sample must survive auxiliary rescue")
     }
 
     func testRescuesProtrudingThinBombillaStrawAndNearFieldDetachedGourdWithoutTouchingRearBystanders() {
