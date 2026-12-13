@@ -133,13 +133,25 @@ final class FastWaveFingerHazeTests: XCTestCase {
         let mask = try makeImage(width: w, height: h) { sample($0, $1, mask: true) }
         let room = CIImage(color: .white).cropped(to: extent)
         let renderer = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
-        func render(_ face: CGRect?) throws -> [Float] {
-            try renderComposite(edge: SubjectEdge(), room: room, person: photo, mask: mask,
+        let edge = SubjectEdge()
+        // Exercise consecutive Metal submissions with background recording disabled.
+        func render(_ face: CGRect?, _ image: CIImage, _ matte: CIImage) throws -> [Float] {
+            try renderComposite(edge: edge, room: room, person: image, mask: matte,
                                 frame: 0, useMetal: true, metalOutput: renderer, sensorFace: face)
         }
         // CIImage bitmap rows run down from the top. Vision uses bottom-up sensor coordinates.
-        let hair = try render(CGRect(x: 640, y: 820, width: 340, height: 340))
-        let baseline = try render(nil)
+        let face = CGRect(x: 640, y: 820, width: 340, height: 340)
+        let hair = try render(face, photo, mask)
+        // The matte drops the whole curl for a frame, then the curl actually
+        // moves away. Only the first change should preserve the tip.
+        let dropped = try makeImage(width: w, height: h) { x, _ in gray(x < 980 ? 1 : 0) }
+        let bare = try makeImage(width: w, height: h) { x, _ in gray(x < 980 ? 0.04 : 0.60) }
+        let dropout = try render(face, photo, dropped)
+        let moved = try render(face, bare, dropped)
+        let baseline = try render(nil, photo, mask)
+        XCTAssertEqual(rgb(dropout, width: w, x: 999, y: 400).x,
+                       rgb(hair, width: w, x: 999, y: 400).x, accuracy: 0.09)
+        XCTAssertEqual(rgb(moved, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
         XCTAssertLessThan(rgb(hair, width: w, x: 999, y: 400).x, 0.8)
         XCTAssertEqual(rgb(baseline, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
         XCTAssertEqual(rgb(hair, width: w, x: 1004, y: 400).x, 1, accuracy: 0.01)
