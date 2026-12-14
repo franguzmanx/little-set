@@ -2737,37 +2737,17 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         return request
     }
 
-    private var qualityPreference = AutomaticMatte.Preference.auto
-    private var autoMatte = AutomaticMatte()
     private var matteGeneration: UInt64?
-    private var probeRequest: VNGeneratePersonSegmentationRequest?
-    private var probeSequence: VNSequenceRequestHandler?
-    private var lastMatteAttempt = -Double.infinity
 
-    private func updateQuality(at now: Double, generation: UInt64?) {
-        let changedCamera = matteGeneration != generation
-        guard changedCamera || now >= nextQualityCheck else { return }
+    // The inbox can drop superseded frames. Keep the selected mask quality
+    // independent of capture cadence, service time and power mode.
+    private func replacementMatte(at now: Double, generation: UInt64?) -> VNGeneratePersonSegmentationRequest? {
+        guard generation != matteGeneration || now >= nextQualityCheck else { return nil }
+        matteGeneration = generation
         nextQualityCheck = now + 1
-        let preference = AutomaticMatte.Preference(stored: UserDefaults.standard.string(forKey: "MatteQuality"))
-        if changedCamera || preference != qualityPreference {
-            autoMatte = AutomaticMatte()
-            probeRequest = nil
-            probeSequence = nil
-            lastMatteAttempt = -Double.infinity
-            matteGeneration = generation
-            qualityPreference = preference
-        }
-        if preference == .auto {
-            autoMatte.powerMode(ProcessInfo.processInfo.isLowPowerModeEnabled, now: now)
-        }
-    }
-
-    private func replacementMatte(at now: Double) -> VNGeneratePersonSegmentationRequest? {
-        let balanced = qualityPreference == .balanced || (qualityPreference == .auto && autoMatte.wantsBalanced)
-        let quality: VNGeneratePersonSegmentationRequest.QualityLevel = balanced ? .balanced : .accurate
-        guard quality != fineSeg.qualityLevel, now - lastMatteAttempt >= 1 else { return nil }
-        lastMatteAttempt = now
-        return Self.visionRequest(quality)
+        let preference = UserDefaults.standard.string(forKey: "MatteQuality")
+        let quality: VNGeneratePersonSegmentationRequest.QualityLevel = preference == "balanced" ? .balanced : .accurate
+        return quality == fineSeg.qualityLevel ? nil : Self.visionRequest(quality)
     }
 
     var steady = true, lastMatte: CIImage?, lastSmall: CIImage?
@@ -2839,12 +2819,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     private let pendingLock = NSCondition()
     private var pending = 0
-    lazy var segmentation: VNGeneratePersonSegmentationRequest = {
-        let r = VNGeneratePersonSegmentationRequest()
-        r.qualityLevel = .balanced
-        r.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        return r
-    }()
+    private lazy var segmentation = Engine.visionRequest(.accurate)
     var plates: [Plate] = []
     var plateIndex = 0
     var onControlsChange: (() -> Void)?
@@ -3264,14 +3239,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             logLine("ERROR no camera"); return
         }
         session.addInput(input)
-        session.sessionPreset = session.canSetSessionPreset(.hd1280x720) ? .hd1280x720 : .high
+        selectCapturePreset()
         cameraID = cam.uniqueID; cameraName = cam.localizedName; setLens(cam)
         let out = AVCaptureVideoDataOutput()
         out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         out.alwaysDiscardsLateVideoFrames = true
         out.setSampleBufferDelegate(self, queue: camQueue)
         session.addOutput(out)
-        holdFrameRate(cam)
         SystemEffects.shared.attach(session)      // Center Stage off while capturing; read-only effects watched (SystemEffects.swift)
         trackingDemand = productUI
         clockedOutput = true
@@ -3384,7 +3358,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     lazy var cameraInbox = CameraInbox(waitForSpace: { [weak self] in self?.waitForReplaySlot() }) { [weak self] frame in
-        self?.buildFrame(frame.sample, arrival: frame.arrival, generation: frame.generation, sourceInterval: frame.sourceInterval)
+        self?.buildFrame(frame.sample, arrival: frame.arrival, generation: frame.generation)
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -3423,7 +3397,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         buildFrame(original, arrival: arrival, generation: nil)
     }
 
-    private func buildFrame(_ original: CMSampleBuffer, arrival: Double?, generation: UInt64?, sourceInterval: Double = .nan) {
+    private func buildFrame(_ original: CMSampleBuffer, arrival: Double?, generation: UInt64?) {
         pendingLock.lock()
         guard pending < 2 else { dropped += 1; pendingLock.unlock(); return }
         pending += 1
@@ -3448,14 +3422,10 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let faceReading = needsReading ? FaceReading(pb,queue:faceQueue,meter:frameMeter,detectHumans:hidesOthers) : nil
         var matte: CVPixelBuffer?
         var requestSeconds = 0.0
-        if renderRoom { updateQuality(at: tIn, generation: generation) }
-        let automatic = renderRoom && qualityPreference == .auto
-        let duration = automatic ? original.duration.seconds : .nan
-        let period = duration.isFinite && duration > 0 ? duration : sourceInterval
         func performMatte(_ request: VNGeneratePersonSegmentationRequest) throws {
-            let before = automatic || frameMeter != nil ? CACurrentMediaTime() : nil
+            let before = CACurrentMediaTime()
             try frameSequence.perform([request], on: pb)
-            if let before { requestSeconds += CACurrentMediaTime()-before }
+            requestSeconds += CACurrentMediaTime() - before
         }
         var depthTask: ForegroundRescue.DepthTask?
         if renderRoom, stage != nil {
@@ -3463,21 +3433,14 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             let startVision = frameMeter?.threadSystemTime()
             defer { frameMeter?.finish("Vision caller", since:startVision) }
             // Change ownership only after the new request returns this camera frame's mask.
-            if let next = replacementMatte(at:tIn) {
+            if let next = replacementMatte(at: tIn, generation: generation) {
                 do {
                     try performMatte(next)
                     if let first = next.results?.first {
                         fineSeg = next
                         matte = first.pixelBuffer
                         let name = next.qualityLevel == .balanced ? "balanced" : "accurate"
-                        if qualityPreference == .auto, let evidence = autoMatte.evidence {
-                            logLine(String(format: "matte: auto -> %@, Vision p50 %.2f ms over %.2f s (%d accurate requests)",
-                                           name, evidence.median * 1000, evidence.span, evidence.count))
-                        } else if qualityPreference == .auto {
-                            logLine("matte: auto -> " + name + ", starting measurement")
-                        } else {
-                            logLine("matte: Apple Vision " + name)
-                        }
+                        logLine("matte: Apple Vision " + name)
                     }
                 } catch { logLine("matte: quality change failed; keeping current request") }
             }
@@ -3489,10 +3452,6 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 guard let result = fineSeg.results?.first else { return }
                 matte = result.pixelBuffer
             }
-        }
-        if automatic, period.isFinite, period > 0,
-           autoMatte.wantsBalanced == (fineSeg.qualityLevel == .balanced) {
-            autoMatte.record(service: requestSeconds, period: period, now: tIn)
         }
         let label = fineSeg.qualityLevel == .balanced ? "Apple balanced" : "Apple accurate"
         let tSeg = CACurrentMediaTime()
@@ -3541,19 +3500,6 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                                      face: renderRoom ? self.stage?.faceLum : nil, shown: self.noticeHold.shown == "dark"))
             }
             let tE = CACurrentMediaTime(); self.onTiming?((tSeg - tIn) * 1000, (tE - tP) * 1000, (tE - tIn) * 1000)
-        }
-        // The balanced frame can already be composited. Never display an occasional probe.
-        if automatic, fineSeg.qualityLevel == .balanced, period.isFinite, period > 0, autoMatte.probeDue(at: tIn) {
-            let request = probeRequest ?? Self.visionRequest(.accurate)
-            let sequence = probeSequence ?? VNSequenceRequestHandler()
-            let cold = probeRequest == nil
-            let start = CACurrentMediaTime()
-            let success = (try? sequence.perform([request], on: pb)) != nil && request.results?.first != nil
-            let end = CACurrentMediaTime()
-            let keepWarm = autoMatte.probed(service: success ? end - start : nil, period: period, now: end, cold: cold)
-            probeRequest = keepWarm ? request : nil
-            probeSequence = keepWarm ? sequence : nil
-            logLine(String(format: "auto matte probe: accurate %.2f ms, camera %.2f ms, valid %d", (end-start)*1000, period*1000, success ? 1 : 0))
         }
     }
     /// Our own stop: frame-to-frame history goes, what the camera taught us about the room stays.

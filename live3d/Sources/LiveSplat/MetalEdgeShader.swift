@@ -564,10 +564,12 @@ kernel void neighbours(device const uint *flags [[buffer(3)]], device uint *tile
     float margin = max(abs(delta.x) - 1.35 * face.z, max(-delta.y - .46 * face.w, delta.y - 1.7 * face.w));
     int radius = clamp(int(round(float(photoDims.x) / 960.0)), 2, 4);
     bool head = face.z > 0 && margin <= 8;
+    float tipMargin = max(abs(delta.x) - 1.4 * face.z, max(-delta.y - .65 * face.w, delta.y - 1.7 * face.w));
     uint tf = (f & 3u)
             | (near <= (head ? radius : 2) ? 4u : 0u)
-            | (near <= 8 ? 8u : 0u)
-            | ((f & 3u) == 2u ? 16u : 0u);
+            | (near <= 8 || (face.z > 0 && tipMargin <= 24) ? 8u : 0u)
+            | ((f & 3u) == 2u ? 16u : 0u)
+            | (face.z > 0 && tipMargin <= 8 ? 32u : 0u); // Thin tips, with one tile of camera padding.
     tileFlags[idx] = tf;
     if (near <= 7)
         tiles[atomic_fetch_add_explicit(&count.x, 1, memory_order_relaxed)] = p;
@@ -1132,6 +1134,70 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
               support, backdrop.a, localSupport.g, seam);
 }
 
+// A dark fixture can borrow opacity from the head in the reduction
+// filter. Require a broad core between strips of exposed wall. Average
+// across several cross sections so fine hairs cannot trigger the veto.
+float isolatedBar(Tex photo, Tex lines, float2 q) {
+    float scale = clamp(float(photo.get_width()) / 1920.0, .65, 1.5);
+    float best = 0;
+    for (int axis = 0; axis < 2; axis++) {
+        float2 side = axis == 0 ? float2(scale, 0) : float2(0, scale);
+        float bar = 0;
+        for (int i = -3; i <= 3; i++) {
+            float2 p = q + side.yx * float(i * 3);
+            float core = (L(photo, p) + L(photo, p - 4.0 * side) + L(photo, p + 4.0 * side)) / 3.0;
+            float exposed = 0;
+            for (int r = 14; r <= 26; r += 4) {
+                float2 d = side * float(r);
+                float mask = max(ridgeAt(lines, p - d).g, ridgeAt(lines, p + d).g);
+                float left = L(photo, p - d), right = L(photo, p + d);
+                float uniform = 1.0 - smoothstep(.04, .12, abs(left - right));
+                exposed += uniform * smoothstep(.14, .32, min(left, right) - core)
+                    * (1.0 - smoothstep(.06, .35, mask));
+            }
+            bar += smoothstep(1.0, 3.0, exposed);
+        }
+        best = max(best, bar);
+    }
+    return smoothstep(2.0, 5.0, best);
+}
+
+// Average a large field of verified hair patches. A single tap can
+// land between curls or lose its matte for a frame.
+float tipSupport(Tex backdrop, float2 cell) {
+    float4 wall = 0;
+    for (int y = -8; y <= 8; y++) {
+        for (int x = -8; x <= 8; x++) {
+            float weight = 1.0 - smoothstep(40.0, 81.0, float(x*x + y*y));
+            wall += weight * backdrop.sample(px, cell + float2(x, y) * 3.5);
+        }
+    }
+    float light = dot(wall.rgb, float3(.2126, .7152, .0722)) / max(wall.a, .001);
+    return smoothstep(0.0, 3.0, wall.a) * smoothstep(.42, .73, light);
+}
+
+// Extend a flyaway past the matte on a bright wall. Estimate transmitted
+// light across the line at two widths so crossing hairs do not break it.
+float4 recoverTip(float4 fg, Tex photo, Tex backdrop, float2 q, float head) {
+    float center = L(photo, q);
+    float peak = 0;
+    const float2 axes[] = {float2(5, 0), float2(0, 5), float2(4, 4), float2(4, -4)};
+    for (int i = 0; i < 4; i++) {
+        float near = flank(photo, q, axes[i]);
+        float far = flank(photo, q, 2.0 * axes[i]);
+        peak = max(peak, mix(near, far, .5));
+    }
+    if (peak <= .71 || peak - center <= .012) return fg;
+    float confidence = head * tipSupport(backdrop, q / 8.0) * smoothstep(.71, .94, peak);
+    // Integrate the camera footprint to reduce subpixel shimmer.
+    float neighbors = L(photo, q + float2(1, 0)) + L(photo, q - float2(1, 0))
+        + L(photo, q + float2(0, 1)) + L(photo, q - float2(0, 1));
+    float value = .55 * center + .1125 * neighbors;
+    float absorption = saturate(1.0 - value * value / (peak * peak));
+    float gain = max(0.0, .48 * absorption - fg.a) * confidence * smoothstep(.012, .06, peak - center);
+    return fg + float4(.018, .018, .018, 1) * gain;
+}
+
 // When reducing the sensor image, integrate the fractional edge before
 // compositing. Use the camera to preserve subpixel detail without pulling
 // the room into the subject. The edge dispatch includes a full guard tile.
@@ -1186,6 +1252,7 @@ float4 sampleHairEdge(Tex subject, Tex photo, float2 c, float4 face, float scale
 }
 
 kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
+                         Tex lines [[texture(8)]], Tex hairBackdrop [[texture(13)]],
                          constant float4 &face [[buffer(14)]],
                          Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
                          device const uint *tileFlags [[buffer(13)]], constant uint4 &placeDims [[buffer(6)]],
@@ -1198,8 +1265,20 @@ kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Te
     uint2 tile = uint2(clamp(floor(c), float2(0.0f), camSize - 1.0f)) / 16u;
     uint tf = tileFlags[tile.y * placeDims.x + tile.x];
     float3 rgb;
-    if (tf & 4u) {
-        float4 fg = sampleHairEdge(subject, photo, c, face, abs(placement.x));
+    if ((tf & 4u) || ((tf & 32u) && !(tf & 2u))) {
+        float4 fg = (tf & 4u) ? sampleHairEdge(subject, photo, c, face, abs(placement.x)) : float4(0);
+        if ((tf & 32u) && abs(placement.x) < 1.0) {
+            float2 offset = (c - face.xy) / max(face.zw, float2(1));
+            float head = smoothstep(-.65, -.35, offset.y) * (1.0 - smoothstep(1.1, 1.4, abs(offset.x)))
+                * (1.0 - smoothstep(1.35, 1.7, offset.y));
+            if (fg.a < .48 && head > 0) {
+                fg = recoverTip(fg, photo, hairBackdrop, c, head);
+            }
+            if ((tf & 4u) && fg.a > .001 && offset.y > 0 && ridgeAt(lines, c).g < .995) {
+                float exposed = 1.0 - smoothstep(.82, .995, ridgeAt(lines, c).g);
+                fg *= 1.0 - isolatedBar(photo, lines, c) * exposed * head * smoothstep(.0, .25, offset.y);
+            }
+        }
         rgb = fg.a >= 1.0f ? fg.rgb : (fg.rgb + (1.0f - fg.a) * roomPixel(room, prior, grain, q, params).rgb);
     } else if (tf & 2u) {
         rgb = photo.sample(border, c).rgb;

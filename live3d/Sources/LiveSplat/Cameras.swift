@@ -24,6 +24,16 @@ extension Engine {
         return input.device
     }
 
+    // Keep the sensor detail through edge reconstruction. Let the camera
+    // choose its exposure duration, including in low light.
+    func selectCapturePreset() {
+        for preset in [AVCaptureSession.Preset.hd1920x1080, .hd1280x720, .high] where session.canSetSessionPreset(preset) {
+            session.sessionPreset = preset
+            break
+        }
+        logLine("camera preset: \(session.sessionPreset.rawValue)")
+    }
+
     /// The camera to start with: the remembered one if it is there, else the Mac's own, else any.
     func preferredCamera() -> AVCaptureDevice? {
         let all = Engine.cameras(), want = UserDefaults.standard.string(forKey: Engine.cameraKey)
@@ -37,19 +47,22 @@ extension Engine {
         cameraInbox.setActive(false)
         session.beginConfiguration()
         let old = session.inputs
+        let oldPreset = session.sessionPreset
         for i in old { session.removeInput(i) }
+        // A 720p-only camera may refuse the outgoing camera's 1080p preset.
+        if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
         guard session.canAddInput(input) else {
             for i in old where session.canAddInput(i) { session.addInput(i) }
+            if session.canSetSessionPreset(oldPreset) { session.sessionPreset = oldPreset }
             session.commitConfiguration(); cameraInbox.setActive(session.isRunning); logLine("camera: \(cam.localizedName) refused"); return false
         }
         session.addInput(input)
-        if !session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .high } else { session.sessionPreset = .hd1280x720 }
+        selectCapturePreset()
         session.commitConfiguration()
         SystemEffects.shared.follow()      // another camera: Center Stage support and the effects to watch change
         playout.reset()
         cameraInbox.setActive(session.isRunning)
         cameraID = cam.uniqueID; cameraName = cam.localizedName; setLens(cam)
-        holdFrameRate(cam)
         updateCaptureDemand()
         if remember { UserDefaults.standard.set(cam.uniqueID, forKey: Engine.cameraKey) }
         // a new camera is a new lens, place and light: measure everything again
@@ -141,7 +154,7 @@ final class CameraMenu: NSObject, NSMenuDelegate {
 /// `LiveSplat <set> <out> cameras`: list what the app can read, without opening any camera.
 func runCameraList() -> Never {
     let all = Engine.cameras()
-    print(all.isEmpty ? "no cameras" : all.map { "\(Engine.kind($0)): \($0.deviceType.rawValue) · 720p \($0.supportsSessionPreset(.hd1280x720))" }.joined(separator:"\n"))
+    print(all.isEmpty ? "no cameras" : all.map { "\(Engine.kind($0)): \($0.deviceType.rawValue) · 1080p \($0.supportsSessionPreset(.hd1920x1080)) · 720p \($0.supportsSessionPreset(.hd1280x720))" }.joined(separator:"\n"))
     print("remembered choice: \(UserDefaults.standard.string(forKey: Engine.cameraKey) == nil ? "none" : "yes")")
     exit(0)
 }
@@ -190,16 +203,4 @@ extension Stage {
         let excluded = valid.composited(over:CIImage(color:.white)).cropped(to:viewport)
         shake.update(frame:frame.transformed(by:inverse).cropped(to:viewport),mask:excluded,tag:tag,half:baseHalf)
     }
-}
-
-/// In the dark the camera lengthens its exposure and drops to about 17 frames a second (measured 25 Nov 2026, 0 lux):
-/// every move then shows in steps. Ask for a fixed 30. The picture may come darker or noisier; it stays fluid.
-/// Only when the camera's format offers 30; otherwise it is left as it is.
-func holdFrameRate(_ cam: AVCaptureDevice) {
-    let frame = CMTime(value: 1, timescale: 30)
-    guard cam.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameDuration <= frame && frame <= $0.maxFrameDuration }),
-          (try? cam.lockForConfiguration()) != nil else { logLine("camera rate: \(cam.localizedName) left as it is"); return }
-    cam.activeVideoMinFrameDuration = frame; cam.activeVideoMaxFrameDuration = frame
-    cam.unlockForConfiguration()
-    logLine("camera rate: \(cam.localizedName) held at 30 a second")
 }

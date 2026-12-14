@@ -6,7 +6,6 @@ final class CameraInbox {
     struct Frame {
         let sample: CMSampleBuffer
         let arrival: Double
-        let sourceInterval: Double
         fileprivate let ticket: UInt64
         let generation: UInt64
     }
@@ -16,7 +15,6 @@ final class CameraInbox {
     private let waitForSpace: () -> Void
     private let consume: (Frame) -> Void
     private var waiting: Frame?
-    private var previousPTS: CMTime = .invalid
     private var active = false
     private var running = false
     private var generation: UInt64 = 0
@@ -32,7 +30,6 @@ final class CameraInbox {
     func setActive(_ active: Bool) {
         lock.withLock {
             generation &+= 1
-            previousPTS = .invalid
             self.active = active
             waiting = nil
         }
@@ -50,10 +47,7 @@ final class CameraInbox {
         guard active else { lock.unlock(); return nil }
         let displaced = waiting?.sample.presentationTimeStamp
         ticket &+= 1
-        let pts = sample.presentationTimeStamp
-        let sourceInterval = (pts - previousPTS).seconds
-        previousPTS = pts
-        waiting = Frame(sample: sample, arrival: arrival, sourceInterval: sourceInterval, ticket: ticket, generation: generation)
+        waiting = Frame(sample: sample, arrival: arrival, ticket: ticket, generation: generation)
         let wake = !running
         running = true
         lock.unlock()

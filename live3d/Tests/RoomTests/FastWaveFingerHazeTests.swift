@@ -240,6 +240,42 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
     }
 
+    func testDownsamplingKeepsAFlyawayBeyondTheMatteAndRejectsAWallBar() throws {
+        let width = 960, height = 540
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // A tuft at the left temple is visible in the mask. A curved tip
+        // extends another 65 sensor pixels against the same light wall.
+        func tuft(_ x: Int, _ y: Int) -> Bool {
+            (352..<394).contains(x) && abs(y - 240) < 90 && (x + y / 3) % 8 < 3
+        }
+        func image(withTip: Bool) throws -> CIImage {
+            try makeImage(width: width, height: height) { x, y in
+                let tip = withTip && abs(y - 240) <= 84 && abs(x - 288 - (y - 240) * (y - 240) / 100) < 2
+                let bar = (560...570).contains(x) && (155...248).contains(y)
+                let hair = (394..<540).contains(x) || tuft(x, y) || tip
+                return gray(hair || bar ? 0.05 : 0.78)
+            }
+        }
+        let mask = try makeImage(width: width, height: height) { x, y in
+            if (394..<540).contains(x) { return gray(1) }
+            if tuft(x, y) { return gray(0.75) }
+            return gray((560...570).contains(x) && (225...248).contains(y) ? 0.8 : 0)
+        }
+        let room = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 640, height: 360))
+        let edge = SubjectEdge()
+        let output = try XCTUnwrap(MetalRoomOutput(width: 640, height: 360, cameraSize: CGSize(width: width, height: height)))
+        func composite(withTip: Bool) throws -> [Float] {
+            try renderComposite(edge: edge, room: room, person: image(withTip: withTip), mask: mask,
+                                frame: 0, useMetal: true, metalOutput: output,
+                                sensorFace: CGRect(x: 360, y: 125, width: 220, height: 220))
+        }
+        let first = try composite(withTip: true)
+        XCTAssertLessThan(rgb(first, width: 640, x: 192, y: 160).x, 0.68)
+        XCTAssertGreaterThan(rgb(first, width: 640, x: 377, y: 160).x, 0.95)
+        let cleared = try composite(withTip: false)
+        XCTAssertGreaterThan(rgb(cleared, width: 640, x: 192, y: 160).x, 0.99)
+    }
+
     func testDownsamplingRejectsAnOpaqueMatteFlashBesideTheHead() throws {
         let w = 288, h = 192
         func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
