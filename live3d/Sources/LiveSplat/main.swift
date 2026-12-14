@@ -79,7 +79,8 @@ let mode = args.count > 3 ? args[3] : nil
 let benchModes: Set<String> = ["clip", "synth", "stagetest", "photometry-check", "cameras", "lighttest", "roomtest"]
 // The live look the installer launches with (tools/install-live.py: CAM_BLOOM=0 CAM_VEIL=0) is the default of the live app, so a
 // double click gives the same picture. A value set in the environment still wins. The test benches keep their own switches.
-if mode.map({ !benchModes.contains($0) }) ?? true { setenv("CAM_BLOOM", "0", 0); setenv("CAM_VEIL", "0", 0) }
+let liveOutput = mode.map { !benchModes.contains($0) } ?? true
+if liveOutput { setenv("CAM_BLOOM", "0", 0); setenv("CAM_VEIL", "0", 0) }
 if let mode, benchModes.contains(mode) || flags.contains("--headless") {
     let application = NSApplication.shared
     application.setActivationPolicy(.prohibited)
@@ -96,7 +97,7 @@ if let mode, benchModes.contains(mode) || flags.contains("--headless") {
     fputs("Missing headless check.\n", stderr)
     exit(2)
 }
-guard let replaySize = ReplaySize.resolve(args) else {
+guard let replaySize = ReplaySize.resolve(args, live: liveOutput) else {
     fputs("clip: choose one size=1280x720 or size=1920x1080\n", stderr)
     exit(2)
 }

@@ -190,7 +190,7 @@ final class ClipRecorder {
         let on = e.useSensors, st = e.stage, wh = on ? e.sensors.white : nil
         rows.append([jn(t), jn(on && e.camOnLid ? clipLidSeen : nil), jn(on ? e.tiltSensor.basePitch : nil), jn(on ? e.tiltSensor.roll : nil), jn(on ? e.sensors.lux : nil), jn(on ? e.sensors.kelvin : nil),
                      jn(wh?[0]), jn(wh?[1]), jn(wh?[2]), e.frameCount, jn(e.fps), jn(st.map { Double($0.tilt) }), jn(st.map { Double($0.hour) }), jn(st.map { Double($0.dist) }),
-                     jn(Double(e.lampTarget)), e.matched ? 1 : 0, e.calibrating ? 1 : 0, jn(st?.capturePhoto.seconds), jn(st?.capturePhoto.iso), jn(st?.capturePhoto.aperture), jn(st?.capturePhoto.focalMM), jn(st?.capturePhoto.subjectMetres), jn(st?.measuredFX), jn(st?.roomExposure.requestedEV),jn(e.calib.found ? e.calib.fw : nil),jn(e.calib.found ? e.calib.fx : nil),jn(e.calib.found ? e.calib.fy : nil),jn(st.map { $0.framing.halfAngle($0.viewHalf) }),jn(st?.faceLum),e.noticeHold.shown == "dark" ? 1 : 0,jn(st?.zoom.scale)])
+                     jn(Double(e.lampTarget)), e.matched ? 1 : 0, e.calibrating ? 1 : 0, jn(st?.capturePhoto.seconds), jn(st?.capturePhoto.iso), jn(st?.capturePhoto.aperture), jn(st?.capturePhoto.focalMM), jn(st?.capturePhoto.subjectMetres), jn(st?.measuredFX.map { $0 / pixelScale }), jn(st?.roomExposure.requestedEV),jn(e.calib.found ? e.calib.fw : nil),jn(e.calib.found ? e.calib.fx : nil),jn(e.calib.found ? e.calib.fy : nil),jn(st.map { $0.framing.halfAngle($0.viewHalf) }),jn(st?.faceLum),e.noticeHold.shown == "dark" ? 1 : 0,jn(st?.zoom.scale)])
     }
 
     /// Close the movie and write the .json next to it. Call after the engine no longer hands frames over. The answer comes on another queue.
@@ -453,12 +453,13 @@ private final class ClipMovie {
     }
 }
 
-// Resolve once at startup. Live capture, the extension and other benches stay at 720p.
+// Live output feeds the full HD sink. File replays keep their historical default.
 enum ReplaySize: String {
     case hd = "1280x720"
     case fullHD = "1920x1080"
 
-    static func resolve(_ arguments: [String]) -> ReplaySize? {
+    static func resolve(_ arguments: [String], live: Bool = false) -> ReplaySize? {
+        if live { return .fullHD }
         guard arguments.count > 4, arguments[3] == "clip" else { return .hd }
         let sizes = arguments.dropFirst(5).filter { $0.hasPrefix("size=") }
         guard let option = sizes.first else { return .hd }
