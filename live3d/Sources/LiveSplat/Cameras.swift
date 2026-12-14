@@ -30,6 +30,14 @@ extension Engine {
         return all.first { $0.uniqueID == want } ?? all.first { $0.deviceType == .builtInWideAngleCamera } ?? all.first
     }
 
+    // Let the camera trade frame rate for exposure in low light.
+    func configureCaptureQuality() {
+        let presets: [AVCaptureSession.Preset] = [.hd1920x1080, .hd1280x720, .high]
+        if let preset = presets.first(where: { session.canSetSessionPreset($0) }) {
+            session.sessionPreset = preset
+        }
+    }
+
     /// Switch to this camera. Call on the frames queue. remember: false when the app falls back by itself (the choice is kept for later).
     @discardableResult func useCamera(_ cam: AVCaptureDevice, remember: Bool = true) -> Bool {
         guard cam.uniqueID != cameraID else { return true }
@@ -43,13 +51,12 @@ extension Engine {
             session.commitConfiguration(); cameraInbox.setActive(session.isRunning); logLine("camera: \(cam.localizedName) refused"); return false
         }
         session.addInput(input)
-        if !session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .high } else { session.sessionPreset = .hd1280x720 }
+        configureCaptureQuality()
         session.commitConfiguration()
         SystemEffects.shared.follow()      // another camera: Center Stage support and the effects to watch change
         playout.reset()
         cameraInbox.setActive(session.isRunning)
         cameraID = cam.uniqueID; cameraName = cam.localizedName; setLens(cam)
-        holdFrameRate(cam)
         updateCaptureDemand()
         if remember { UserDefaults.standard.set(cam.uniqueID, forKey: Engine.cameraKey) }
         // a new camera is a new lens, place and light: measure everything again
@@ -190,16 +197,4 @@ extension Stage {
         let excluded = valid.composited(over:CIImage(color:.white)).cropped(to:viewport)
         shake.update(frame:frame.transformed(by:inverse).cropped(to:viewport),mask:excluded,tag:tag,half:baseHalf)
     }
-}
-
-/// In the dark the camera lengthens its exposure and drops to about 17 frames a second (measured 25 Nov 2026, 0 lux):
-/// every move then shows in steps. Ask for a fixed 30. The picture may come darker or noisier; it stays fluid.
-/// Only when the camera's format offers 30; otherwise it is left as it is.
-func holdFrameRate(_ cam: AVCaptureDevice) {
-    let frame = CMTime(value: 1, timescale: 30)
-    guard cam.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameDuration <= frame && frame <= $0.maxFrameDuration }),
-          (try? cam.lockForConfiguration()) != nil else { logLine("camera rate: \(cam.localizedName) left as it is"); return }
-    cam.activeVideoMinFrameDuration = frame; cam.activeVideoMaxFrameDuration = frame
-    cam.unlockForConfiguration()
-    logLine("camera rate: \(cam.localizedName) held at 30 a second")
 }
