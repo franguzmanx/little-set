@@ -67,8 +67,8 @@ macOS requires an Apple Developer signing team to activate a CoreMediaIO Camera 
 
 ### Source builds vs official builds
 
-- **Source builds and forks** (anything other than the official signed `com.littleset.app` bundle with bundled rooms) **unlock the virtual camera by default**, and automatically disable Sparkle auto-updates, crash summaries, anonymous usage counts, and `littleset.com` feedback submission.
-- **Official signed builds** (`com.littleset.app`) bundle the official curated rooms, enable Sparkle auto-updates, and unlock the call camera via a one-time purchase verified offline with an Ed25519 signature.
+- **Source builds and forks** (including the default `com.example.littleset.app` project) **unlock the virtual camera by default**, and automatically disable Sparkle auto-updates, crash summaries, anonymous usage counts, and `littleset.com` feedback submission.
+- **Official signed builds** (`com.littleset.app` or `com.littleset.preview` with bundled rooms) bundle the official curated rooms, enable Sparkle auto-updates, and unlock the call camera via a one-time purchase verified offline with an Ed25519 signature.
 
 ---
 

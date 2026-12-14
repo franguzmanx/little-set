@@ -25,7 +25,8 @@ let bundledRooms = Bundle.main.resourceURL?.appendingPathComponent("Rooms", isDi
 let isPackagedApp = bundledRooms.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
 /// Official signed Little Set builds only (used to isolate official purchase checks, Sparkle updates,
 /// and littleset.com telemetry/feedback from local source builds and third-party forks).
-let isOfficialBuild = isPackagedApp && Bundle.main.bundleIdentifier == "com.littleset.app"
+let buildPolicy = BuildPolicy(isPackagedApp: isPackagedApp, bundleIdentifier: Bundle.main.bundleIdentifier)
+let isOfficialBuild = buildPolicy.isOfficialBuild
 let specifiedSet = args.count > 1 ? URL(fileURLWithPath: args[1]).standardizedFileURL : nil
 // Finder and the command line can start with different working directories.
 let developmentRooms = [Bundle.main.bundleURL, URL(fileURLWithPath: FileManager.default.currentDirectoryPath)]
@@ -63,6 +64,22 @@ func discoverInstalledRooms() -> [RoomInfo] {
 let installedRooms = discoverInstalledRooms()
 let startupRoom = RoomCatalog.selected(in: installedRooms, defaults: .standard)
 let platesDir = specifiedSet?.path ?? startupRoom?.directory?.path ?? "places/b12_it20"
+// Exercise the shipping gates without opening the live log, account store, camera or extension.
+if DistributionCheck.requested {
+    MainActor.assumeIsolated {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        print("bundle=\(buildPolicy.bundleIdentifier ?? "none") isPackagedApp=\(isPackagedApp) isOfficialBuild=\(isOfficialBuild)")
+        let camera = VirtualCam()
+        let signedOut = AccountService(config: .littleSet, store: InMemoryStore(), browser: SystemAuthorizationBrowser())
+        AppAccount.bindCallCamera(camera, account: signedOut) {}
+        print("signedIn=\(signedOut.isSignedIn) callCameraOverride=\(AppAccount.callCameraOverride)")
+        print("account: call camera \(camera.unlocked ? "unlocked" : "locked")")
+        let updater = AppUpdater.shared
+        updater.startIfEligible()
+        print("AppUpdater: Sparkle enabled=\(updater.available) automatic=\(updater.available && updater.automaticallyChecksForUpdates)")
+    }
+    exit(0)
+}
 let outDir = args.count > 2 ? args[2] : ProcessInfo.processInfo.environment["LIVE_OUT"] ?? {
     // No folder given (a double click): live.log goes to ~/Library/Logs/Little Set, never into the bundle or a repo.
     // One older log is kept, so the file cannot grow without end.
@@ -114,6 +131,7 @@ private var logHandle: FileHandle?
 private var logPath = ""
 /// One line into live.log. Called from many queues (camera, frames, clip writer, main): one at a time, so no line overwrites another.
 func logLine(_ s: String) {
+    if DistributionCheck.requested { print(s); return }
     logLock.lock(); defer { logLock.unlock() }
     let path = URL(fileURLWithPath: outDir).appendingPathComponent("live.log").path
     if logHandle == nil || logPath != path {

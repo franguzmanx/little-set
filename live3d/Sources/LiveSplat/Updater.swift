@@ -86,11 +86,11 @@ final class AppUpdater {
     ) {
         isCallActiveCheck = isCallActive
         guard controller == nil,
-              isOfficialBuild,
-              productUI,
-              !UIShot.active,
-              ProcessInfo.processInfo.environment["SHOT"] == nil,
-              Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil else { return }
+              buildPolicy.allowsUpdater(
+                productUI: productUI,
+                capturing: UIShot.active || ProcessInfo.processInfo.environment["SHOT"] != nil,
+                hasFeed: Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
+              ) else { return }
         let del = UpdaterDelegate(
             onUpdateFound: { [weak self] version in
                 self?.availableVersion = version

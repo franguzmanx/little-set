@@ -31,18 +31,19 @@ enum AppAccount {
 
     /// Source builds and third-party forks unlock the virtual camera by default (unless CALL_CAMERA=0 is set for testing).
     /// Official signed Little Set builds require an active purchase token on disk.
-    static let callCameraOverride = !isOfficialBuild && ProcessInfo.processInfo.environment["CALL_CAMERA"] != "0"
+    static let callCameraOverride = buildPolicy.callCameraOverride(setting: ProcessInfo.processInfo.environment["CALL_CAMERA"])
 
     /// The call camera follows the purchase: set now from the token on disk (no network), then again on every change.
     /// `changed` runs after each change, so the engine can re-count who needs the physical camera.
-    static func bindCallCamera(_ camera: VirtualCam, changed: @escaping () -> Void) {
+    static func bindCallCamera(_ camera: VirtualCam, account: AccountService? = nil, changed: @escaping () -> Void) {
         if callCameraOverride {
             camera.unlocked = true
             logLine("account: call camera unlocked by the development override")
             return
         }
-        camera.unlocked = shared.mayUseCallCamera
-        shared.onCallCameraChange = { unlocked in
+        let account = account ?? shared
+        camera.unlocked = account.mayUseCallCamera
+        account.onCallCameraChange = { unlocked in
             camera.unlocked = unlocked
             logLine("account: call camera \(unlocked ? "unlocked" : "locked")")
             changed()
