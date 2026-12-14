@@ -125,8 +125,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         ids(CMIOObjectID(kCMIOObjectSystemObject), kCMIOHardwarePropertyDevices)?
             .contains { name($0) == Self.deviceName } == true
     }
-    /// Cross-process check via AVFoundation (cameracaptured XPC): detects when macOS
-    /// already published "Little Set" globally while this process's CMIO DAL cache is stale.
+    /// AVFoundation can see a device before CMIO, but both views can be stale after replacement.
     var isDeviceVisibleInAVFoundation: Bool {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .video, position: .unspecified)
             .devices.contains { $0.localizedName == Self.deviceName }
@@ -195,27 +194,30 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
 
     enum PresenceAction { case ready, wait, relaunch, needsRestart }
 
+    private static let presenceInterval = 2
+    private static let maxPresenceChecks = 4
+
     static func presenceAction(cmioPresent: Bool, avPresent: Bool, canRelaunch: Bool,
-                               finalCheck: Bool) -> PresenceAction {
+                               sawActivationChange: Bool, attempt: Int) -> PresenceAction {
         if cmioPresent { return .ready }
-        if avPresent && canRelaunch { return .relaunch }
-        return finalCheck ? .needsRestart : .wait
+        // Give a newly activated device two checks to register when both views are empty.
+        if canRelaunch && (avPresent || (sawActivationChange && attempt >= 2)) { return .relaunch }
+        return attempt >= maxPresenceChecks ? .needsRestart : .wait
     }
 
     /// Strategy for the user-initiated Restart Camera button based on live system state.
     enum RestartStrategy: Equatable {
         /// Already visible in this process's CoreMediaIO DAL; just rebind without touching sysextd.
         case alreadyReady
-        /// Running globally in macOS (AVFoundation sees it) while this process's CMIO cache is stale.
+        /// Refresh a potentially stale process, even if AVFoundation missed the device too.
         case relaunchStaleCMIO
-        /// Missing from both CMIO and AVFoundation (dead launchd job or unregistered):
-        /// guide the user to the system camera toggle without requesting removal.
+        /// Both views are still empty after relaunch. Guide the user to the system camera toggle.
         case openSettings
     }
 
-    static func restartStrategy(cmioPresent: Bool, avCapturePresent: Bool) -> RestartStrategy {
+    static func restartStrategy(cmioPresent: Bool, avCapturePresent: Bool, canRelaunch: Bool) -> RestartStrategy {
         if cmioPresent { return .alreadyReady }
-        if avCapturePresent { return .relaunchStaleCMIO }
+        if avCapturePresent || canRelaunch { return .relaunchStaleCMIO }
         return .openSettings
     }
     /// May frames go to the camera that calls read? Set on the main actor from the purchase; read on the render and capture queues.
@@ -268,7 +270,8 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         guard Self.embeddedExtensionID(in: Bundle.main.bundleURL) != nil else { state = "esta copia no trae la cámara"; return }
         let cmioPresent = isDeviceRegistered
         let avPresent = isDeviceVisibleInAVFoundation
-        let strategy = Self.restartStrategy(cmioPresent: cmioPresent, avCapturePresent: avPresent)
+        let strategy = Self.restartStrategy(cmioPresent: cmioPresent, avCapturePresent: avPresent,
+                                            canRelaunch: !CommandLine.arguments.contains(Self.relaunchArg))
         logLine("camera: user requested virtual camera restart (cmioPresent=\(cmioPresent), avPresent=\(avPresent), strategy=\(strategy))")
         switch strategy {
         case .alreadyReady:
@@ -277,7 +280,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             rebindAfterActivation(attempts: 3)
         case .relaunchStaleCMIO:
             if !UIShot.active, Bundle.main.bundleURL.pathExtension == "app" {
-                usage.recordError(code: "virtual_cam_stale_relaunch", detail: "avPresent=true userRestart=true")
+                usage.recordError(code: "virtual_cam_stale_relaunch", detail: "avPresent=\(avPresent) userRestart=true")
                 relaunchAppForFreshCMIO()
             } else {
                 rebindAfterActivation(attempts: 6)
@@ -336,7 +339,8 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             devicePresentValue = present
             return changed
         }
-        if didChange && result == .completed {
+        let activationChanged = didChange && result == .completed
+        if activationChanged {
             // Record the exact timestamp macOS activated/replaced the extension so we can tell
             // the user if any already-open call app (Chrome, WhatsApp, Zoom) needs a quick reopen.
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.extensionActivatedAtKey)
@@ -349,7 +353,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         }
         logLine("camera: extension active (result \(result.rawValue), cmioPresent=\(present), changed=\(didChange))")
         rebindAfterActivation(attempts: 12)
-        verifyPresenceAfterGrace()
+        verifyPresenceAfterGrace(sawActivationChange: activationChanged)
     }
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         if request === startupLookup {
@@ -379,16 +383,16 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         usage.recordError(code: "virtual_cam_install_failed", detail: "\(error)")
     }
 
-    private func verifyPresenceAfterGrace() {
+    private func verifyPresenceAfterGrace(sawActivationChange: Bool = false) {
         let token = stateLock.withLock { () -> UInt64 in
             verificationToken &+= 1
             return verificationToken
         }
-        verifyPresenceStep(token: token, attempt: 1, maxAttempts: 4)
+        verifyPresenceStep(token: token, attempt: 1, sawActivationChange: sawActivationChange)
     }
 
-    private func verifyPresenceStep(token: UInt64, attempt: Int, maxAttempts: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+    private func verifyPresenceStep(token: UInt64, attempt: Int, sawActivationChange: Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(Self.presenceInterval)) { [weak self] in
             guard let self else { return }
             guard self.stateLock.withLock({ self.verificationToken == token }) else { return }
             let cmioPresent = self.isDeviceRegistered
@@ -397,18 +401,19 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             let alreadyRelaunched = CommandLine.arguments.contains(Self.relaunchArg)
             let canRelaunch = !alreadyRelaunched && !UIShot.active && Bundle.main.bundleURL.pathExtension == "app"
             switch Self.presenceAction(cmioPresent: cmioPresent, avPresent: avPresent,
-                                       canRelaunch: canRelaunch, finalCheck: attempt >= maxAttempts) {
+                                       canRelaunch: canRelaunch, sawActivationChange: sawActivationChange, attempt: attempt) {
             case .ready:
                 if ["instalada", "requiere reinicio", "instalando"].contains(self.state) { self.state = "en espera" }
             case .relaunch:
-                logLine("camera: refreshing stale in-process CMIO DAL after activation (avPresent=true, attempt=\(attempt))")
-                usage.recordError(code: "virtual_cam_stale_relaunch", detail: "avPresent=true attempt=\(attempt)")
+                let detail = "avPresent=\(avPresent) changed=\(sawActivationChange) attempt=\(attempt)"
+                logLine("camera: refreshing stale in-process CMIO DAL after activation (\(detail))")
+                usage.recordError(code: "virtual_cam_stale_relaunch", detail: detail)
                 self.relaunchAppForFreshCMIO()
             case .wait:
-                self.verifyPresenceStep(token: token, attempt: attempt + 1, maxAttempts: maxAttempts)
+                self.verifyPresenceStep(token: token, attempt: attempt + 1, sawActivationChange: sawActivationChange)
             case .needsRestart:
                 self.state = "requiere reinicio"
-                logLine("camera: enabled but missing from CoreMediaIO after \(maxAttempts * 2)s (avPresent=\(avPresent))")
+                logLine("camera: enabled but missing from CoreMediaIO after \(Self.maxPresenceChecks * Self.presenceInterval)s (avPresent=\(avPresent))")
                 usage.recordError(code: "virtual_cam_missing_cmio", detail: "avPresent=\(avPresent) alreadyRelaunched=\(alreadyRelaunched)")
             }
         }
