@@ -13,6 +13,7 @@ extension AppUIModel {
         switch callCamera {
         case .ready: return L10n.t("calls.ready")
         case .installing: return L10n.t("settings.status_installing")
+        case .needsRestart: return L10n.t("settings.restart_camera")
         case .notIncluded: return L10n.t("settings.status_not_included")
         default: return L10n.t("calls.setup")
         }
@@ -74,7 +75,7 @@ struct CallsSheet: View {
                         .keyboardShortcut(.defaultAction)
                 }.disabled(account.isWorking)
             } else {
-                Text(L10n.t(model.callCamera == .needsApproval ? "calls.approve" : "calls.setupTitle")).font(.title2.bold())
+                Text(setupTitle).font(.title2.bold())
                 Text(setupDetail)
                 HStack {
                     Spacer()
@@ -114,11 +115,19 @@ struct CallsSheet: View {
         }
     }
 
+    private var setupTitle: String {
+        switch model.callCamera {
+        case .needsApproval: return L10n.t("calls.approve")
+        case .needsRestart: return L10n.t("settings.restart_camera")
+        default: return L10n.t("calls.setupTitle")
+        }
+    }
+
     private var setupDetail: String {
         if model.needsMoveToApplications { return L10n.t("settings.reason_applications") }
         switch model.callCamera {
         case .needsApproval: return L10n.t("calls.approveDetail")
-        case .needsRestart: return L10n.t("notice.calls_needs_restart")
+        case .needsRestart: return L10n.t("settings.reason_restart")
         case .notIncluded: return L10n.t("settings.status_not_included")
         case .ready: return L10n.t("notice.calls_pick_once")
         default: return L10n.t("calls.setupDetail")

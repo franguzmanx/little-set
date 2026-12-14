@@ -4083,9 +4083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Resume an existing installation, but let the user initiate first-time setup.
         let access = AVCaptureDevice.authorizationStatus(for: .video)
         func resumeCallCamera(_ camera: VirtualCam) {
-            if !productUI || camera.isDeviceRegistered || VirtualCam.embeddedExtensionID(in: Bundle.main.bundleURL) == nil {
-                camera.install()
-            }
+            camera.resume(productUI: productUI)
         }
         if access == .authorized { resumeCallCamera(engine.vcam) }
         // The stored purchase unlocks the call camera now, before any network call, so a bought Mac works offline.

@@ -1054,7 +1054,6 @@ extension Engine: RoomSwitching {}
         guard !readOnly, let engine else { return }
         engine.vcam.restart()
         refresh()
-        flash(Notice(id: "vcam-restart", symbol: "arrow.clockwise", text: L10n.t("notice.calls_restarting")))
     }
 
     /// True when the app is running outside `/Applications` with an embedded call camera extension.

@@ -104,19 +104,64 @@ final class VirtualCamNameTests: XCTestCase {
                                                     devicePresent: true, forceReplace: false), .replace)
     }
 
-    func testStaleInProcessCMIOCacheTriggersOneShotRelaunchWithoutLooping() {
-        // macOS registered the camera globally (AVFoundation sees it) but this process's CMIO cache missed it -> relaunch once.
-        XCTAssertTrue(VirtualCam.shouldRelaunchForStaleCMIO(avCapturePresent: true, cmioPresent: false, alreadyRelaunched: false))
-        // Never relaunch in a loop if already relaunched once.
-        XCTAssertFalse(VirtualCam.shouldRelaunchForStaleCMIO(avCapturePresent: true, cmioPresent: false, alreadyRelaunched: true))
-        // Normal healthy startup where CMIO already sees it -> never relaunch.
-        XCTAssertFalse(VirtualCam.shouldRelaunchForStaleCMIO(avCapturePresent: true, cmioPresent: true, alreadyRelaunched: false))
-        // If neither AVFoundation nor CMIO sees it and no activation just happened -> never relaunch.
-        XCTAssertFalse(VirtualCam.shouldRelaunchForStaleCMIO(avCapturePresent: false, cmioPresent: false, alreadyRelaunched: false))
-        XCTAssertFalse(VirtualCam.shouldRelaunchForStaleCMIO(avCapturePresent: false, cmioPresent: false, alreadyRelaunched: true))
-        // Immediately after a real sysextd activation/replacement, in-process AVFoundation is also poisoned -> relaunch once, never twice.
-        XCTAssertTrue(VirtualCam.shouldRelaunchForStaleCMIO(avCapturePresent: false, cmioPresent: false, alreadyRelaunched: false, activationJustCompleted: true))
-        XCTAssertFalse(VirtualCam.shouldRelaunchForStaleCMIO(avCapturePresent: false, cmioPresent: false, alreadyRelaunched: true, activationJustCompleted: true))
+    func testPublic193AndOlderApprovedExtensionsUpgradeToCamera12() {
+        for (version, build) in [("1.1", "1193"), ("1.1", "1190"), ("1.0", "1189")] {
+            for present in [true, false] {
+                XCTAssertEqual(VirtualCam.replacementAction(existingVersion: build, existingShort: version,
+                                                            incomingVersion: "1213", incomingShort: "1.2",
+                                                            devicePresent: present), .replace)
+            }
+        }
+    }
+
+    func testMissingCameraRequiresApprovalLookupOnOrdinaryLaunch() {
+        XCTAssertEqual(VirtualCam.startupAction(productUI: true, registered: false, relaunched: false), .checkApproval)
+        XCTAssertFalse(VirtualCam.canResume(enabled: false, uninstalling: false, awaitingApproval: false))
+        XCTAssertFalse(VirtualCam.canResume(enabled: true, uninstalling: true, awaitingApproval: false))
+        XCTAssertFalse(VirtualCam.canResume(enabled: true, uninstalling: false, awaitingApproval: true))
+        XCTAssertTrue(VirtualCam.canResume(enabled: true, uninstalling: false, awaitingApproval: false))
+    }
+
+    func testRelaunchWithNoDeviceVerifiesInsteadOfStartingSetup() {
+        XCTAssertEqual(VirtualCam.startupAction(productUI: true, registered: false, relaunched: true), .verify)
+        XCTAssertEqual(VirtualCam.startupAction(productUI: true, registered: true, relaunched: false), .install)
+        XCTAssertEqual(VirtualCam.startupAction(productUI: false, registered: false, relaunched: false), .install)
+    }
+
+    func testEnabledMissingJobOnlyUsesActivationForDifferentBuilds() {
+        let info = ["CFBundleVersion": "1213", "CFBundleShortVersionString": "1.2"]
+        XCTAssertTrue(VirtualCam.matchesEnabledCamera(version: "1213", shortVersion: "1.2", embeddedInfo: info))
+        for (version, build) in [("1.0", "1189"), ("1.1", "1193"), ("1.2", "1212"), ("1.1", "1213")] {
+            XCTAssertFalse(VirtualCam.matchesEnabledCamera(version: build, shortVersion: version, embeddedInfo: info))
+        }
+    }
+
+    func testLostLaunchJobWaitsThenRequiresRestartEvenAfterRelaunch() {
+        for canRelaunch in [true, false] {
+            for attempt in 1...4 {
+                let action = VirtualCam.presenceAction(cmioPresent: false, avPresent: false,
+                                                       canRelaunch: canRelaunch, finalCheck: attempt == 4)
+                XCTAssertEqual(action, attempt == 4 ? .needsRestart : .wait)
+            }
+        }
+    }
+
+    func testLateDeviceRegistrationAlwaysWins() {
+        for avPresent in [false, true] {
+            for canRelaunch in [false, true] {
+                XCTAssertEqual(VirtualCam.presenceAction(cmioPresent: true, avPresent: avPresent,
+                                                         canRelaunch: canRelaunch, finalCheck: true), .ready)
+            }
+        }
+    }
+
+    func testStaleCMIORequiresAVFoundationEvidenceAndRelaunchesOnlyOnce() {
+        XCTAssertEqual(VirtualCam.presenceAction(cmioPresent: false, avPresent: true,
+                                                 canRelaunch: true, finalCheck: false), .relaunch)
+        XCTAssertEqual(VirtualCam.presenceAction(cmioPresent: false, avPresent: true,
+                                                 canRelaunch: false, finalCheck: false), .wait)
+        XCTAssertEqual(VirtualCam.presenceAction(cmioPresent: false, avPresent: true,
+                                                 canRelaunch: false, finalCheck: true), .needsRestart)
     }
 
     func testRestartStrategyMatchesLiveSystemState() {
@@ -125,8 +170,8 @@ final class VirtualCamNameTests: XCTestCase {
         XCTAssertEqual(VirtualCam.restartStrategy(cmioPresent: true, avCapturePresent: false), .alreadyReady)
         // Running globally in macOS while in-process CMIO DAL cache is stale -> relaunch app without touching sysextd.
         XCTAssertEqual(VirtualCam.restartStrategy(cmioPresent: false, avCapturePresent: true), .relaunchStaleCMIO)
-        // Missing from both CoreMediaIO and AVFoundation -> clean deactivate + settle + fresh activate.
-        XCTAssertEqual(VirtualCam.restartStrategy(cmioPresent: false, avCapturePresent: false), .deactivateThenActivate)
+        // Missing from both CoreMediaIO and AVFoundation -> guide the user to Camera Extensions.
+        XCTAssertEqual(VirtualCam.restartStrategy(cmioPresent: false, avCapturePresent: false), .openSettings)
     }
 
     func testNV12SinkSampleProducesRec709VideoRangeWithoutDisplayImmediately() throws {

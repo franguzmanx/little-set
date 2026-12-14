@@ -15,10 +15,14 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
     /// The bundle id of the camera extension inside `app` (Contents/Library/SystemExtensions/<id>.systemextension), or nil when the
     /// app carries none. Read from the bundle, so the packaged app (tools/package-app.sh) and the Xcode build (camera/) each find their own.
     static func embeddedExtensionID(in app: URL) -> String? {
+        embeddedExtension(in: app)?.bundleIdentifier
+    }
+
+    private static func embeddedExtension(in app: URL) -> Bundle? {
         let dir = app.appendingPathComponent("Contents/Library/SystemExtensions", isDirectory: true)
         let found = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         return found.filter { $0.pathExtension == "systemextension" }.sorted { $0.path < $1.path }
-            .lazy.compactMap { Bundle(url: $0)?.bundleIdentifier }.first
+            .lazy.compactMap { Bundle(url: $0) }.first { $0.bundleIdentifier != nil }
     }
     private var queue: CMSimpleQueue?, device: CMIOObjectID = 0, stream: CMIOStreamID = 0, tries = 0
     private var sinkWantsNV12 = false
@@ -29,10 +33,9 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
     private var nv12Format: CMVideoFormatDescription?
     private let stateLock = NSLock()
     private var status = "sin instalar", unlockedValue = false
-    private var forceReplace = false
     private var sawActivationChange = false
-    private var pendingRestartDeactivation: OSSystemExtensionRequest?
-    private var pendingRestartExtensionID: String?
+    private var startupLookup: OSSystemExtensionRequest?
+    private var activation: OSSystemExtensionRequest?
     private var activationFinishedAt: Date?
     private var verificationToken: UInt64 = 0
     private var devicePresentValue = false
@@ -128,14 +131,75 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.external], mediaType: .video, position: .unspecified)
             .devices.contains { $0.localizedName == Self.deviceName }
     }
-    /// Decide whether this process should do a one-shot relaunch to refresh its
-    /// poisoned in-process CoreMediaIO DAL cache (`CMIODALExtensionPlugIn: no plugin for`)
-    /// after activating or replacing the extension. Never loops (`!alreadyRelaunched`).
-    static func shouldRelaunchForStaleCMIO(avCapturePresent: Bool, cmioPresent: Bool,
-                                           alreadyRelaunched: Bool,
-                                           activationJustCompleted: Bool = false) -> Bool {
-        guard !cmioPresent, !alreadyRelaunched else { return false }
-        return avCapturePresent || activationJustCompleted
+    enum StartupAction { case install, checkApproval, verify }
+
+    static func startupAction(productUI: Bool, registered: Bool, relaunched: Bool) -> StartupAction {
+        if !productUI || registered { return .install }
+        return relaunched ? .verify : .checkApproval
+    }
+
+    static func canResume(enabled: Bool, uninstalling: Bool, awaitingApproval: Bool) -> Bool {
+        enabled && !uninstalling && !awaitingApproval
+    }
+
+    /// An enabled extension can have lost its launchd job even on an ordinary launch.
+    /// Query macOS first so a new or disabled installation stays user initiated.
+    func resume(productUI: Bool) {
+        guard activation == nil else { return }
+        guard let id = Self.embeddedExtensionID(in: Bundle.main.bundleURL) else {
+            state = "esta copia no trae la cámara"
+            return
+        }
+        switch Self.startupAction(productUI: productUI, registered: isDeviceRegistered,
+                                  relaunched: CommandLine.arguments.contains(Self.relaunchArg)) {
+        case .install:
+            install()
+        case .verify:
+            verifyEnabledCamera()
+        case .checkApproval:
+            let lookup = OSSystemExtensionRequest.propertiesRequest(forExtensionWithIdentifier: id, queue: .main)
+            startupLookup = lookup
+            lookup.delegate = self
+            OSSystemExtensionManager.shared.submitRequest(lookup)
+        }
+    }
+
+    func request(_ request: OSSystemExtensionRequest, foundProperties properties: [OSSystemExtensionProperties]) {
+        guard request === startupLookup else { return }
+        startupLookup = nil
+        guard let enabled = properties.first(where: {
+            Self.canResume(enabled: $0.isEnabled, uninstalling: $0.isUninstalling, awaitingApproval: $0.isAwaitingUserApproval)
+        }), let embedded = Self.embeddedExtension(in: Bundle.main.bundleURL) else { return }
+
+        // sysextd can return alreadyActive without consulting the replacement delegate.
+        let info = embedded.infoDictionary
+        if Self.matchesEnabledCamera(version: enabled.bundleVersion, shortVersion: enabled.bundleShortVersion,
+                                     embeddedInfo: info) {
+            verifyEnabledCamera()
+        } else {
+            install()
+        }
+    }
+
+    static func matchesEnabledCamera(version: String, shortVersion: String, embeddedInfo: [String: Any]?) -> Bool {
+        version == (embeddedInfo?["CFBundleVersion"] as? String)
+            && shortVersion == (embeddedInfo?["CFBundleShortVersionString"] as? String)
+    }
+
+    private func verifyEnabledCamera() {
+        stateLock.withLock { activationFinishedAt = Date() }
+        state = "instalada"
+        rebindAfterActivation(attempts: 12)
+        verifyPresenceAfterGrace()
+    }
+
+    enum PresenceAction { case ready, wait, relaunch, needsRestart }
+
+    static func presenceAction(cmioPresent: Bool, avPresent: Bool, canRelaunch: Bool,
+                               finalCheck: Bool) -> PresenceAction {
+        if cmioPresent { return .ready }
+        if avPresent && canRelaunch { return .relaunch }
+        return finalCheck ? .needsRestart : .wait
     }
 
     /// Strategy for the user-initiated Restart Camera button based on live system state.
@@ -145,14 +209,14 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         /// Running globally in macOS (AVFoundation sees it) while this process's CMIO cache is stale.
         case relaunchStaleCMIO
         /// Missing from both CMIO and AVFoundation (dead launchd job or unregistered):
-        /// cleanly deactivate, let launchd finish teardown, then activate fresh.
-        case deactivateThenActivate
+        /// guide the user to the system camera toggle without requesting removal.
+        case openSettings
     }
 
     static func restartStrategy(cmioPresent: Bool, avCapturePresent: Bool) -> RestartStrategy {
         if cmioPresent { return .alreadyReady }
         if avCapturePresent { return .relaunchStaleCMIO }
-        return .deactivateThenActivate
+        return .openSettings
     }
     /// May frames go to the camera that calls read? Set on the main actor from the purchase; read on the render and capture queues.
     var unlocked: Bool {
@@ -181,33 +245,34 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
 
     /// Ask macOS to install or update the extension. Only works from an app in /Applications that carries it.
     func install() {
+        guard activation == nil else { return }
+        startupLookup = nil
         guard let id = Self.embeddedExtensionID(in: Bundle.main.bundleURL) else { state = "esta copia no trae la cámara"; return }
         let present = isDeviceRegistered
         stateLock.withLock {
             devicePresentValue = present
             activationFinishedAt = nil
-            sawActivationChange = !present
+            verificationToken &+= 1
+            sawActivationChange = false
         }
         let r = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: id, queue: .main)
-        r.delegate = self; OSSystemExtensionManager.shared.submitRequest(r)
+        activation = r
+        r.delegate = self
+        OSSystemExtensionManager.shared.submitRequest(r)
         if !present { state = "instalando" }
     }
 
     /// Explicitly recover the virtual camera when CoreMediaIO is missing it (Restart Camera button).
     func restart() {
-        guard let id = Self.embeddedExtensionID(in: Bundle.main.bundleURL) else { state = "esta copia no trae la cámara"; return }
+        guard activation == nil else { return }
+        guard Self.embeddedExtensionID(in: Bundle.main.bundleURL) != nil else { state = "esta copia no trae la cámara"; return }
         let cmioPresent = isDeviceRegistered
         let avPresent = isDeviceVisibleInAVFoundation
         let strategy = Self.restartStrategy(cmioPresent: cmioPresent, avCapturePresent: avPresent)
         logLine("camera: user requested virtual camera restart (cmioPresent=\(cmioPresent), avPresent=\(avPresent), strategy=\(strategy))")
         switch strategy {
         case .alreadyReady:
-            stateLock.withLock {
-                devicePresentValue = true
-                forceReplace = false
-                pendingRestartDeactivation = nil
-                pendingRestartExtensionID = nil
-            }
+            devicePresent = true
             if !connected { state = "en espera" }
             rebindAfterActivation(attempts: 3)
         case .relaunchStaleCMIO:
@@ -217,28 +282,11 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             } else {
                 rebindAfterActivation(attempts: 6)
             }
-        case .deactivateThenActivate:
-            stop()
-            let r = OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: id, queue: .main)
-            r.delegate = self
-            stateLock.withLock {
-                forceReplace = true
-                pendingRestartDeactivation = r
-                pendingRestartExtensionID = id
-                activationFinishedAt = nil
-                devicePresentValue = false
+        case .openSettings:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                NSWorkspace.shared.open(url)
             }
-            state = "instalando"
-            logLine("camera: deactivating stopped extension before clean reactivation")
-            OSSystemExtensionManager.shared.submitRequest(r)
         }
-    }
-
-    private func submitActivation(id: String) {
-        let r = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: id, queue: .main)
-        r.delegate = self
-        logLine("camera: submitting fresh activation request for \(id)")
-        OSSystemExtensionManager.shared.submitRequest(r)
     }
 
     /// Keep the running virtual camera untouched across app updates when it is already
@@ -264,54 +312,31 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             logLine("camera: skipping migration, idle 720p sink unavailable")
             return .cancel
         }
-        let forced = stateLock.withLock { forceReplace } || migrate
         let action = Self.replacementAction(existingVersion: existing.bundleVersion, existingShort: existing.bundleShortVersion,
                                             incomingVersion: ext.bundleVersion, incomingShort: ext.bundleShortVersion,
-                                            devicePresent: present, forceReplace: forced)
+                                            devicePresent: present, forceReplace: migrate)
         if action == .replace { stateLock.withLock { sawActivationChange = true } }
-        logLine("camera: replacement check existing=\(existing.bundleShortVersion)/\(existing.bundleVersion) incoming=\(ext.bundleShortVersion)/\(ext.bundleVersion) cmio=\(cmioPresent) av=\(avPresent) forced=\(forced) -> \(action == .replace ? "replace" : "cancel")")
+        logLine("camera: replacement check existing=\(existing.bundleShortVersion)/\(existing.bundleVersion) incoming=\(ext.bundleShortVersion)/\(ext.bundleVersion) cmio=\(cmioPresent) av=\(avPresent) forced=\(migrate) -> \(action == .replace ? "replace" : "cancel")")
         return action
     }
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-        stateLock.withLock {
-            forceReplace = false
-            sawActivationChange = true
-            if pendingRestartDeactivation === request {
-                pendingRestartDeactivation = nil
-                pendingRestartExtensionID = nil
-            }
-        }
+        guard activation === request else { return }
+        stateLock.withLock { sawActivationChange = true }
         state = "esperando tu permiso en Ajustes del Sistema"
         logLine("camera: needs approval in System Settings > General > Login Items & Extensions > Camera Extensions")
     }
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
-        let reactivateID: String? = stateLock.withLock {
-            guard pendingRestartDeactivation === request else { return nil }
-            pendingRestartDeactivation = nil
-            let id = pendingRestartExtensionID
-            pendingRestartExtensionID = nil
-            return id
-        }
-        if let id = reactivateID {
-            // Wait 1.5s so launchd finishes removing the old CMIOExtension job before re-submitting,
-            // avoiding macOS RegisterAssistantServer's EINPROGRESS/EALREADY race.
-            logLine("camera: clean deactivation finished (result \(result.rawValue)); waiting 1.5s before reactivating")
-            state = "instalando"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                self?.submitActivation(id: id)
-            }
-            return
-        }
+        guard activation === request else { return }
+        activation = nil
         let present = isDeviceRegistered
         let didChange = stateLock.withLock { () -> Bool in
             let changed = sawActivationChange
             sawActivationChange = false
-            forceReplace = false
             activationFinishedAt = Date()
             devicePresentValue = present
             return changed
         }
-        if didChange {
+        if didChange && result == .completed {
             // Record the exact timestamp macOS activated/replaced the extension so we can tell
             // the user if any already-open call app (Chrome, WhatsApp, Zoom) needs a quick reopen.
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.extensionActivatedAtKey)
@@ -324,35 +349,16 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         }
         logLine("camera: extension active (result \(result.rawValue), cmioPresent=\(present), changed=\(didChange))")
         rebindAfterActivation(attempts: 12)
-        verifyPresenceAfterGrace(activationJustCompleted: didChange && result == .completed)
+        verifyPresenceAfterGrace()
     }
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
-        let reactivateID: String? = stateLock.withLock {
-            guard pendingRestartDeactivation === request else { return nil }
-            pendingRestartDeactivation = nil
-            let id = pendingRestartExtensionID
-            pendingRestartExtensionID = nil
-            return id
-        }
-        if let id = reactivateID {
-            if let extErr = error as? OSSystemExtensionError {
-                if extErr.code == .extensionNotFound {
-                    logLine("camera: extension not registered yet; activating directly")
-                    submitActivation(id: id)
-                    return
-                }
-                if extErr.code == .authorizationRequired || extErr.code == .requestCanceled {
-                    stateLock.withLock { forceReplace = false }
-                    state = "requiere reinicio"
-                    logLine("camera: deactivation canceled or auth denied (\(error)); keeping needsRestart")
-                    return
-                }
-            }
-            logLine("camera: deactivation failed (\(error)); falling back to activation request")
-            submitActivation(id: id)
+        if request === startupLookup {
+            startupLookup = nil
+            logLine("camera: could not check enabled extension (\(error.localizedDescription))")
             return
         }
-        stateLock.withLock { forceReplace = false }
+        guard activation === request else { return }
+        activation = nil
         if let extErr = error as? OSSystemExtensionError, extErr.code == .requestCanceled {
             let present = isDeviceRegistered
             stateLock.withLock {
@@ -373,46 +379,36 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         usage.recordError(code: "virtual_cam_install_failed", detail: "\(error)")
     }
 
-    private func verifyPresenceAfterGrace(activationJustCompleted: Bool = false) {
+    private func verifyPresenceAfterGrace() {
         let token = stateLock.withLock { () -> UInt64 in
             verificationToken &+= 1
             return verificationToken
         }
-        verifyPresenceStep(token: token, attempt: 1, maxAttempts: 4, activationJustCompleted: activationJustCompleted)
+        verifyPresenceStep(token: token, attempt: 1, maxAttempts: 4)
     }
 
-    private func verifyPresenceStep(token: UInt64, attempt: Int, maxAttempts: Int, activationJustCompleted: Bool) {
+    private func verifyPresenceStep(token: UInt64, attempt: Int, maxAttempts: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self else { return }
             guard self.stateLock.withLock({ self.verificationToken == token }) else { return }
             let cmioPresent = self.isDeviceRegistered
             self.devicePresent = cmioPresent
-            if cmioPresent {
-                if ["instalada", "requiere reinicio", "instalando"].contains(self.state) { self.state = "en espera" }
-                return
-            }
-            let avPresent = self.isDeviceVisibleInAVFoundation
+            let avPresent = !cmioPresent && self.isDeviceVisibleInAVFoundation
             let alreadyRelaunched = CommandLine.arguments.contains(Self.relaunchArg)
-            // After a real activation/replacement, give macOS 4s (attempt >= 2) to publish the new
-            // extension, then relaunch once even if in-process AVFoundation is also poisoned by
-            // CMIODALExtensionPlugIn's stale cache.
-            let readyForPostActivationRelaunch = activationJustCompleted && attempt >= 2
-            if Self.shouldRelaunchForStaleCMIO(avCapturePresent: avPresent, cmioPresent: cmioPresent,
-                                               alreadyRelaunched: alreadyRelaunched,
-                                               activationJustCompleted: readyForPostActivationRelaunch),
-               !UIShot.active, Bundle.main.bundleURL.pathExtension == "app" {
-                logLine("camera: refreshing stale in-process CMIO DAL after activation (avPresent=\(avPresent), justActivated=\(readyForPostActivationRelaunch), attempt=\(attempt))")
-                usage.recordError(code: "virtual_cam_stale_relaunch", detail: "avPresent=\(avPresent) justActivated=\(readyForPostActivationRelaunch) attempt=\(attempt)")
+            let canRelaunch = !alreadyRelaunched && !UIShot.active && Bundle.main.bundleURL.pathExtension == "app"
+            switch Self.presenceAction(cmioPresent: cmioPresent, avPresent: avPresent,
+                                       canRelaunch: canRelaunch, finalCheck: attempt >= maxAttempts) {
+            case .ready:
+                if ["instalada", "requiere reinicio", "instalando"].contains(self.state) { self.state = "en espera" }
+            case .relaunch:
+                logLine("camera: refreshing stale in-process CMIO DAL after activation (avPresent=true, attempt=\(attempt))")
+                usage.recordError(code: "virtual_cam_stale_relaunch", detail: "avPresent=true attempt=\(attempt)")
                 self.relaunchAppForFreshCMIO()
-                return
-            }
-            if attempt < maxAttempts {
-                self.verifyPresenceStep(token: token, attempt: attempt + 1, maxAttempts: maxAttempts, activationJustCompleted: activationJustCompleted)
-                return
-            }
-            if self.state == "instalada" {
+            case .wait:
+                self.verifyPresenceStep(token: token, attempt: attempt + 1, maxAttempts: maxAttempts)
+            case .needsRestart:
                 self.state = "requiere reinicio"
-                logLine("camera: extension reported active but '\(Self.deviceName)' is missing from CoreMediaIO after \(maxAttempts * 2)s (avPresent=\(avPresent))")
+                logLine("camera: enabled but missing from CoreMediaIO after \(maxAttempts * 2)s (avPresent=\(avPresent))")
                 usage.recordError(code: "virtual_cam_missing_cmio", detail: "avPresent=\(avPresent) alreadyRelaunched=\(alreadyRelaunched)")
             }
         }
