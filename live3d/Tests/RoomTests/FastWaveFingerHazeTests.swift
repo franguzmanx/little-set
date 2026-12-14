@@ -160,6 +160,34 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
         let lower = (4 * w * 950)..<(4 * w * 1050)
         XCTAssertTrue(hair[lower].elementsEqual(baseline[lower]))
+
+        // Move the curl two sensor pixels during a dropout. Then switch
+        // rooms: the stored strand must transmit the new background.
+        _ = try render(face, photo, mask)
+        let shifted = try makeImage(width: w, height: h) { x, y in
+            sample(x - 2, y, mask: false)
+        }
+        let translated = try render(face, shifted, dropped)
+        XCTAssertEqual(rgb(translated, width: w, x: 1001, y: 400).x,
+                       rgb(hair, width: w, x: 999, y: 400).x, accuracy: 0.12)
+        XCTAssertEqual(rgb(translated, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
+        let dark = try renderComposite(edge: edge, room: CIImage(color: .black).cropped(to: extent),
+                                       person: shifted, mask: dropped, frame: 2, useMetal: true,
+                                       metalOutput: renderer, sensorFace: face)
+        XCTAssertLessThan(rgb(dark, width: w, x: 1001, y: 400).x, 0.06)
+        XCTAssertEqual(rgb(dark, width: w, x: 999, y: 400).x, 0, accuracy: 0.01)
+
+        // A patterned object just beyond a smooth silhouette is not a
+        // curl. Its narrow dark stripes have no support inside the matte.
+        let stripes = try makeImage(width: w, height: h) { x, y in
+            if x < 980 { return gray(0.04) }
+            let stripe = (x + y / 2) % 9 < 3
+            return gray((984...1007).contains(x) && abs(y - 400) < 22 && stripe ? 0.08 : 0.60)
+        }
+        let clean = try render(face, stripes, dropped)
+        for x in 984...1007 {
+            XCTAssertEqual(rgb(clean, width: w, x: x, y: 400).x, 1, accuracy: 0.01)
+        }
     }
 
     func testMetalKeepsFlatFingerEdgesWithinCameraAndRoomExposure() throws {

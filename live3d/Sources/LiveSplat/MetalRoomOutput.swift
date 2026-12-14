@@ -76,7 +76,7 @@ final class MetalRoomOutput {
     private let inputs: [MTLTexture]
     private let subject, lines: MTLTexture
     private var hairBackdrop, previousHairBackdrop: MTLTexture
-    private let hairSamples: MTLBuffer
+    private var hairSamples, previousHairSamples: MTLBuffer
     private var hairFrame: UInt32 = 0
     private var hairHistoryValid = false
     private var seeds: [MTLTexture] = []
@@ -139,7 +139,8 @@ final class MetalRoomOutput {
               let ridge = texture(.rg16Float, sensorWidth, sensorHeight),
               let backdrop = texture(.rgba16Float, (sensorWidth + 7) / 8, (sensorHeight + 7) / 8),
               let previousBackdrop = texture(.rgba16Float, backdrop.width, backdrop.height),
-              let samples = gpu.makeBuffer(length: sensorWidth * sensorHeight * 8, options: .storageModePrivate),
+              let samples = gpu.makeBuffer(length: sensorWidth * sensorHeight * 12, options: .storageModePrivate),
+              let previousSamples = gpu.makeBuffer(length: samples.length, options: .storageModePrivate),
               let subject = texture(.rgba16Float, sensorWidth, sensorHeight) else { return nil }
         shadowField = field
         receiverDepth = depth
@@ -148,6 +149,7 @@ final class MetalRoomOutput {
         hairBackdrop = backdrop
         previousHairBackdrop = previousBackdrop
         hairSamples = samples
+        previousHairSamples = previousSamples
         self.subject = subject
         let n = ((sensorWidth + 15) / 16) * ((sensorHeight + 15) / 16)
         counts = (0..<3).compactMap { _ in gpu.makeBuffer(length: 12, options: .storageModePrivate) }
@@ -409,14 +411,18 @@ final class MetalRoomOutput {
         // stamp at startup and on wrap, including pixels outside edge tiles.
         hairFrame = max(2, hairFrame &+ (hairHistoryValid ? 1 : 2))
         e.setBuffer(hairSamples, offset: 0, index: 15)
+        e.setBuffer(previousHairSamples, offset: 0, index: 17)
         e.setBytes(&hairFrame, length: MemoryLayout<UInt32>.size, index: 16)
 
         // 1. Classify tiles from alpha only (zero photo read, zero subject write!).
         kernel("mark")
         e.dispatchThreadgroups(grid, threadsPerThreadgroup: block)
-        e.memoryBarrier(resources: [flags, hairSamples])
+        e.memoryBarrier(resources: [flags, hairSamples, previousHairSamples])
 
-        // 2. Build sparse tile lists and tileFlags (covered, near<=2, near<=8, pure-interior).
+        // 2. Build sparse tile lists and tileFlags (covered, edge, near<=8, pure-interior).
+        let face = inFrame.sensorFace ?? .zero
+        var head = SIMD4<Float>(Float(face.midX), Float(face.midY), Float(face.width), Float(face.height))
+        e.setBytes(&head, length: MemoryLayout.size(ofValue: head), index: 14)
         e.setBuffer(counts[0], offset: 0, index: 0)
         e.setBuffer(tiles[0], offset: 0, index: 1)
         e.setBuffer(counts[1], offset: 0, index: 4)
@@ -454,9 +460,6 @@ final class MetalRoomOutput {
         }
         work("ridge", 1, block)
         e.memoryBarrier(resources: [lines])
-        let face = inFrame.sensorFace ?? .zero
-        var head = SIMD4<Float>(Float(face.midX), Float(face.midY), Float(face.width), Float(face.height))
-        e.setBytes(&head, length: MemoryLayout.size(ofValue: head), index: 14)
         e.setTexture(hairHistoryValid ? previousHairBackdrop : clearTex, index: 9)
         e.setTexture(hairBackdrop, index: 13)
         kernel("sampleHairBackdrop")
@@ -512,6 +515,7 @@ final class MetalRoomOutput {
         cb.commit()
         committed = true
         swap(&hairBackdrop, &previousHairBackdrop)
+        swap(&hairSamples, &previousHairSamples)
         hairHistoryValid = face.width > 0
         if let updated, let record = inFrame.record {
             // A hand can need this particular observation before our completion
