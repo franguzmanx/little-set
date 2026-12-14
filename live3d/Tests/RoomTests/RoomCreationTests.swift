@@ -464,9 +464,14 @@ final class RoomCreationTests: XCTestCase {
     func testStripSelectionAcrossTwelveRooms() {
         let ids = (1...12).map { "room-\($0)" }
         var ui = RoomsUIState(rooms: ids, committed: ids[0])
-        _ = ui.togglePill()
+        ui.togglePill()
         XCTAssertEqual(ui.rooms, ids)
         XCTAssertEqual(ui.select(ids[11]), .commit(ids[11]))
+        XCTAssertTrue(ui.stripOpen)
+        XCTAssertNil(ui.step(1))
+        XCTAssertEqual(ui.focusedRoom, ids[0])
+        XCTAssertEqual(ui.committed, ids[11])
+        ui.closeStrip()
         XCTAssertEqual(ui.step(1), .commit(ids[0]))
         XCTAssertEqual(ui.step(-1), .commit(ids[11]))
     }

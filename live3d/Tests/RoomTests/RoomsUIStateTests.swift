@@ -2,8 +2,6 @@ import XCTest
 @testable import LiveSplat
 import LittleSetAccount
 
-/// The rooms interface of the main window (RoomsUI.swift): the capsule, the room list, the hover ring (never a room change), arrows,
-/// the `···` menu and Escape. RoomsUIState holds all of it without AppKit, so every rule is checked here.
 final class RoomsUIStateTests: XCTestCase {
     private func make(_ committed: String = "b") -> RoomsUIState {
         RoomsUIState(rooms: ["a", "b", "c"], committed: committed)
@@ -14,7 +12,6 @@ final class RoomsUIStateTests: XCTestCase {
     func testRestingStateShowsOnlyTheCapsule() {
         let ui = make()
         XCTAssertFalse(ui.stripOpen)
-        XCTAssertFalse(ui.menuOpen)
         XCTAssertNil(ui.highlighted)
         XCTAssertEqual(ui.shown, "b")
     }
@@ -27,24 +24,24 @@ final class RoomsUIStateTests: XCTestCase {
         XCTAssertFalse(ui.stripOpen)
     }
 
-    func testOpeningTheStripClosesTheMenu() {
-        var ui = make()
-        ui.toggleMenu()
-        XCTAssertTrue(ui.menuOpen)
-        ui.togglePill()
-        XCTAssertTrue(ui.stripOpen)
-        XCTAssertFalse(ui.menuOpen)
+    func testArrowsStayWithinFilteredGroup() {
+        var ui = make("b")
+        XCTAssertEqual(ui.step(1, within: ["a", "c"]), .commit("a"))
+        XCTAssertEqual(ui.step(-1, within: ["a", "c"]), .commit("c"))
+        XCTAssertNil(ui.step(1, within: []))
+        XCTAssertEqual(ui.shown, "c")
     }
 
-    func testOpeningTheMenuClosesTheStripAndClearsTheRing() {
+    func testKeyboardFocusDoesNotChangeThePictureUntilConfirmed() throws {
         var ui = make()
         ui.togglePill()
-        ui.hover("c")
-        ui.toggleMenu()
-        XCTAssertTrue(ui.menuOpen)
-        XCTAssertFalse(ui.stripOpen)
-        XCTAssertNil(ui.highlighted)
+        XCTAssertNil(ui.step(1))
+        XCTAssertEqual(ui.focusedRoom, "c")
         XCTAssertEqual(ui.shown, "b")
+        let choice = try XCTUnwrap(ui.focusedRoom)
+        XCTAssertEqual(ui.select(choice), .commit("c"))
+        XCTAssertTrue(ui.stripOpen)
+        XCTAssertNil(ui.focusedRoom)
     }
 
     // MARK: Hover never switches the room (L020)
@@ -122,14 +119,14 @@ final class RoomsUIStateTests: XCTestCase {
 
     // MARK: Select
 
-    func testClickingATileKeepsItAndClosesTheStrip() {
+    func testClickingATileKeepsTheStripOpen() {
         var ui = make()
         ui.togglePill()
         ui.hover("c")
         XCTAssertEqual(ui.select("c"), .commit("c"))
         XCTAssertEqual(ui.committed, "c")
         XCTAssertNil(ui.highlighted)
-        XCTAssertFalse(ui.stripOpen)
+        XCTAssertTrue(ui.stripOpen)
     }
 
     func testSelectingAnUnknownRoomDoesNothing() {
@@ -154,7 +151,6 @@ final class RoomsUIStateTests: XCTestCase {
     func testArrowsWithOneRoomDoNothing() {
         var ui = RoomsUIState(rooms: ["only"], committed: "only")
         XCTAssertNil(ui.step(1))
-        XCTAssertFalse(ui.arrowsAllowed)
         var two = RoomsUIState(rooms: ["only", "x"], committed: "only")
         XCTAssertNil(two.step(2), "a full turn lands on the kept room: nothing to load")
     }
@@ -171,40 +167,33 @@ final class RoomsUIStateTests: XCTestCase {
         XCTAssertEqual(back.step(-1), .commit("b"))
     }
 
-    func testArrowsHideWithTheStripOrMenuOpen() {
+    func testChangingGroupClearsUnconfirmedChoice() {
         var ui = make()
-        XCTAssertTrue(ui.arrowsAllowed)
         ui.togglePill()
-        XCTAssertFalse(ui.arrowsAllowed)
-        ui.toggleMenu()
-        XCTAssertFalse(ui.arrowsAllowed)
-        ui.closeMenu()
-        XCTAssertTrue(ui.arrowsAllowed)
+        _ = ui.step(-1)
+        ui.resetFocus()
+        XCTAssertNil(ui.focusedRoom)
+        XCTAssertEqual(ui.committed, "b")
     }
 
-    // MARK: Escape and dismiss
-
-    func testEscapeClosesTheMenuFirstThenTheStrip() {
-        var ui = make()
-        ui.toggleMenu()
-        XCTAssertTrue(ui.escape()); XCTAssertFalse(ui.menuOpen)
-        ui.togglePill()
-        ui.hover("a")
-        XCTAssertTrue(ui.escape()); XCTAssertFalse(ui.stripOpen); XCTAssertNil(ui.highlighted)
-        XCTAssertFalse(ui.escape(), "nothing open: Escape goes on to the window (full screen)")
-        XCTAssertEqual(ui.shown, "b")
-    }
-
-    func testClickOnThePictureClosesEverything() {
+    func testEscapeClosesShelfAndDiscardsFocus() {
         var ui = make()
         ui.togglePill()
-        ui.hover("c")
-        ui.dismissAll()
+        _ = ui.step(1)
+        XCTAssertTrue(ui.escape())
         XCTAssertFalse(ui.stripOpen)
-        ui.toggleMenu()
-        ui.dismissAll()
-        XCTAssertFalse(ui.menuOpen)
-        XCTAssertEqual(ui.shown, "b")
+        XCTAssertNil(ui.focusedRoom)
+        XCTAssertEqual(ui.committed, "b")
+        XCTAssertFalse(ui.escape())
+    }
+
+    func testRemovingFocusedTileKeepsCurrentRoom() {
+        var ui = make()
+        ui.togglePill()
+        _ = ui.step(1)
+        ui.setRooms(["a", "b"])
+        XCTAssertNil(ui.focusedRoom)
+        XCTAssertEqual(ui.committed, "b")
     }
 
     // MARK: Rooms reloaded
@@ -218,30 +207,50 @@ final class RoomsUIStateTests: XCTestCase {
         XCTAssertEqual(ui.shown, "b")
     }
 
-    // MARK: Menu
-
-    func testZoomStepsStayInsideTheRealZoomRange() {
-        XCTAssertEqual(RoomsMenu.zoomSteps.first, ManualZoom.range.lowerBound)
-        XCTAssertEqual(RoomsMenu.zoomSteps.last, ManualZoom.range.upperBound)
-        for step in RoomsMenu.zoomSteps { XCTAssertTrue(ManualZoom.range.contains(step), "\(step)x would be a dead button") }
-        XCTAssertEqual(RoomsMenu.nearestStep(1.0), 1.0)
-        XCTAssertEqual(RoomsMenu.nearestStep(1.2), 1.25)
-        XCTAssertEqual(RoomsMenu.nearestStep(1.45), 1.5)
-        XCTAssertEqual(RoomsMenu.label(1.25), "1.25×")
-        XCTAssertEqual(RoomsMenu.label(1), "1×")
+    @MainActor func testLiveConfirmationFailsClosedWithoutViewer() throws {
+        let suite = "RoomsUIStateTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: ComingSoonRoomMaker(),
+                               ownedRoot: FileManager.default.temporaryDirectory, readCatalog: { [] })
+        model.callCameraLive = true
+        model.toggle()
+        XCTAssertTrue(model.on)
+        model.callCameraLive = false
+        model.toggle()
+        XCTAssertFalse(model.on)
+        model.callCameraLive = true
+        model.toggle()
+        XCTAssertTrue(model.on)
     }
 
-    // MARK: Live badge
-
-    func testLiveBadgeNamesTheOneRunningCallApp() {
-        XCTAssertEqual(LiveBadge.appName(runningBundleIDs: ["com.apple.finder", "us.zoom.xos", "com.google.Chrome"]), "Zoom")
-        XCTAssertEqual(LiveBadge.appName(runningBundleIDs: ["com.microsoft.teams", "com.microsoft.teams2"]), "Teams")
+    func testRemoteJobDoesNotUseLocalAllowance() throws {
+        let suite = "RoomsUIStateTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RoomCreationStore(defaults: defaults)
+        for _ in 0..<store.previewRoomCreditsTotal {
+            let job = try store.reserve()
+            store.finish(job.id, charge: true)
+        }
+        XCTAssertThrowsError(try store.reserve())
+        for _ in 0..<15 {
+            let job = try store.reserve(remote: true)
+            XCTAssertThrowsError(try store.reserve(remote: true))
+            store.finish(job.id, charge: true)
+        }
+        XCTAssertEqual(store.previewRoomCreditsRemaining, 0)
     }
 
-    func testLiveBadgeSaysOnlyLiveWhenUnsure() {
-        XCTAssertNil(LiveBadge.appName(runningBundleIDs: []))
-        XCTAssertNil(LiveBadge.appName(runningBundleIDs: ["com.google.Chrome", "com.apple.Safari"]), "a browser says nothing about the call")
-        XCTAssertNil(LiveBadge.appName(runningBundleIDs: ["us.zoom.xos", "com.tinyspeck.slackmacgap"]), "two call apps: unknown")
+    func testExpandedWindowPreservesTopAndFitsScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = CGRect(x: 20, y: 70, width: 960, height: 540)
+        let expanded = ViewerLayout.expanded(frame, visible: screen)
+        XCTAssertEqual(expanded.maxY, frame.maxY)
+        XCTAssertEqual(expanded.minY, screen.minY)
+        let video = ViewerLayout.picture(in: expanded.size, expanded: true)
+        XCTAssertEqual(video.height, 434)
+        XCTAssertEqual(video.width / video.height, 16.0 / 9, accuracy: 0.001)
     }
 
     // MARK: Strings

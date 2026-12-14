@@ -4065,11 +4065,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.contentView = view; window.center(); window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         engine.layer = display; engine.hud = hud
-        // If camera access is already decided, register the virtual camera right away so call apps
-        // connect with zero delay. On first launch (.notDetermined), wait until the user answers
-        // macOS's webcam prompt so two system dialogs never collide on screen at once.
-        let askingCamera = AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined
-        if !askingCamera { engine.vcam.install() }
+        // Resume an existing installation, but let the user initiate first-time setup.
+        let access = AVCaptureDevice.authorizationStatus(for: .video)
+        func resumeCallCamera(_ camera: VirtualCam) {
+            if !productUI || camera.isDeviceRegistered || VirtualCam.embeddedExtensionID(in: Bundle.main.bundleURL) == nil {
+                camera.install()
+            }
+        }
+        if access == .authorized { resumeCallCamera(engine.vcam) }
         // The stored purchase unlocks the call camera now, before any network call, so a bought Mac works offline.
         MainActor.assumeIsolated { AppAccount.bindCallCamera(engine.vcam) { [engine] in engine.queue.async { engine.updateCaptureDemand() } } }
 
@@ -4134,17 +4137,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(false, forKey: "ApplePressAndHoldEnabled")
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self = self else { return e }
-            // Product window: ⌘ shortcuts belong to the menus, and keys typed in Settings stay there. The bench keys act on the main window.
-            if productUI, e.modifierFlags.contains(.command) || e.window !== self.window { return e }
-            if productUI, let model = uiModel, model.composer != nil || e.window?.firstResponder is NSTextView {
-                if e.keyCode == 53, model.escapeKey() { return nil }
-                return e
-            }
             let code = e.keyCode
-            // Product window: ← → change rooms, round at the ends; Escape closes the `···` menu, then the room strip (RoomsUI.swift).
-            if productUI, let model = uiModel, e.modifierFlags.intersection([.option, .control, .shift]).isEmpty {
-                if code == 123 || code == 124 { if !e.isARepeat { model.stepRoom(code == 123 ? -1 : 1) }; return nil }
-                if code == 53 { return model.escapeKey() ? nil : e }
+            if productUI {
+                guard e.window === self.window, self.window.attachedSheet == nil,
+                      e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                      !(e.window?.firstResponder is NSTextView), let model = uiModel else { return e }
+                switch code {
+                case 123, 124:
+                    if !e.isARepeat { model.stepRoom(code == 123 ? -1 : 1) }
+                case 36, 76:
+                    guard model.ui.focusedRoom != nil else { return e }
+                    model.applyFocusedRoom()
+                case 53: return model.escapeKey() ? nil : e
+                case 15 where model.recordClip != nil:
+                    if !e.isARepeat { model.recordClip?() }
+                default: return e
+                }
+                return nil
             }
             if code == 15, !e.modifierFlags.contains(.command) { if !e.isARepeat { toggleClipRecording(self) }; return nil }      // R: record a test clip, or stop it (Clips.swift)
             if self.engine.stage != nil, !e.modifierFlags.contains(.command) {
@@ -4197,13 +4206,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if startCapture(self) { return }             // SHOT=<png>: a generated person in, one picture of the window out; the camera is never opened
         CrashDiagnostics.shared.start()
         usage.recordOpened()
-        AVCaptureDevice.requestAccess(for: .video) { ok in
-            if askingCamera {
-                usage.record("camera_permission", ["result": ok ? "allowed" : "denied"])
-                DispatchQueue.main.async { self.engine.vcam.install() }
+        let startCamera = { [weak self] in
+            guard let self else { return }
+            AVCaptureDevice.requestAccess(for: .video) { ok in
+                if access == .notDetermined {
+                    usage.record("camera_permission", ["result": ok ? "allowed" : "denied"])
+                    if ok { DispatchQueue.main.async { resumeCallCamera(self.engine.vcam) } }
+                }
+                DispatchQueue.main.async { self.engine.onControlsChange?() }
+                if ok {
+                    self.engine.queue.async {
+                        self.engine.start()
+                        self.engine.watchCameras { t in DispatchQueue.main.async { self.say(t) } }
+                        DispatchQueue.main.async { self.engine.onControlsChange?() }
+                    }
+                } else { logLine("ERROR camera permission denied") }
             }
-            DispatchQueue.main.async { self.engine.onControlsChange?() }
-            if ok { self.engine.queue.async { self.engine.start(); self.engine.watchCameras { t in DispatchQueue.main.async { self.say(t) } } } } else { logLine("ERROR camera permission denied") }
+        }
+        if productUI && access == .notDetermined {
+            uiModel?.requestCamera = startCamera
+        } else if !productUI || access == .authorized {
+            startCamera()
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
