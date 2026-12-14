@@ -69,7 +69,6 @@ extension Engine {
         presenter = PresenterMatte()
         if virtualReaders != true {
             roomOrientation = RoomOrientation()
-            stage?.mirror = false
         }
         lightAtPause = nil
         calib = Calib()
@@ -180,6 +179,7 @@ extension Engine {
         st.nextLightTime = -.infinity
         st.lidAngle = 0; st.lidRef = 0
         st.framing = .neutral
+        st.roomCamera = RoomCamera()
         st.cameraHalf = CGFloat(lensHalf)
     }
 }

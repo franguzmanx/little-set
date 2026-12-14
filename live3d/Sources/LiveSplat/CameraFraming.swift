@@ -1,4 +1,4 @@
-// A system crop is already in the camera pixels. Apply its projection to the room once.
+// A system crop is already in the camera pixels. Keep measuring it for calibration.
 import AVFoundation
 import simd
 import CoreImage
@@ -48,6 +48,22 @@ struct CameraFraming: Equatable {
         guard let a = CMGetAttachment(sample,key:sampleKey,attachmentModeOut:nil) as? [Double],
               a.count >= 3, a[0].isFinite, a[0] > 0, a[1].isFinite, a[2].isFinite else { return nil }
         return (CameraFraming(scale:a[0],dx:a[1],dy:a[2]),a.count > 3 ? a[3] : nil)
+    }
+}
+
+/// Anchor the room to the first sample from this camera. Later system crops
+/// and missing intrinsics must not steer it. Manual zoom and lid pose are separate.
+struct RoomCamera {
+    private var initial: CameraFraming?
+    var framing: CameraFraming { initial ?? .neutral }
+
+    mutating func observe(_ sample: CameraFraming) {
+        if initial == nil { initial = sample }
+    }
+
+    func transform(width: CGFloat, height: CGFloat, mirror: Bool) -> CGAffineTransform {
+        let flip = mirror ? CGAffineTransform(translationX: width, y: 0).scaledBy(x: -1, y: 1) : .identity
+        return flip.concatenating(framing.transform(width: width, height: height))
     }
 }
 

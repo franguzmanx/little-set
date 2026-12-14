@@ -2,6 +2,25 @@ import XCTest
 @testable import LiveSplat
 
 final class ManualZoomTests: XCTestCase {
+    func testRoomColumnStaysFixedThroughSystemCropsAndMissingMetadata() {
+        let column = CGPoint(x: 1340, y: 410)
+        let crops = [CameraFraming(scale: 1.2, dx: 0.09, dy: 0),
+                     CameraFraming(scale: 1.2, dx: -0.09, dy: 0), .neutral]
+        for first in crops {
+            for mirror in [false, true] {
+                var room = RoomCamera()
+                room.observe(first)
+                let initial = room.transform(width: 1920, height: 1080, mirror: mirror)
+                for sample in crops {
+                    room.observe(sample)
+                    let current = room.transform(width: 1920, height: 1080, mirror: mirror)
+                    XCTAssertEqual(column.applying(current), column.applying(initial))
+                    XCTAssertEqual(room.framing, first)
+                }
+            }
+        }
+    }
+
     func testDefaultLeavesBothCompositeLayersInTheirUnframedPositions() {
         let crop = ManualZoom().transform(width: 1280)
         XCTAssertEqual(crop, .identity)

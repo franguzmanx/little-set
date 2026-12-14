@@ -64,6 +64,69 @@ final class PresenterDepthTests: XCTestCase {
         return values
     }
 
+    func testAttachedCushionBehindShoulderKeepsNativeHandHairAndAccessories() throws {
+        let (matte, original) = try scene(joined: false, hand: true, alone: true)
+        var depth = original
+        CVPixelBufferLockBaseAddress(matte, [])
+        let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(matte)).assumingMemoryBound(to: UInt8.self)
+        let pitch = CVPixelBufferGetBytesPerRow(matte)
+        // This surface is closer than the wall and connected to the shoulder.
+        // A phone held in front crosses it. The ear cup sits above the shoulder.
+        let cushion = CGRect(x: 1490, y: 760, width: 340, height: 752)
+        let phone = CGRect(x: 1540, y: 890, width: 130, height: 260)
+        let ear = CGRect(x: 1100, y: 420, width: 90, height: 165)
+        for y in 420..<height {
+            for x in 1100..<1830 {
+                let point = CGPoint(x: x, y: y)
+                let accessory = phone.contains(point) || ear.contains(point)
+                guard accessory || cushion.contains(point) else { continue }
+                pixels[y * pitch + x] = accessory ? 112 : 165
+                let index = (y * 256 / height) * 256 + x * 256 / width
+                // Half the phone has unreliable disparity. Only the rescue
+                // mask identifies it as foreground there.
+                let near = accessory && (!phone.contains(point) || y < 1020)
+                depth[index] = max(depth[index], near ? 0.9 : 0.46)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(matte, [])
+        var buffer: CVPixelBuffer?
+        let side = 512
+        XCTAssertEqual(CVPixelBufferCreate(nil, side, side, kCVPixelFormatType_OneComponent8, nil, &buffer), kCVReturnSuccess)
+        let rescue = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(rescue, [])
+        let data = try XCTUnwrap(CVPixelBufferGetBaseAddress(rescue)).assumingMemoryBound(to: UInt8.self)
+        let row = CVPixelBufferGetBytesPerRow(rescue)
+        for y in 0..<side {
+            for x in 0..<side {
+                let point = CGPoint(x: x * width / side, y: y * height / side)
+                data[y * row + x] = phone.contains(point) ? 255 : 0
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(rescue, [])
+        var presenter = PresenterMatte()
+        presenter.observe([face], frame: 1)
+        let choice = try XCTUnwrap(presenter.selection(in: matte, rescue: rescue, depth: depth, camera: matte,
+                                                        frame: 1, output: output))
+        let guide = coverage(choice)
+        let rejected = try XCTUnwrap(choice.rejectedShoulder)
+        var veto = [UInt8](repeating: 0, count: width * height)
+        CIContext().render(rejected, toBitmap: &veto, rowBytes: width,
+                           bounds: CGRect(origin: .zero, size: output), format: .L8, colorSpace: nil)
+        CVPixelBufferLockBaseAddress(matte, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(matte, .readOnly) }
+        let source = try XCTUnwrap(CVPixelBufferGetBaseAddress(matte)).assumingMemoryBound(to: UInt8.self)
+        var changed = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let alpha = source[y * pitch + x]
+                let index = y * width + x
+                if alpha != 0 && alpha != 165 && (guide[index] != 255 || veto[index] != 0) { changed += 1 }
+            }
+        }
+        XCTAssertEqual(changed, 0)
+        XCTAssertTrue((800..<height).allSatisfy { guide[$0 * width + 1750] == 0 && veto[$0 * width + 1750] == 255 })
+    }
+
     func testWeakDetachedRoomFragmentsKeepNearMotionAndNativeEdges() throws {
         let (matte, depth) = try scene(joined: false, hand: true, alone: true, fragments: true)
         var presenter = PresenterMatte()

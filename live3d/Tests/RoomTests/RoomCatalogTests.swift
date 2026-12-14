@@ -42,6 +42,24 @@ final class RoomCatalogTests: XCTestCase {
         return folder
     }
 
+    func testCameraRowsReachBottomWhenRoomOmitsSubjectSize() throws {
+        let folder = try makeRoom("generated", json: #"{"plate":{"size":[1920,1080]}}"#)
+        let metadata = try XCTUnwrap(RoomCatalog.metadata(in: folder))
+        let room = try XCTUnwrap(RoomGeometry(metadata))
+        let width = 1920, height = 1080
+        let transform = room.subjectTransform(width: CGFloat(width), height: CGFloat(height), dx: 0, dy: 0)
+        let bounds = CGRect(x: 0, y: 0, width: 1, height: height)
+        let rows = (0..<height).map { UInt8($0 % 251) }
+        let source = CIImage(bitmapData: Data(rows), bytesPerRow: 1, size: bounds.size, format: .L8, colorSpace: nil)
+        let placed = source.clampedToExtent().transformed(by: transform)
+        var output = [UInt8](repeating: 0, count: height)
+        CIContext().render(placed, toBitmap: &output, rowBytes: 1, bounds: bounds, format: .L8, colorSpace: nil)
+        XCTAssertEqual(zip(output, output.dropFirst()).filter { $0 == $1 }.count, 0)
+        XCTAssertEqual(output, rows)
+        let authored = try XCTUnwrap(RoomGeometry(["size": 0.85]))
+        XCTAssertEqual(authored.subjectScale, 0.85)
+    }
+
     func testDiscoversBothRootsAndUsesMetadataForUnknownRooms() throws {
         let oak = try makeRoom("Rooms/b12_it20")
         let loft = try makeRoom("places/loft")

@@ -87,6 +87,7 @@ struct PresenterMatte {
         let people: CIImage
         let ownership: CrossingDepth.Decision?
         let rearGuard: CIImage?
+        let rejectedShoulder: CIImage?
     }
 
     private var occlusion: CrossingDepth?
@@ -331,13 +332,24 @@ struct PresenterMatte {
         return dComp50 >= max(dPrimary + 0.22 * span, dPrimary + 0.08)
     }
 
+    // A cushion can touch a shoulder for its full height. Vision then gives it
+    // fractional coverage inside the primary component, well in front of the wall.
+    // Require a broad patch behind the torso, not just a soft silhouette.
+    private static let shoulderLimit = CIColorKernel(source: """
+    kernel vec4 shoulderLimit(__sample native, __sample keep) {
+        float value = max(keep.r, smoothstep(0.82, 0.98, native.r));
+        return vec4(value, value, value, 1.0);
+    }
+    """)
+
     // A seat rectangle includes empty space above each shoulder. Before the next
     // face reading, a new island there can join the torso through a strip of floor.
     // Require a separate island at room depth or a substantial rear silhouette.
     // A few far samples on a moving hand are common even with accurate coverage.
-    private mutating func rearGuard(matte: CVPixelBuffer, weakCells: [Int],
-                           labels: [Int], areas: [Int], primary: Int, frame: Int,
-                           depth: [Float], width: Int, height: Int, output: CGSize) -> CIImage? {
+    private mutating func rearGuard(matte: CVPixelBuffer, weakCells: [Int], coverage: [UInt8],
+                           rescued: [Bool]?, labels: [Int], areas: [Int], primary: Int, frame: Int,
+                           depth: [Float], width: Int, height: Int, output: CGSize,
+                           rejectedShoulder: inout CIImage?) -> CIImage? {
         guard let face = mainFace, frame - mainSeen <= 30, face.width > 0,
               width == ForegroundRescue.depthWorkWidth, height == ForegroundRescue.depthWorkHeight,
               depth.count == width * height else { return nil }
@@ -388,16 +400,37 @@ struct PresenterMatte {
         // ever crossing the component threshold. Check those samples away
         // from the face, only when there is no stronger crossing decision.
         let fragmentCut = back + span * 0.65
+        let shoulderTop = face.minY + face.height * 0.55
+        let shoulderCut = back + span * 0.58
+        let soft: ClosedRange<UInt8> = 32...215
+        var shoulderSides = SIMD2<Int>.zero
+        if !left && !right {
+            for i in columns..<(coverage.count - columns) where soft.contains(coverage[i]) {
+                // A one-cell fringe or scattered holes do not establish a surface.
+                let column = i % columns
+                guard column > 0, column < columns - 1,
+                      soft.contains(coverage[i - 1]), soft.contains(coverage[i + 1]),
+                      soft.contains(coverage[i - columns]), soft.contains(coverage[i + columns]) else { continue }
+                let dx = CGFloat(column) + 0.5 - center
+                let y = CGFloat(i / columns) + 0.5
+                guard y > shoulderTop * CGFloat(rows), abs(dx) > radius * 0.7,
+                      abs(dx) < radius * 1.8, disparity(i) < shoulderCut else { continue }
+                shoulderSides[dx < 0 ? 0 : 1] += 1
+            }
+        }
+        let minimumPatch = max(16, halfFace / 10)
+        let shoulder = max(shoulderSides.x, shoulderSides.y) >= minimumPatch
         let fragments = !left && !right
         var margin = [Bool]()
         if fragments {
             let attached = labels.indices.map { labels[$0] == primary || frame - lastAttached[$0] <= 7 }
             margin = ForegroundRescue.dilateBinary(attached, w: columns, h: rows, radius: 1)
         }
-        guard !fragments || weakCells.contains(where: { i in
+        let hasFragments = fragments && weakCells.contains { i in
             let x = CGFloat(i % columns) + 0.5
             return !margin[i] && abs(x - center) > radius && disparity(i) < fragmentCut
-        }) else {
+        }
+        guard shoulder || !fragments || hasFragments else {
             if !hasActiveBystander(at: frame) { clearView = (frame, matte, depth, cut) }
             return nil
         }
@@ -410,7 +443,16 @@ struct PresenterMatte {
             // and recently attached hands even when their depth is unreliable.
             protected = depth.indices.map { i in
                 let x = (i % width) * columns / width, y = (i / width) * rows / height
-                return margin[y * columns + x] || abs(CGFloat(x) + 0.5 - center) <= radius
+                if shoulder {
+                    // Depth can see through a phone or miss the rim of an ear cup.
+                    if rescued?[y * columns + x] == true { return true }
+                    let dx = (CGFloat(x) + 0.5 - center) / radius
+                    if shoulderSides[dx < 0 ? 0 : 1] >= minimumPatch,
+                       CGFloat(y) + 0.5 > shoulderTop * CGFloat(rows), abs(dx) > 0.63 {
+                        return !(depth[i] < back + span * 0.73)
+                    }
+                }
+                return !hasFragments || margin[y * columns + x] || abs(CGFloat(x) + 0.5 - center) <= radius
                     || !(depth[i] < fragmentCut)
             }
         } else {
@@ -434,6 +476,16 @@ struct PresenterMatte {
                           size: CGSize(width: width, height: height), format: .L8, colorSpace: nil))
         }
         let limit = guide(distant.map(!))
+        if shoulder {
+            // Resolve the sampling margin against the native matte, so a
+            // low-resolution depth step never draws the shoulder contour.
+            let native = scale(CIImage(cvPixelBuffer: matte, options: [.colorSpace: NSNull()]))
+            let resolved = Self.shoulderLimit?.apply(extent: bounds, arguments: [native, limit])
+            // Zero alpha alone still lets the hair solver reconstruct dark
+            // strands in the excluded patch. Enforce the decision at placement.
+            rejectedShoulder = resolved?.applyingFilter("CIColorInvert")
+            return resolved
+        }
         // In the sampling margin, an opaque floor can hide the native shoulder
         // contour. Only use the last clear contour to limit that margin. Current
         // near surfaces always win, and this guide can never add old coverage.
@@ -475,6 +527,7 @@ struct PresenterMatte {
             bridgeX0 = 1; bridgeX1 = 0
         }
         var weakCells = [Int]()
+        var coverage = [UInt8](repeating: 0, count: columns * rows)
         var labels = [Int](repeating: 0, count: columns*rows)
         for y in 0..<rows {
             let start = ((2*y+1)*height/(2*rows))*stride
@@ -482,6 +535,7 @@ struct PresenterMatte {
             for x in 0..<columns {
                 let threshold: UInt8 = (x >= bridgeX0 && x <= bridgeX1) ? 64 : 150
                 let value = pixels[start+(2*x+1)*width/(2*columns)]
+                coverage[y*columns+x] = value
                 if value >= threshold {
                     labels[y*columns+x] = -1
                 } else if value >= 2 && depth != nil {
@@ -494,6 +548,7 @@ struct PresenterMatte {
         // (wide newspapers, open books, mugs) plus a 1-cell seam bridge in connectivity so
         // they bridge shoulders/arms back to the presenter instead of letting island-chopping
         // cut holes in the torso. Distant unfaced bystanders stay disconnected and excluded.
+        var rescued: [Bool]?
         if noOtherFace, let rescue,
            CVPixelBufferGetPixelFormatType(rescue) == kCVPixelFormatType_OneComponent8,
            CVPixelBufferLockBaseAddress(rescue, .readOnly) == kCVReturnSuccess {
@@ -513,6 +568,7 @@ struct PresenterMatte {
                             }
                         }
                     }
+                    rescued = rescueGrid
                     for y in 0..<rows {
                         let lRow = y * columns
                         for x in 0..<columns where rescueGrid[lRow + x] {
@@ -547,10 +603,12 @@ struct PresenterMatte {
             let id = labels[y*columns+x]
             if id > 0 { primary = id }
         }
+        var rejectedShoulder: CIImage?
         let guardImage = depth.flatMap {
-            rearGuard(matte: matte, weakCells: weakCells,
+            rearGuard(matte: matte, weakCells: weakCells, coverage: coverage, rescued: rescued,
                       labels: labels, areas: areas, primary: primary, frame: frame,
-                      depth: $0, width: depthWidth, height: depthHeight, output: output)
+                      depth: $0, width: depthWidth, height: depthHeight, output: output,
+                      rejectedShoulder: &rejectedShoulder)
         }
         var keep = Set<Int>()
         // If the presenter leaves, do not promote a much smaller figure at the back.
@@ -726,7 +784,7 @@ struct PresenterMatte {
             }
         }
         if keep.count == indices.count && !splitIsland && !excludedBystander && ownership == nil {
-            return guardImage.map { Selection(people: $0, ownership: nil, rearGuard: nil) }
+            return guardImage.map { Selection(people: $0, ownership: nil, rearGuard: nil, rejectedShoulder: rejectedShoulder) }
         }
         var buffer: CVPixelBuffer?
         guard CVPixelBufferCreate(nil, columns, rows, kCVPixelFormatType_OneComponent8, nil, &buffer) == kCVReturnSuccess,
@@ -759,6 +817,6 @@ struct PresenterMatte {
         CVPixelBufferUnlockBaseAddress(buffer, [])
         let guide = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
             .transformed(by: CGAffineTransform(scaleX: output.width/CGFloat(columns),y: output.height/CGFloat(rows)))
-        return Selection(people: guide, ownership: ownership, rearGuard: guardImage)
+        return Selection(people: guide, ownership: ownership, rearGuard: guardImage, rejectedShoulder: rejectedShoulder)
     }
 }

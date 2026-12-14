@@ -5,9 +5,13 @@ struct RoomGeometry {
     let viewHalf: CGFloat
     let over: CGSize
     let tilt, tiltMax, dropFraction: CGFloat
+    let subjectScale: CGFloat
 
     init?(_ json: [String: Any]) {
         let plate = json["plate"] as? [String: Any]
+        // Only a top-level scalar opts into shrinking the camera. A smaller
+        // top-anchored image leaves the bottom sampler clamped to its last row.
+        subjectScale = json["size"] as? Double ?? 1
         // The plate is rendered and shown at this angle. Sets from before the field existed were all rendered at 58 degrees.
         let angle = plate?["view_horizontal_degrees"] as? Double ?? 58
         guard (1..<179).contains(angle) else { return nil }
@@ -26,6 +30,11 @@ struct RoomGeometry {
         let drop = plate?["display_offset_y_px"] as? Double ?? 0
         guard pitch.isFinite, cap.isFinite, referenceHeight.isFinite, referenceHeight > 0, drop.isFinite else { return nil }
         tilt = pitch; tiltMax = cap; dropFraction = drop / referenceHeight
+    }
+
+    func subjectTransform(width: CGFloat, height: CGFloat, dx: CGFloat, dy: CGFloat) -> CGAffineTransform {
+        CGAffineTransform(a: subjectScale, b: 0, c: 0, d: subjectScale,
+                          tx: width * (1 - subjectScale) / 2 + dx, ty: height * (1 - subjectScale) + dy)
     }
 
     var tangent: CGFloat { tan(viewHalf * .pi / 180) }

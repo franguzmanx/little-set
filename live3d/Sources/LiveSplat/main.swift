@@ -438,7 +438,8 @@ final class Stage {
     var dirs: [CGPoint] = Array(repeating: .zero, count: 4)   // where each light comes from, as the camera sees it (x right)
     var base: [CGFloat] = [1, 0.7, 0.9, 1]         // level of each light when it is on (a set with fixtures gives its own)
     var w: [CGFloat] = [1, 0.7, 0.9, 1], target: [CGFloat] = [1, 0.7, 0.9, 1]
-    var size: CGFloat = 0.85, dx: CGFloat = 0, dy: CGFloat = 0, relight: CGFloat = CGFloat(Double(ProcessInfo.processInfo.environment["RELIGHT"] ?? "") ?? 0)   // 0: the person keeps the light of the real room (the relight put a shadow on a real face, 2026-11-23). RELIGHT=1: as before
+    var size: CGFloat { geometry.subjectScale }
+    var dx: CGFloat = 0, dy: CGFloat = 0, relight: CGFloat = CGFloat(Double(ProcessInfo.processInfo.environment["RELIGHT"] ?? "") ?? 0)   // 0: the person keeps the light of the real room (the relight put a shadow on a real face, 2026-11-23). RELIGHT=1: as before
     var hot = CGPoint(x: 0.18, y: 0.46)            // the lamp in the frame (0-1, y from the top): touch it to switch it. set.json overrides it
     var mean0: CGFloat = 1
     var realX: CGFloat = 0, setX: CGFloat = 0      // side light on the person: measured in the room, and wanted by the set (+ = from the right)
@@ -449,7 +450,7 @@ final class Stage {
     private var authoredKeyX = 0.0
 
     func applyOrientation(_ orientation: RoomOrientation) {
-        guard permitsMirror, let reflected = orientation.mirror(forKeyX: authoredKeyX),
+        guard calls == 0, permitsMirror, let reflected = orientation.mirror(forKeyX: authoredKeyX),
               mirror != reflected else { return }
         mirror = reflected
         sx.reflectDirection()
@@ -468,7 +469,7 @@ final class Stage {
         }
     }
     var personTransform: CGAffineTransform {
-        CGAffineTransform(a: size, b: 0, c: 0, d: size, tx: W * (1 - size) / 2 + dx, ty: H * (1 - size) + dy).concatenating(zoom.transform(width: W))
+        geometry.subjectTransform(width: W, height: H, dx: dx, dy: dy).concatenating(zoom.transform(width: W))
     }
     let ext = CGRect(x: 0, y: 0, width: W, height: H)
     let lin = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
@@ -870,6 +871,7 @@ final class Stage {
     /// Carry the camera fit while the new room is metered from its own plate.
     func keepCameraState(from previous: Stage, orientation: RoomOrientation) {
         framing = previous.framing
+        roomCamera = previous.roomCamera
         cameraHalf = previous.cameraHalf
         cameraLight = previous.cameraLight
         roomMatch = previous.roomMatch
@@ -1169,12 +1171,13 @@ final class Stage {
     var tiltRange: ClosedRange<CGFloat> { geometry.tiltRange(aspect: W / H) }
     var viewHalf: CGFloat { geometry.viewHalf }
     func roomPitch(_ physical: CGFloat, plate: Bool = true) -> CGFloat {
-        geometry.composedPitch(physical, aspect: W/H, framing: framing,
+        geometry.composedPitch(physical, aspect: W/H, framing: roomCamera.framing,
                                drop: plate ? geometry.dropFraction : 0)
     }
     // The set renders the authored view with extra width and height ("over") at the same focal length.
     var renderTangent: CGFloat { geometry.tangent }
 
+    var roomCamera = RoomCamera()
     var framing = CameraFraming.neutral {
         didSet {
             if oldValue != framing {
@@ -1194,8 +1197,7 @@ final class Stage {
     /// The wide render as the camera sees it when it looks up `tiltNow` degrees: a pure rotation, so an exact re-projection.
     /// Then pan, roll and the camera shake, kept inside the render (Shake.swift, Stage.placed).
     var roomSensorTransform: CGAffineTransform {
-        let flip = mirror ? CGAffineTransform(translationX: W, y: 0).scaledBy(x: -1, y: 1) : .identity
-        return flip.concatenating(framing.transform(width: W, height: H))
+        roomCamera.transform(width: W, height: H, mirror: mirror)
     }
 
     func view(_ im: CIImage, sensor: CGAffineTransform = .identity) -> CIImage {
@@ -1365,7 +1367,6 @@ final class Stage {
         }
         if let j = json {
             if let h = j["hot"] as? [Double], h.count == 2 { hot = CGPoint(x: h[0], y: h[1]) }
-            if let z = j["size"] as? Double { size = CGFloat(z) }
             if let ds = j["dirs"] as? [[Double]], ds.count == 4 { dirs = ds.map { CGPoint(x: $0[0], y: $0[1]) } }
             if let dp = j["depth"] as? [Double], dp.count == 4 { depth = dp.map { CGFloat($0) } }
         }
@@ -2390,7 +2391,7 @@ final class Stage {
         var Bs = B
         if !camNoShadow {
             // your shadow: the soft silhouette, pushed away from the set's main light and a little down (the lights are above you). Stronger the more one-sided the light is
-            let sh = soft.transformed(by: CGAffineTransform(translationX: -setX * 0.22 * W * framing.scale, y: -0.03 * H * framing.scale)).cropped(to: ext)
+            let sh = soft.transformed(by: CGAffineTransform(translationX: -setX * 0.22 * W * roomCamera.framing.scale, y: -0.03 * H * roomCamera.framing.scale)).cropped(to: ext)
             Bs = shadowKernel!.apply(extent: ext, arguments: [B, sh, pm, min(0.08 + 0.45 * abs(setX), 0.30)]) ?? B
         }
         return stageKernel!.apply(extent: ext, arguments: [Bs, person, pm, F])!
@@ -3564,7 +3565,6 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         resetNotice()
         if virtualReaders != true {
             roomOrientation = RoomOrientation()
-            stage?.mirror = false
         }
         lastMatte = nil
         lastSmall = nil
@@ -3595,6 +3595,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         if let st = stage, pts.isFinite {
+            st.roomCamera.observe(framing)
             if framing != st.framing {
                 // Bring the previous filtered face measurement into THIS image's coordinates
                 // before Vision's next face rectangle. Its angular size and distance are unchanged.
@@ -3711,6 +3712,11 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if let selection {
             mask = mask.applyingFilter("CIMultiplyCompositing", parameters:[kCIInputBackgroundImageKey:selection.people])
             if let ownership=selection.ownership { mask=ownership.apply(to:mask,native:cameraPeople,rejected:&rejected) }
+            if let shoulder = selection.rejectedShoulder {
+                rejected = rejected.map {
+                    shoulder.applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: $0])
+                } ?? shoulder
+            }
             if let guardImage = selection.rearGuard {
                 mask = mask.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: guardImage])
             }
