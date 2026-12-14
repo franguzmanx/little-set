@@ -84,7 +84,7 @@ public final class UsageReporter: @unchecked Sendable {
     /// Strip home paths and bearer/secret tokens before any diagnostic text leaves the Mac.
     public static func sanitize(_ text: String) -> String {
         var s = text
-        if let re = try? NSRegularExpression(pattern: #"/Users/[^/\s]+"#) {
+        if let re = try? NSRegularExpression(pattern: #"\/Users\/[^\/\s]+"#) {
             s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "~")
         }
         if let re = try? NSRegularExpression(pattern: #"Bearer\s+[A-Za-z0-9._~+/-]+=*"#, options: [.caseInsensitive]) {

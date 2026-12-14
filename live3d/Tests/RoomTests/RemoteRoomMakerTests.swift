@@ -892,7 +892,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         ]
         for filename in ["RemoteRoomMaker.swift", "RoomMaker.swift", "L10n.swift", "AppUI.swift", "RoomsUI.swift", "RoomCatalog.swift", "ShellShot.swift"] {
             let content = try String(contentsOf: sourcesDir.appendingPathComponent(filename), encoding: .utf8)
-            XCTAssertFalse(content.contains("/Users/"), "\(filename) must not contain hardcoded /Users/ paths")
+            XCTAssertNil(content.range(of: #"\/Users\/"#, options: .regularExpression), "\(filename) must not contain hardcoded home paths")
             XCTAssertFalse(content.contains("\u{2014}"), "\(filename) must not contain em-dashes")
             for (pattern, label) in secretPatterns {
                 XCTAssertNil(content.range(of: pattern, options: .regularExpression), "\(filename) must not contain \(label)")

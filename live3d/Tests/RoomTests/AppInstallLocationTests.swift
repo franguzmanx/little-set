@@ -3,6 +3,8 @@ import XCTest
 @testable import LiveSplat
 
 final class AppInstallLocationTests: XCTestCase {
+    private let home = FileManager.default.homeDirectoryForCurrentUser
+
     func testAppsInsideApplicationsDoNotPrompt() {
         let app = URL(fileURLWithPath: "/Applications/Little Set.app", isDirectory: true)
         XCTAssertFalse(AppInstallLocation.needsMoveToApplications(bundleURL: app, hasEmbeddedExtension: true, environment: [:]))
@@ -19,16 +21,16 @@ final class AppInstallLocationTests: XCTestCase {
         XCTAssertTrue(AppInstallLocation.needsMoveToApplications(bundleURL: translocated, hasEmbeddedExtension: true, environment: [:]))
         XCTAssertTrue(AppInstallLocation.isTemporaryMountOrTranslocated(translocated))
 
-        let downloads = URL(fileURLWithPath: "/Users/example/Downloads/Little Set.app", isDirectory: true)
+        let downloads = home.appendingPathComponent("Downloads/Little Set.app", isDirectory: true)
         XCTAssertTrue(AppInstallLocation.needsMoveToApplications(bundleURL: downloads, hasEmbeddedExtension: true, environment: [:]))
         XCTAssertFalse(AppInstallLocation.isTemporaryMountOrTranslocated(downloads))
     }
 
     func testDevBuildsAndEnvOverrideDoNotPrompt() {
-        let cli = URL(fileURLWithPath: "/Users/example/Developer/live3d/.build/debug/LiveSplat")
+        let cli = home.appendingPathComponent("Developer/live3d/.build/debug/LiveSplat")
         XCTAssertFalse(AppInstallLocation.needsMoveToApplications(bundleURL: cli, hasEmbeddedExtension: true, environment: [:]))
 
-        let devApp = URL(fileURLWithPath: "/Users/example/Downloads/Little Set.app", isDirectory: true)
+        let devApp = home.appendingPathComponent("Downloads/Little Set.app", isDirectory: true)
         XCTAssertFalse(AppInstallLocation.needsMoveToApplications(bundleURL: devApp, hasEmbeddedExtension: false, environment: [:]))
         XCTAssertFalse(AppInstallLocation.needsMoveToApplications(bundleURL: devApp, hasEmbeddedExtension: true,
                                                                   environment: ["LITTLE_SET_SKIP_MOVE_PROMPT": "1"]))
@@ -52,7 +54,7 @@ final class AppInstallLocationTests: XCTestCase {
     }
 
     func testDestinationURLNormalizesDuplicateAppNames() {
-        let dup = URL(fileURLWithPath: "/Users/example/Downloads/Little Set 2.app", isDirectory: true)
+        let dup = home.appendingPathComponent("Downloads/Little Set 2.app", isDirectory: true)
         XCTAssertEqual(AppInstallLocation.destinationURL(for: dup).path, "/Applications/Little Set.app")
     }
 

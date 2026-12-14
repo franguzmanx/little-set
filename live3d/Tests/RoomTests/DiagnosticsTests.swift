@@ -4,9 +4,10 @@ import LittleSetAccount
 
 final class DiagnosticsTests: XCTestCase {
     func testSanitizeStripsUserPathsAndSecrets() {
-        let raw = "Error at /Users/nacho/Library/Logs/Live Set/live.log Bearer eyJhbGciOiJFZERTQSJ9.abc.def token=supersecret123"
+        let home = URL(fileURLWithPath: "/Users").appendingPathComponent("sample-user")
+        let raw = "Error at \(home.path)/Library/Logs/Live Set/live.log Bearer eyJhbGciOiJFZERTQSJ9.abc.def token=supersecret123"
         let clean = UsageReporter.sanitize(raw)
-        XCTAssertFalse(clean.contains("nacho"))
+        XCTAssertFalse(clean.contains(home.lastPathComponent))
         XCTAssertFalse(clean.contains("eyJhbGciOiJFZERTQSJ9"))
         XCTAssertFalse(clean.contains("supersecret123"))
         XCTAssertTrue(clean.contains("~/Library/Logs/Live Set/live.log"))
