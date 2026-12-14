@@ -900,7 +900,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         }
     }
 
-    func testApprovedSixRoomsCatalogueNamesAndInfoPlistRemotePrecedenceAndCopyHygiene() throws {
+    func testApprovedSevenRoomsCatalogueNamesAndInfoPlistRemotePrecedenceAndCopyHygiene() throws {
         let expected: [(String, String)] = [
             ("A1_tower_real", "tower office"),
             ("A2_tower_clean", "tower clean"),
@@ -908,6 +908,7 @@ final class RemoteRoomMakerTests: XCTestCase {
             ("A4_glass_meeting", "glass meeting room"),
             ("A5_warehouse", "warehouse"),
             ("A6_corner_glass_park_tower", "park corner glass room"),
+            ("A7_glass_pavilion_lake_mountains", "Alpine Lake Pavilion"),
         ]
         for (id, name) in expected {
             XCTAssertEqual(RoomCatalog.known[id]?.name, name)

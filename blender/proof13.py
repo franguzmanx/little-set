@@ -1,4 +1,4 @@
-"""proof13.py — proof 13: OBJECTS ONLY. The room, camera, light scheme, walls, floor, sideboard, print and curtain are proof 12's (blender/proof12.py,
+"""proof13.py - proof 13: OBJECTS ONLY. The room, camera, light scheme, walls, floor, sideboard, print and curtain are proof 12's (blender/proof12.py,
 run here up to its render loop). Three objects change:
   tree    tree_small_02 as in proof 12, TREE_K (1.20) times bigger with its pot, saucer and soil, scaled about the foot of the pot
   lamp    the whole lamp is new: a scanned glazed ceramic vase (Poly Haven ceramic_vase_01, its own textures) as the base, a nickel neck,

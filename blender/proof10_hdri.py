@@ -1,4 +1,4 @@
-"""proof10_hdri.py — proof 10: the SAME room as room4.py, lit the standard way: one overcast HDRI as the world, nothing else.
+"""proof10_hdri.py - proof 10: the SAME room as room4.py, lit the standard way: one overcast HDRI as the world, nothing else.
 Usage: PCT=50 blender -b -P blender/proof10_hdri.py -- <out-dir> [samples]
 It runs blender/room4.py up to its "# ---------- render" line (room, objects, materials, camera, its lights), so the design is room4.py's,
 untouched. Then every hand-placed light is switched off and the world becomes vendor/hdri/<HDRI>.hdr (Poly Haven, CC0; see blender/ASSETS.md).

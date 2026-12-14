@@ -1,4 +1,4 @@
-"""proof12.py — proof 12: the room lit from the CAMERA side, as a person on a call is.
+"""proof12.py - proof 12: the room lit from the CAMERA side, as a person on a call is.
 Usage: PCT=100 blender -b -P blender/proof12.py -- <out-dir> [samples]
 Owner's review of proof 11 (2026-11-23): "the light does not go with me". A person on a call is lit from in front (a window or a screen behind
 the laptop); the same light falls frontally on the wall behind them. So the main light is now daylight through three openings in the wall

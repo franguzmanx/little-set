@@ -406,6 +406,8 @@ enum L10n {
             "room.a5.detail": "Warm brick and timber loft",
             "room.a6.name": "park corner glass room",
             "room.a6.detail": "Corner glass room above the park",
+            "room.a7.name": "Alpine Lake Pavilion",
+            "room.a7.detail": "Glass pavilion overlooking an alpine lake",
             "room.loft.name": "Loft",
             "room.loft.detail": "Brick, steel and tall windows",
             "room.garden.name": "Garden",
@@ -787,6 +789,8 @@ enum L10n {
             "room.a5.detail": "Loft cálido de ladrillo y madera",
             "room.a6.name": "park corner glass room",
             "room.a6.detail": "Sala vidriada en esquina sobre el parque",
+            "room.a7.name": "Alpine Lake Pavilion",
+            "room.a7.detail": "Pabellón de vidrio con vista a un lago alpino",
             "room.loft.name": "Loft",
             "room.loft.detail": "Ladrillo, acero y ventanales altos",
             "room.garden.name": "Jardín",
@@ -811,6 +815,7 @@ enum L10n {
         case "A4_glass_meeting": t("room.a4.name")
         case "A5_warehouse": t("room.a5.name")
         case "A6_corner_glass_park_tower": t("room.a6.name")
+        case "A7_glass_pavilion_lake_mountains": t("room.a7.name")
         case "b12_it20", "b12_it23": t("room.oak.name")
         case "b13_08_r8", "b13_08_r13": t("room.reading.name")
         case "b14_10_r8", "b14_10_r12": t("room.den.name")
@@ -828,6 +833,7 @@ enum L10n {
         case "A4_glass_meeting": t("room.a4.detail")
         case "A5_warehouse": t("room.a5.detail")
         case "A6_corner_glass_park_tower": t("room.a6.detail")
+        case "A7_glass_pavilion_lake_mountains": t("room.a7.detail")
         case "b12_it20", "b12_it23": t("room.oak.detail")
         case "b13_08_r8", "b13_08_r13": t("room.reading.detail")
         case "b14_10_r8", "b14_10_r12": t("room.den.detail")

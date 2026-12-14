@@ -1,4 +1,4 @@
-"""sun_colour.py — the colour temperature of DIRECT sunlight from the sun's elevation. One formula, used by room4.py and light_states.py.
+"""sun_colour.py - the colour temperature of DIRECT sunlight from the sun's elevation. One formula, used by room4.py and light_states.py.
 
   kelvin(h) = CCT of  B(lambda, 5778 K) x exp(-(tau_R + tau_a + tau_o) x m(h))
     B        Planck's law at the sun's effective temperature, 5778 K

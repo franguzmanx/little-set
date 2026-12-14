@@ -82,6 +82,7 @@ enum RoomCatalog {
         "A4_glass_meeting": ("glass meeting room", "Bright glass meeting room"),
         "A5_warehouse": ("warehouse", "Warm brick and timber loft"),
         "A6_corner_glass_park_tower": ("park corner glass room", "Corner glass room above the park"),
+        "A7_glass_pavilion_lake_mountains": ("Alpine Lake Pavilion", "Glass pavilion overlooking an alpine lake"),
         defaultID: ("Oak Study", "Warm wood and soft daylight"),
         "b12_it23": ("Oak Study", "Warm wood and soft daylight"),
         "b13_08_r8": ("Reading Room", "Walnut shelves and morning sun"),

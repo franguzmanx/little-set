@@ -406,7 +406,7 @@ public final class SplatRenderer: @unchecked Sendable {
 
     /// Enables or disables a chunk for rendering.
     ///
-    /// This does not interact with the sorter — disabled chunks continue to participate
+    /// This does not interact with the sorter. Disabled chunks continue to participate
     /// in sorting. The enabled flag takes effect on the next render() call via the GPU
     /// chunk table. This makes enable/disable instant with no sort latency.
     ///
@@ -882,7 +882,7 @@ public final class SplatRenderer: @unchecked Sendable {
                        splatCount: UInt32(splatCount),
                        indexedSplatCount: UInt32(indexedSplatCount))
 
-        // Build chunks buffer (from pool if available) — includes all chunks with enabled flag
+        // Build chunks buffer (from pool if available), including all chunks with enabled flag
         guard let chunksBuffer = buildChunksBuffer(allChunks: allChunks) else {
             return false
         }

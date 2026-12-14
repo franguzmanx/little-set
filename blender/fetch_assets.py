@@ -1,4 +1,4 @@
-"""fetch_assets.py — download the CC0 assets the realistic set uses, from Poly Haven.
+"""fetch_assets.py - download the CC0 assets the realistic set uses, from Poly Haven.
 Usage: python3 blender/fetch_assets.py [dest]     (default dest: vendor/polyhaven)
 Models come as glTF (plain data, no scripts). Everything is CC0: free for commercial use, no credit needed."""
 import json, os, sys, urllib.request

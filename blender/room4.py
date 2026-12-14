@@ -1,4 +1,4 @@
-"""room4.py — the Scandinavian set: warm white wall, pale floor, a light-oak sideboard with a lit lamp, books, a leaning print, a vase, a small tree, a sheer curtain.
+"""room4.py - the Scandinavian set: warm white wall, pale floor, a light-oak sideboard with a lit lamp, books, a leaning print, a vase, a small tree, a sheer curtain.
 Usage: blender -b -P blender/room4.py -- <out-dir> [samples] [--beauty] [--bank]
 --bank: also a bank of extra lights (a twin of the window on the left, a ceiling light, soft panels round the head, the laptop screen), each rendered
 alone like the four lights and listed under "lights" in set.json. The app keeps them off until it is told a gain for them. NOT YET RENDERED ONCE.

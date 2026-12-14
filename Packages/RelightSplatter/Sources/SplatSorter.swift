@@ -74,7 +74,7 @@ import Synchronization
  3. If `invalidateIndexBuffers` is true (the default): awaits until all buffer references are released,
     then marks all buffers as invalid (preventing references until a new sort completes)
  4. If `invalidateIndexBuffers` is false: allows existing frames to continue using their (now potentially
-    stale) buffer references—useful when merely appending new splats where existing indices remain valid
+    stale) buffer references, useful when merely appending new splats where existing indices remain valid
  */
 class SplatSorter: @unchecked Sendable {
 
@@ -651,7 +651,7 @@ class SplatSorter: @unchecked Sendable {
             state.sortingBufferIndex = nil
 
             // If invalidation was requested during sort, or chunks changed since we started,
-            // don't mark as valid — a patched buffer may already exist
+            // don't mark as valid. A patched buffer may already exist
             if state.pendingInvalidation || state.chunkGeneration != chunkGeneration {
                 return (true, [])
             }

@@ -1,4 +1,4 @@
-"""light_states.py — the light states of a set, each one ONLY a mix of its separate passes: a level and a colour temperature per pass.
+"""light_states.py - the light states of a set, each one ONLY a mix of its separate passes: a level and a colour temperature per pass.
 Usage: brand/logo/.venv/bin/python -I blender/light_states.py <set dir> [--write] [--list]
   --write   put the recipes into <set dir>/set.json as "states" (name -> pass -> {"level", "kelvin"}) and save beauty.png (the default state)
   --list    print the recipes as a table

@@ -1,3 +1,4 @@
+import CoreImage
 import XCTest
 @testable import LiveSplat
 
@@ -96,6 +97,54 @@ final class RoomCatalogTests: XCTestCase {
         XCTAssertEqual(RoomCatalog.selected(in: rooms, defaults: store)?.id, "b12_it20")
         XCTAssertEqual(RoomCatalog.selected(in: rooms, defaults: store)?.name, "Oak Study")
         XCTAssertNil(RoomCatalog.known["b12_it17"])
+    }
+
+    func testUpgradeFrom0139RendersBundledDefaultForRetiredSelections() throws {
+        let ids = [
+            "A1_tower_real", "A2_tower_clean", "A3_river_balcony", "A4_glass_meeting",
+            "A5_warehouse", "A6_corner_glass_park_tower", "A7_glass_pavilion_lake_mountains",
+        ]
+        let context = CIContext()
+        let bundle: URL
+        if let path = ProcessInfo.processInfo.environment["LITTLE_SET_BUNDLED_ROOMS"] {
+            bundle = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            // Public checkouts can exercise the same selection and image path without the room assets.
+            bundle = root.appendingPathComponent("Rooms", isDirectory: true)
+            let plate = root.appendingPathComponent("fixture.heic")
+            let image = CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+            try context.writeHEIF10Representation(of: image, to: plate, colorSpace: CGColorSpace(name: CGColorSpace.itur_2100_PQ)!)
+            for id in ids {
+                let folder = try makeRoom("Rooms/\(id)", withPasses: false)
+                for light in RoomCatalog.names {
+                    for pass in ["bg", "fg", "person"] {
+                        try FileManager.default.copyItem(at: plate, to: folder.appendingPathComponent("\(pass)_\(light).heic"))
+                    }
+                }
+            }
+        }
+        let rooms = RoomCatalog.discover(bundled: bundle, user: nil, development: nil, packaged: true)
+        XCTAssertEqual(rooms.map(\.id), ids)
+        let retired = ["b12_it20", "b12_it23", "b12_it23_tall", "b13_08_r13", "b14_10_r12",
+                       "oak_study", "reading_room", "green_den", "unknown"]
+        for id in retired {
+            store.set(id, forKey: "selectedRoom")
+            let reopened = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let selected = try XCTUnwrap(RoomCatalog.selected(in: rooms, defaults: reopened), id)
+            XCTAssertEqual(selected.id, "A1_tower_real", id)
+            let directory = try XCTUnwrap(selected.directory)
+            let url = try XCTUnwrap(RoomCatalog.plateURL(named: "bg_window", in: directory))
+            let plate = try XCTUnwrap(CIImage(contentsOf: url))
+            let view = try XCTUnwrap(RoomView(field: RoomCatalog.metadata(in: directory)?["view"], directory: directory))
+            let center = CIVector(x: plate.extent.midX, y: plate.extent.midY)
+            let frame = view.render(plate, glare: CIImage(color: .black), sensor: CIVector(x: 0.7, y: 2, z: 0, w: 0),
+                                    center: center, gain: 1, extent: plate.extent)
+            let mean = frame.applyingFilter("CIAreaAverage", parameters: ["inputExtent": CIVector(cgRect: frame.extent)])
+            var pixel = [UInt8](repeating: 0, count: 4)
+            context.render(mean, toBitmap: &pixel, rowBytes: 4, bounds: mean.extent, format: .RGBA8, colorSpace: nil)
+            XCTAssertEqual(pixel[3], 255, id)
+            XCTAssertTrue(pixel.prefix(3).contains { $0 > 0 }, id)
+        }
     }
 
     func testReadingRoomIsPreferredDefaultWhenInstalled() throws {
