@@ -221,6 +221,39 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
     }
 
+    func testHairHistoryReleasesAnUnsupportedWallFeature() throws {
+        let w = 2016, h = 1512
+        let extent = CGRect(x: 0, y: 0, width: w, height: h)
+        let room = CIImage(color: .white).cropped(to: extent)
+        let face = CGRect(x: 640, y: 820, width: 340, height: 340)
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // A narrow dark object is initially covered by the silhouette.
+        // Once exposed, only a thin, high-confidence spur connects it to the head.
+        let camera = try makeImage(width: w, height: h) { x, y in
+            let object = (1015...1021).contains(x) && (370...430).contains(y)
+            return gray(x < 980 || object ? 0.04 : 0.6)
+        }
+        let covered = try makeImage(width: w, height: h) { x, _ in gray(x < 1030 ? 1 : 0) }
+        let spur = try makeImage(width: w, height: h) { x, y in
+            let object = (1015...1021).contains(x) && (370...430).contains(y)
+            let bridge = x <= 1021 && (398...402).contains(y)
+            return gray(x < 980 || object || bridge ? 1 : 0)
+        }
+        let output = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
+        let edge = SubjectEdge()
+        // Disable wall recording to isolate the history advanced by each Metal submission.
+        func render(_ mask: CIImage) throws -> [Float] {
+            try renderComposite(edge: edge, room: room, person: camera, mask: mask,
+                                frame: 0, useMetal: true, metalOutput: output, sensorFace: face)
+        }
+        let first = try render(covered)
+        XCTAssertLessThan(rgb(first, width: w, x: 1018, y: 400).x, 0.1)
+        _ = try render(spur)
+        let released = try render(spur)
+        XCTAssertGreaterThan(rgb(released, width: w, x: 1018, y: 400).x, 0.8)
+        XCTAssertLessThan(rgb(released, width: w, x: 975, y: 400).x, 0.1)
+    }
+
     func testMetalKeepsFlatFingerEdgesWithinCameraAndRoomExposure() throws {
         let width = 2016, height = 1512
         let extent = CGRect(x: 0, y: 0, width: width, height: height)

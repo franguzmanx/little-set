@@ -694,9 +694,10 @@ float4 widenSeed(Tex seed, float2 coord, float4 base, float3 targetRgb) {
 // The matte can find a lock of hair without resolving its individual strands.
 // Estimate a shared backdrop for the lock, then solve opacity per sensor pixel.
 // Up to four tiles from the boundary, the ridge pass has a three-tile
-// margin. The farthest tap below is 6.25 * 7.5 pixels away.
+// margin. The farthest tap below is (6.25 + 1.3) * 6 pixels away.
 kernel void sampleHairBackdrop(Tex photo [[texture(1)]], Tex lines [[texture(8)]],
                                Tex previous [[texture(9)]],
+                               texture2d<float, access::write> support [[texture(16)]],
                                texture2d<float, access::write> backdrop [[texture(13)]],
                                constant float4 &face [[buffer(14)]],
                                device const uint *flags [[buffer(13)]], constant uint4 &dims [[buffer(6)]],
@@ -707,12 +708,15 @@ kernel void sampleHairBackdrop(Tex photo [[texture(1)]], Tex lines [[texture(8)]
     float head = (1.0 - smoothstep(1.0, 1.35, abs(offset.x)))
         * smoothstep(-.46, -.21, offset.y) * (1.0 - smoothstep(1.35, 1.7, offset.y));
     if (face.z <= 0 || head == 0 || !(flags[(p.y / 2) * dims.x + p.x / 2] & 4u)) {
+        support.write(float4(1, 0, 0, 0), p);
         backdrop.write(float4(0), p);
         return;
     }
-    float spacing = clamp(float(photo.get_width()) / 320.0, 3.0, 7.5);
+    float spacing = clamp(float(photo.get_width()) / 320.0, 3.0, 6.0);
     float3 luma = float3(.2126, .7152, .0722);
     float4 wall = float4(0);
+    float core = 0, soft = 0, curls = 0, texture = 0, ridges = 0;
+    float2 d = float2(spacing * 1.3, 0);
     float weightedLuma = 0, structure = 0, body = 0, filaments = 0;
     for (int y = -6; y <= 6; y++) {
         for (int x = -6; x <= 6; x++) {
@@ -722,6 +726,17 @@ kernel void sampleHairBackdrop(Tex photo [[texture(1)]], Tex lines [[texture(8)]
             float2 line = lines.sample(border, q).rg;
             float3 c = photo.sample(border, q).rgb;
             float value = sqrt(max(0.0, dot(c, luma)));
+            // A spur in the matte may be opaque along its entire length.
+            // Count the interior that survives sampling across both axes.
+            float h = min(lines.sample(border, q + d).g, lines.sample(border, q - d).g);
+            float v = min(lines.sample(border, q + d.yx).g, lines.sample(border, q - d.yx).g);
+            float interior = min(line.y, min(h, v));
+            core += smoothstep(.70, .98, interior);
+            soft += smoothstep(.23, .64, interior);
+            ridges += smoothstep(.025, .08, line.x);
+            texture += smoothstep(.015, .05, line.x) * (1.0 - smoothstep(.06, .13, line.x));
+            curls += smoothstep(.035, .12, line.x) * smoothstep(.003, .07, line.y)
+                * (1.0 - smoothstep(.48, .93, line.y));
             float falloff = exp2(-0.027 * float(x*x + y*y));
             // Require a cluster of fine structure inside the presenter.
             // Smooth fingers and single silhouette steps have no such ridges.
@@ -785,6 +800,13 @@ kernel void sampleHairBackdrop(Tex photo [[texture(1)]], Tex lines [[texture(8)]
         // Check the wider field before accepting fractional matte support.
         confidence *= (1.0 - smoothstep(.6, 3.0, blocked)) * (1.0 - smoothstep(4.0, 9.0, nearby));
     }
+    // A moving head can have only soft coverage. Fine curls can have
+    // almost no coverage but many distinct ridges in the camera image.
+    float broad = smoothstep(34.0, 56.0, soft) * (1.0 - smoothstep(4.0, 12.0, curls));
+    float dense = max(smoothstep(16.0, 43.0, core), broad);
+    float fine = max(smoothstep(11.0, 22.0, curls), smoothstep(19.0, 32.0, texture));
+    float localSupport = mix(1.0, max(dense, fine), head);
+    support.write(float4(localSupport, smoothstep(24.0, 40.0, ridges) * head, 0, 0), p);
     backdrop.write(float4(color, 1.0) * confidence, p);
 }
 
@@ -847,17 +869,35 @@ float4 resolveHair(float4 subject, Tex photo, Tex lines, float2 q, float2 line, 
 
 // Match observed strands before compositing the new room. Marginalize over
 // small displacements: a single winning sample can jump between two curls.
-void writeEdge(texture2d<float, access::read_write> output, device HairSample *samples,
+void writeEdge(texture2d<float, access::write> output, device HairSample *samples,
                device const HairSample *previous,
-               uint frame, uint2 p, float4 subject, Tex photo, float2 line, float4 face) {
+               uint frame, uint2 p, float4 subject, Tex photo, float2 line, float4 face,
+               float support, float backdropConfidence) {
     float2 q = float2(p) + .5;
     float2 offset = (q - face.xy) / max(face.zw, float2(1));
-    if (face.z > 0 && abs(offset.x) < 1.35 && offset.y > -.65 && offset.y < 1.7 && line.g < .995) {
+    if (face.z > 0 && abs(offset.x) < 1.35 && offset.y > -.65 && offset.y < 1.7) {
         uint index = p.y * output.get_width() + p.x;
         float4 observed = float4(sqrt(saturate(rgbAt(photo, q))), saturate(line.r));
-        if (line.r > .005) {
+        float head = smoothstep(-.46, -.21, offset.y) * (1.0 - smoothstep(1.0, 1.35, abs(offset.x)))
+            * (1.0 - smoothstep(1.35, 1.7, offset.y));
+        // Trust an optical solve at a missing tip or beside the cheek.
+        // An opaque spur above the temples still needs local support.
+        float solved = smoothstep(.01, .2, backdropConfidence);
+        float spur = smoothstep(.10, .38, offset.y) * smoothstep(.02, .25, line.g);
+        float anchor = max(support, solved * (1.0 - spur));
+        if (head > 0 && subject.a > 0) {
+            float ridge = smoothstep(.015, .09, line.r) * smoothstep(.12, .56, line.g)
+                * (1.0 - solved);
+            float a = saturate(line.r / max(.06, L(photo, q) + line.r));
+            float gain = head * ridge * max(0.0, a * (2.0 - a) - subject.a);
+            subject += float4(.012, .012, .012, 1) * gain;
+            subject *= anchor;
+        }
+        // Save opaque and empty neighbors too, so the next frame can
+        // match either side of a moving contour across a matte dropout.
+        if ((line.g > 0 || line.r > .001 || subject.a > 0) && (line.g < .995 || anchor < 1.0)) {
             int2 size = int2(output.get_width(), output.get_height());
-            int radius = clamp(int(round(size.x / 640.0)), 2, 5);
+            int radius = clamp(int(round(size.x / 480.0)), 2, 5);
             float4 estimate = 0;
             float mass = 0;
             for (int y = -radius; y <= radius; y++) {
@@ -865,11 +905,13 @@ void writeEdge(texture2d<float, access::read_write> output, device HairSample *s
                     int2 atPixel = int2(p) + int2(x, y);
                     if (any(atPixel < 0) || any(atPixel >= size)) continue;
                     HairSample old = previous[atPixel.y * size.x + atPixel.x];
-                    if (old.frame != frame - 1 || old.camera.a == 0) continue;
+                    if (old.frame != frame - 1) continue;
                     float4 delta = observed - float4(old.camera) / 255.0;
                     float distance = float(x*x + y*y) / float(radius * radius);
-                    float weight = exp2(-720.0 * dot(delta.rgb, delta.rgb)
-                                        -65.0 * delta.a * delta.a - 2.0 * distance);
+                    float weight = exp2(-360.0 * dot(delta.rgb, delta.rgb)
+                                        -38.0 * delta.a * delta.a - 2.5 * distance);
+                    // Without current coverage a similar but newly exposed
+                    // background pattern must not inherit an old strand.
                     if (subject.a == 0)
                         weight *= 1.0 - smoothstep(.012, .032, high(abs(delta.rgb)));
                     float4 prior = float4(old.subject) / 255.0;
@@ -877,25 +919,41 @@ void writeEdge(texture2d<float, access::read_write> output, device HairSample *s
                     mass += weight;
                 }
             }
-            float confidence = smoothstep(.005, .032, line.r) * smoothstep(.01, .52, mass);
-            // Matching a lighter, partly missing strand must not wash
-            // out a dark curve the camera resolves in the current frame.
+            float confidence = smoothstep(.001, .18, mass);
             float4 prior = estimate / max(mass, .001);
-            float recovery = smoothstep(.02, .26, subject.a - prior.a);
-            subject = mix(subject, prior, mix(.94, .57, recovery) * confidence);
+            float detail = smoothstep(.01, .07, line.r);
+            float recovery = smoothstep(.01, .25, subject.a - prior.a) * detail;
+            float keep = confidence * mix(.98, .87, recovery);
+            // Keep a visible strand through a dropout. Release history
+            // when the camera clears or an isolated spur loses support.
+            if (prior.a > subject.a) {
+                keep *= max(smoothstep(.001, .018, line.r), smoothstep(0.0, .15, line.g));
+                keep *= 1.0 - smoothstep(.25, .8, line.g) * (1.0 - anchor);
+            }
+            subject = mix(subject, prior, keep);
+            float opaque = smoothstep(.70, .995, line.g) * anchor;
+            subject = mix(subject, float4(rgbAt(photo, q), 1), opaque * .5);
         }
         float4 encoded = float4(sqrt(saturate(subject.rgb)), saturate(subject.a));
         samples[index] = HairSample{frame, uchar4(round(observed * 255.0)), uchar4(round(encoded * 255.0))};
+        // Restore small-scale contrast once, outside the history loop.
+        float narrow = max(max(flank(photo, q, float2(3, 0)), flank(photo, q, float2(0, 3))),
+                           max(flank(photo, q, float2(2, 2)), flank(photo, q, float2(2, -2)))) - L(photo, q);
+        float relief = smoothstep(.003, .044, narrow) * smoothstep(.22, .76, subject.a)
+            * head * (1.0 - smoothstep(.90, 1.0, line.g));
+        float y = sqrt(max(0.0, dot(subject.rgb, float3(.2126, .7152, .0722))));
+        float ratio = 1.0 - relief * min(.05, .63 * max(narrow, 0.0)) / max(.05, y);
+        subject.rgb *= ratio * ratio;
     }
     output.write(subject, p);
 }
 
 kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
-                  Tex hairBackdrop [[texture(13)]],
+                  Tex hairBackdrop [[texture(13)]], Tex hairSupport [[texture(16)]],
                   Tex inner [[texture(3)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
                   constant float4 *params [[buffer(9)]], Tex outer [[texture(4)]],
                   constant float4 &placement [[buffer(10)]], Tex history [[texture(6)]],
-                  texture2d<float, access::read_write> output [[texture(7)]], Tex lines [[texture(8)]],
+                  texture2d<float, access::write> output [[texture(7)]], Tex lines [[texture(8)]],
                   constant float4 &face [[buffer(14)]], device HairSample *samples [[buffer(15)]],
                   device const HairSample *previous [[buffer(17)]],
                   constant uint &frame [[buffer(16)]],
@@ -914,6 +972,19 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     // A gap between locks should not cut a moving strand into pieces.
     float2 cell = q / 8.0;
     float4 backdrop = hairBackdrop.sample(border, cell);
+    float support = hairSupport.sample(border, cell).r;
+    if (support < 1.0) {
+        // Let a curl borrow support from neighboring textured patches.
+        // An isolated object against a flat wall lacks that context.
+        float spread = 0;
+        float extent = clamp(float(photo.get_width()) / 384.0, 2.5, 8.0);
+        for (int i = -1; i <= 1; i++) {
+            for (int j = -1; j <= 1; j++) {
+                spread += hairSupport.sample(border, cell + float2(i, j) * extent).g;
+            }
+        }
+        support = max(support, smoothstep(.25, 1.2, spread));
+    }
     if (nativeA < .995 && backdrop.a < .2 && here.r > .004) {
         float radius = clamp(float(photo.get_width()) / 960.0, 1.5, 4.0);
         float4 around = 0;
@@ -953,7 +1024,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float4 hair = float4(0);
         if (backdrop.a > .001)
             hair = resolveHair(hair, photo, lines, q, here, backdrop);
-        writeEdge(output, samples, previous, frame, p, hair * (1.0 - seam), photo, here, face);
+        writeEdge(output, samples, previous, frame, p, hair * (1.0 - seam), photo, here, face, support, backdrop.a);
         return;
     }
     float v = 0;
@@ -980,7 +1051,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     if (nativeA < .995 && backdrop.a > .001)
         subject = resolveHair(subject, photo, lines, q, here, backdrop);
     seam *= smoothstep(.001, .12, backdrop.a);
-    writeEdge(output, samples, previous, frame, p, subject * (1.0 - seam), photo, here, face);
+    writeEdge(output, samples, previous, frame, p, subject * (1.0 - seam), photo, here, face, support, backdrop.a);
 }
 kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
                          Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],

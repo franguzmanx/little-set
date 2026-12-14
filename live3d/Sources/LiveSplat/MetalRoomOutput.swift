@@ -75,6 +75,7 @@ final class MetalRoomOutput {
     private let historyPool: BufPool
     private let inputs: [MTLTexture]
     private let subject, lines: MTLTexture
+    private let hairSupport: MTLTexture
     private var hairBackdrop, previousHairBackdrop: MTLTexture
     private var hairSamples, previousHairSamples: MTLBuffer
     private var hairFrame: UInt32 = 0
@@ -138,6 +139,7 @@ final class MetalRoomOutput {
               let graded = texture(.rgba16Float, width, height),
               let ridge = texture(.rg16Float, sensorWidth, sensorHeight),
               let backdrop = texture(.rgba16Float, (sensorWidth + 7) / 8, (sensorHeight + 7) / 8),
+              let support = texture(.rg16Float, backdrop.width, backdrop.height),
               let previousBackdrop = texture(.rgba16Float, backdrop.width, backdrop.height),
               let samples = gpu.makeBuffer(length: sensorWidth * sensorHeight * 12, options: .storageModePrivate),
               let previousSamples = gpu.makeBuffer(length: samples.length, options: .storageModePrivate),
@@ -146,6 +148,7 @@ final class MetalRoomOutput {
         receiverDepth = depth
         gradedRoom = graded
         lines = ridge
+        hairSupport = support
         hairBackdrop = backdrop
         previousHairBackdrop = previousBackdrop
         hairSamples = samples
@@ -462,6 +465,7 @@ final class MetalRoomOutput {
         e.memoryBarrier(resources: [lines])
         e.setTexture(hairHistoryValid ? previousHairBackdrop : clearTex, index: 9)
         e.setTexture(hairBackdrop, index: 13)
+        e.setTexture(hairSupport, index: 16)
         kernel("sampleHairBackdrop")
         e.dispatchThreads(MTLSize(width: hairBackdrop.width, height: hairBackdrop.height, depth: 1),
                           threadsPerThreadgroup: halfBlock)
@@ -480,7 +484,7 @@ final class MetalRoomOutput {
             }
             e.setBuffer(tiles[1], offset: 0, index: 5)
         }
-        e.memoryBarrier(resources: [seeds[0], seeds[1], hairBackdrop])
+        e.memoryBarrier(resources: [seeds[0], seeds[1], hairBackdrop, hairSupport])
         work("edges", 0, block)
 
         if let freshWall {
