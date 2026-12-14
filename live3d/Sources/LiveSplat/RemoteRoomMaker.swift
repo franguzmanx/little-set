@@ -1,10 +1,9 @@
 // Remote room creation for shipping builds: talks to the Little Set server using the user's signed plan token.
-// Zero API keys live in the app. Both the free-tier paywall guard and the person-in-photo refusal run locally
-// before any network request is made.
+// Screen each photo locally before uploading it, including the beauty image of a local-only room.
 //
 // Two-stage server contract ("preview first, then build"):
 //   GET  /api/rooms/balance          -> remaining rooms & add-on packs
-//   POST /api/rooms/preview          -> cheap still preview, re-roll, still-edit, or improved photo previews
+//   POST /api/rooms/generate, refine, preview -> new sessions, re-rolls and edits
 //   POST /api/rooms/build            -> confirm a chosen preview and launch Stage B build (202 Accepted)
 //   GET  /api/rooms/jobs/<jobId>     -> poll live stage/progress and download finished room pack
 //   POST /api/rooms/jobs/<jobId>/cancel -> cancel an in-flight build and confirm room refund
@@ -18,6 +17,7 @@ import Vision
 struct RemoteRoomAccountState: Sendable, Equatable {
     let plan: EffectivePlan
     let signedPlanToken: String?
+    let owner: String?
     /// Known remaining custom rooms, or nil when server-authoritative for an active paid account.
     /// Zero blocks locally with zero network calls and shows the buy-more-rooms screen.
     let roomsRemaining: Int?
@@ -25,7 +25,8 @@ struct RemoteRoomAccountState: Sendable, Equatable {
     /// Backwards-compatible alias for callers using the previous property name.
     var creditsRemaining: Int? { roomsRemaining }
 
-    init(plan: EffectivePlan, signedPlanToken: String?, roomsRemaining: Int? = nil) {
+    init(plan: EffectivePlan, signedPlanToken: String?, roomsRemaining: Int? = nil, owner: String? = nil) {
+        self.owner = owner
         self.plan = plan
         self.signedPlanToken = signedPlanToken
         self.roomsRemaining = roomsRemaining
@@ -126,6 +127,19 @@ struct VisionPhotoPersonDetector: LocalPhotoPersonDetector {
         let humans = VNDetectHumanRectanglesRequest()
         humans.upperBodyOnly = false
         let faces = VNDetectFaceRectanglesRequest()
+        // Leave the GPU available for the live camera while screening an upload.
+        for request: VNRequest in [humans, faces] {
+            for (stage, devices) in try request.supportedComputeStageDevices {
+                let cpu = devices.first { device in
+                    if case .cpu = device { return true }
+                    return false
+                }
+                guard let cpu else {
+                    throw RoomMakerError.photoUnusable("")
+                }
+                request.setComputeDevice(cpu, for: stage)
+            }
+        }
         let handler = VNImageRequestHandler(data: imageData, options: [:])
         do {
             try handler.perform([humans, faces])
@@ -149,6 +163,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         let extraHeaders: [String: String]
         let roomsDirectory: URL
         let accountState: @Sendable () async -> RemoteRoomAccountState
+        let roomToken: (@Sendable (String?) async throws -> String)?
         let sessionConfiguration: URLSessionConfiguration
         let personDetector: any LocalPhotoPersonDetector
         let pollInterval: Duration
@@ -160,6 +175,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             extraHeaders: [String: String] = [:],
             roomsDirectory: URL = RoomCatalog.userRoomsURL,
             accountState: @escaping @Sendable () async -> RemoteRoomAccountState,
+            roomToken: (@Sendable (String?) async throws -> String)? = nil,
             sessionConfiguration: URLSessionConfiguration = .ephemeral,
             personDetector: any LocalPhotoPersonDetector = VisionPhotoPersonDetector(),
             pollInterval: Duration = .seconds(2),
@@ -170,6 +186,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             self.extraHeaders = Self.sanitizedHeaders(extraHeaders)
             self.roomsDirectory = roomsDirectory
             self.accountState = accountState
+            self.roomToken = roomToken
             self.sessionConfiguration = sessionConfiguration
             self.personDetector = personDetector
             self.pollInterval = pollInterval
@@ -260,34 +277,28 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
 
     private struct ActiveJob {
         let id: UUID
-        var serverJobId: String?
-        var token: String
-        var cancelled: Bool = false
-        var cancelSent: Bool = false
+        var cancelURL: URL?
+        var cancelled = false
     }
 
     private struct CheckedPhotoPayload {
         let base64: String
         let mimeType: String
-        let width: Int?
-        let height: Int?
     }
 
     private struct PreviewRequestPayload: Encodable {
-        let sessionId: String?
-        let basePreviewId: String?
-        let kind: String?
-        let prompt: String?
-        let editPrompt: String?
-        let photoBase64: String?
-        let photoMimeType: String?
-        let photoWidth: Int?
-        let photoHeight: Int?
-        let localPersonCheckPassed: Bool?
-        let sourceRoomId: String?
-        let sourceDayBase64: String?
-        let sourceDayMimeType: String?
-        let aspectRatio: String?
+        var sessionId: String?
+        var basePreviewId: String?
+        var kind: String?
+        var prompt: String?
+        var editPrompt: String?
+        var photoBase64: String?
+        var photoMimeType: String?
+        var localPersonCheckPassed: Bool?
+        var sourceRoomId: String?
+        var sourceDayBase64: String?
+        var sourceDayMimeType: String?
+        var aspectRatio: String?
     }
 
     private struct PreviewAssetDTO: Decodable {
@@ -324,6 +335,8 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
 
     private struct BuildResponseDTO: Decodable {
         let jobId: String
+        let pollUrl: String?
+        let cancelUrl: String?
         let sessionId: String?
         let previewId: String?
         let status: String?
@@ -356,6 +369,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         let progress: Double?
         let roomId: String?
         let bundleUrl: String?
+        let expiresAt: Int64?
         let files: [String: String]?
         let roomPack: InlineRoomPackDTO?
         let result: InlineRoomPackDTO?
@@ -367,7 +381,6 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         let roomsRemaining: Int?
         let creditsRemaining: Int?
         let errorCode: String?
-        let errorMessage: String?
         let error: String?
         let packs: [RemoteRoomPackOption]?
     }
@@ -393,7 +406,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     private struct APIErrorPayload: Decodable {
         let error: String?
         let code: String?
-        let message: String?
+        let retryAfterSeconds: Int?
         let previewsUsed: Int?
         let maxPreviews: Int?
         let roomsRemaining: Int?
@@ -409,13 +422,18 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     private let session: URLSession
     private let lock = NSLock()
     private var active: ActiveJob?
-    private var cachedRooms: (token: String, remaining: Int)?
+    private var cancellation: Task<Void, Never>?
+    private var owner: String?
+    private var syncing = false
+    private var deleting = Set<String>()
+    private var cachedRooms: Int?
     private var cachedPacks: [RemoteRoomPackOption] = []
 
     init(configuration: Configuration) {
         self.configuration = configuration
         let cfg = configuration.sessionConfiguration
-        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForRequest = 90
+        cfg.urlCredentialStorage = nil
         cfg.waitsForConnectivity = false
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
@@ -423,9 +441,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         self.session = URLSession(configuration: cfg)
     }
 
-    /// Last server-reported remaining rooms count for the current token, if any.
+    /// Last server-reported remaining rooms count for the current account, if any.
     var lastKnownRoomsRemaining: Int? {
-        lock.withLock { cachedRooms?.remaining }
+        lock.withLock { cachedRooms }
     }
 
     /// Backwards-compatible alias for lastKnownRoomsRemaining.
@@ -438,21 +456,10 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
 
     // MARK: Two-Stage Server API (Preview First, Then Build)
 
-    /// Fetches the signed-in paid account's remaining rooms and available room packs from GET /api/rooms/balance.
     func fetchBalance() async throws -> RemoteRoomBalance {
-        let token = try await requirePaidToken(allowZeroBalance: true)
-        let req = makeRequest(path: "api/rooms/balance", method: "GET", token: token)
-        let (data, http) = try await send(req, token: token)
-        guard (200...299).contains(http.statusCode) else {
-            throw mapHTTPFailure(statusCode: http.statusCode, data: data, token: token)
-        }
-        guard let decoded = try? JSONDecoder().decode(BalanceResponseDTO.self, from: data) else {
-            log("room maker: malformed balance response (HTTP \(http.statusCode))", secrets: [token])
-            throw RoomMakerError.generationFailed("")
-        }
-        let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining ?? 0
-        recordRooms(remaining, for: token)
-        if let packs = decoded.packs { recordPacks(packs) }
+        let decoded: BalanceResponseDTO = try await json(endpoint("balance"))
+        guard let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining else { throw invalidResponse }
+        recordRooms(remaining, packs: decoded.packs)
         return RemoteRoomBalance(
             roomsRemaining: remaining,
             roomsReserved: decoded.roomsReserved ?? 0,
@@ -462,181 +469,75 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         )
     }
 
-    /// Stage A (words): POST /api/rooms/preview. Reserves 1 room and returns the initial still preview.
+    func checkout(packId: String) async throws -> URL {
+        struct Checkout: Decodable {
+            let url: URL
+            let packId: String
+        }
+        guard ["pack_5", "pack_15"].contains(packId) else { throw invalidResponse }
+        let checkout: Checkout = try await json(endpoint("packs/checkout"), method: "POST",
+                                                body: Self.encode(["packId": packId]))
+        guard checkout.packId == packId, checkout.url.scheme == "https", checkout.url.host != nil,
+              checkout.url.user == nil, checkout.url.password == nil else { throw invalidResponse }
+        return checkout.url
+    }
+
     func createPreview(prompt: String, aspectRatio: String = "16:9") async throws -> RemoteRoomPreviewSession {
-        let text = try Self.checkedPrompt(prompt)
-        let token = try await requirePaidToken()
-        let payload = PreviewRequestPayload(
-            sessionId: nil,
-            basePreviewId: nil,
-            kind: "words",
-            prompt: text,
-            editPrompt: nil,
-            photoBase64: nil,
-            photoMimeType: nil,
-            photoWidth: nil,
-            photoHeight: nil,
-            localPersonCheckPassed: nil,
-            sourceRoomId: nil,
-            sourceDayBase64: nil,
-            sourceDayMimeType: nil,
-            aspectRatio: aspectRatio
-        )
-        return try await postPreview(payload: payload, token: token)
+        try await postPreview(.init(kind: "words", prompt: Self.checkedPrompt(prompt), aspectRatio: aspectRatio))
     }
 
-    /// Stage A (photo): runs on-device Apple Vision person check first (0 HTTP calls if blocked), then POST /api/rooms/preview.
-    func createPreview(
-        photoURL: URL,
-        hint: String?,
-        improved: Bool = false,
-        aspectRatio: String? = nil
-    ) async throws -> RemoteRoomPreviewSession {
-        let cleanedHint: String?
-        if let hint, !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            cleanedHint = try Self.checkedPrompt(hint)
-        } else {
-            cleanedHint = nil
+    func createPreview(photoURL: URL, hint: String?, improved: Bool = false,
+                       aspectRatio: String? = nil) async throws -> RemoteRoomPreviewSession {
+        let prompt = try Self.optionalPrompt(hint)
+        let photo = try await prepareCheckedPhoto(from: photoURL)
+        return try await postPreview(.init(kind: improved ? "photo_improved" : "photo", prompt: prompt,
+                                           photoBase64: photo.base64, photoMimeType: photo.mimeType,
+                                           localPersonCheckPassed: true, aspectRatio: aspectRatio))
+    }
+
+    func createEditPreview(sourceRoomURL: URL, prompt: String,
+                           aspectRatio: String = "16:9") async throws -> RemoteRoomPreviewSession {
+        let text = try Self.checkedPrompt(prompt)
+        let id = sourceRoomURL.lastPathComponent
+        var payload = PreviewRequestPayload(kind: "edit", prompt: text, sourceRoomId: id, aspectRatio: aspectRatio)
+        // Only a successful library lookup can establish that the source is local-only.
+        if try await !libraryIDs().contains(id) {
+            guard let beauty = RoomCatalog.beautyURL(in: sourceRoomURL) else { throw invalidResponse }
+            let photo = try await prepareCheckedPhoto(from: beauty)
+            payload.sourceDayBase64 = photo.base64
+            payload.sourceDayMimeType = photo.mimeType
+            payload.localPersonCheckPassed = true
         }
-        let token = try await requirePaidToken()
-        let checkedPhoto = try await prepareCheckedPhoto(from: photoURL)
-        let payload = PreviewRequestPayload(
-            sessionId: nil,
-            basePreviewId: nil,
-            kind: improved ? "photo_improved" : "photo",
-            prompt: cleanedHint,
-            editPrompt: nil,
-            photoBase64: checkedPhoto.base64,
-            photoMimeType: checkedPhoto.mimeType,
-            photoWidth: checkedPhoto.width,
-            photoHeight: checkedPhoto.height,
-            localPersonCheckPassed: true,
-            sourceRoomId: nil,
-            sourceDayBase64: nil,
-            sourceDayMimeType: nil,
-            aspectRatio: aspectRatio
-        )
-        return try await postPreview(payload: payload, token: token)
+        return try await postPreview(payload)
     }
 
-    /// Stage A (edit an existing built room): reads beauty image locally and sends POST /api/rooms/preview (kind: "edit").
-    func createEditPreview(
-        sourceRoomURL: URL,
-        prompt: String,
-        aspectRatio: String = "4:5"
-    ) async throws -> RemoteRoomPreviewSession {
-        let text = try Self.checkedPrompt(prompt)
-        let token = try await requirePaidToken()
-        let sourceRoomId = RoomCatalog.id(for: sourceRoomURL)
-        let sourceImage = try await loadSourceRoomBeauty(from: sourceRoomURL)
-        let payload = PreviewRequestPayload(
-            sessionId: nil,
-            basePreviewId: nil,
-            kind: "edit",
-            prompt: text,
-            editPrompt: nil,
-            photoBase64: nil,
-            photoMimeType: nil,
-            photoWidth: nil,
-            photoHeight: nil,
-            localPersonCheckPassed: nil,
-            sourceRoomId: sourceRoomId,
-            sourceDayBase64: sourceImage.base64,
-            sourceDayMimeType: sourceImage.mimeType,
-            aspectRatio: aspectRatio
-        )
-        return try await postPreview(payload: payload, token: token)
-    }
-
-    /// Stage A (re-roll within an existing open preview session): POST /api/rooms/preview with sessionId.
-    /// Does not consume an extra room; capped at 5 previews (or 3 for wide photos) by the server.
     func rerollPreview(sessionId: String, prompt: String? = nil) async throws -> RemoteRoomPreviewSession {
-        let cleanedPrompt: String?
-        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            cleanedPrompt = try Self.checkedPrompt(prompt)
-        } else {
-            cleanedPrompt = nil
-        }
-        let token = try await requirePaidToken(allowZeroBalance: true)
-        let payload = PreviewRequestPayload(
-            sessionId: sessionId,
-            basePreviewId: nil,
-            kind: nil,
-            prompt: cleanedPrompt,
-            editPrompt: nil,
-            photoBase64: nil,
-            photoMimeType: nil,
-            photoWidth: nil,
-            photoHeight: nil,
-            localPersonCheckPassed: nil,
-            sourceRoomId: nil,
-            sourceDayBase64: nil,
-            sourceDayMimeType: nil,
-            aspectRatio: nil
-        )
-        return try await postPreview(payload: payload, token: token)
+        try await postPreview(.init(sessionId: sessionId, prompt: Self.optionalPrompt(prompt)))
     }
 
-    /// Stage A (typed still-edit on a generated preview within an open session): POST /api/rooms/preview with editPrompt.
-    func editPreview(
-        sessionId: String,
-        basePreviewId: String? = nil,
-        editPrompt: String
-    ) async throws -> RemoteRoomPreviewSession {
-        let text = try Self.checkedPrompt(editPrompt)
-        let token = try await requirePaidToken(allowZeroBalance: true)
-        let payload = PreviewRequestPayload(
-            sessionId: sessionId,
-            basePreviewId: basePreviewId,
-            kind: nil,
-            prompt: nil,
-            editPrompt: text,
-            photoBase64: nil,
-            photoMimeType: nil,
-            photoWidth: nil,
-            photoHeight: nil,
-            localPersonCheckPassed: nil,
-            sourceRoomId: nil,
-            sourceDayBase64: nil,
-            sourceDayMimeType: nil,
-            aspectRatio: nil
-        )
-        return try await postPreview(payload: payload, token: token)
+    func editPreview(sessionId: String, basePreviewId: String? = nil,
+                     editPrompt: String) async throws -> RemoteRoomPreviewSession {
+        try await postPreview(.init(sessionId: sessionId, basePreviewId: basePreviewId,
+                                    editPrompt: Self.checkedPrompt(editPrompt)))
     }
 
-    /// Stage B: confirms a chosen preview via POST /api/rooms/build, polls GET /api/rooms/jobs/<id>,
-    /// and downloads/unpacks/validates the finished room into configuration.roomsDirectory.
-    func buildRoom(
-        sessionId: String,
-        previewId: String,
-        displayName: String? = nil,
-        progress: @escaping RoomProgressHandler
-    ) async throws -> CreatedRoomResult {
-        let token = try await requirePaidToken(allowZeroBalance: true)
-        return try await runBuild(
-            payload: BuildRequestPayload(sessionId: sessionId, previewId: previewId, displayName: displayName),
-            token: token,
-            kind: "remote build \(sessionId)/\(previewId)",
-            progress: progress
-        )
+    func buildRoom(sessionId: String, previewId: String, displayName: String? = nil,
+                   progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
+        guard (displayName?.utf16.count ?? 0) <= 80 else { throw RoomMakerError.promptTooLong(maxCharacters: 80) }
+        let payload = BuildRequestPayload(sessionId: sessionId, previewId: previewId, displayName: displayName)
+        let body = try Self.encode(payload, limit: 4096)
+        return try await runBuild(body: body, progress: progress)
     }
 
-    /// Explicitly cancels a known server job via POST /api/rooms/jobs/<jobId>/cancel and returns refund status.
     func cancelBuild(jobId: String) async throws -> (refunded: Bool, roomsRemaining: Int?) {
-        let token = try await requirePaidToken(allowZeroBalance: true)
-        let safeJobId = jobId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? jobId
-        let req = makeRequest(path: "api/rooms/jobs/\(safeJobId)/cancel", method: "POST", token: token)
-        let (data, http) = try await send(req, token: token)
-        guard (200...299).contains(http.statusCode) else {
-            throw mapHTTPFailure(statusCode: http.statusCode, data: data, token: token)
-        }
-        let decoded = try? JSONDecoder().decode(CancelResponseDTO.self, from: data)
-        let remaining = decoded?.roomsRemaining ?? decoded?.creditsRemaining
-        if let remaining {
-            recordRooms(remaining, for: token)
-        }
-        let refunded = decoded?.refunded ?? decoded?.creditRefunded ?? false
-        return (refunded: refunded, roomsRemaining: remaining)
+        try await cancel(jobURL(jobId).appending(path: "cancel"))
+    }
+
+    private func cancel(_ url: URL) async throws -> (refunded: Bool, roomsRemaining: Int?) {
+        let decoded: CancelResponseDTO = try await json(url, method: "POST")
+        let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining
+        recordRooms(remaining)
+        return (decoded.refunded ?? decoded.creditRefunded ?? false, remaining)
     }
 
     // MARK: RoomMaker (single-call protocol convenience wrapping preview -> build)
@@ -676,7 +577,6 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
 
     func generateVariants(photoURL: URL, hint: String?, onVariant: @escaping VariantHandler,
                           progress: @escaping RoomProgressHandler) async throws -> VariantManifest {
-        _ = try await requirePaidToken()
         _ = try await prepareCheckedPhoto(from: photoURL)
         throw RoomMakerError.comingSoon
     }
@@ -688,262 +588,84 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     func discardVariants(sessionDir: String) {}
 
     func cancelCurrentJob() {
-        let target: (jobId: String, token: String)? = lock.withLock {
-            guard var current = active else { return nil }
-            current.cancelled = true
-            let toCancel: (String, String)?
-            if let serverId = current.serverJobId, !current.cancelSent {
-                current.cancelSent = true
-                toCancel = (serverId, current.token)
-            } else {
-                toCancel = nil
-            }
-            active = current
-            return toCancel
+        let url = lock.withLock { () -> URL? in
+            guard active?.cancelled == false else { return nil }
+            active?.cancelled = true
+            return active?.cancelURL
         }
-        if let target {
-            RoomMakerLog.write("room maker: cancel requested for remote job \(target.jobId)")
-            Task.detached(priority: .userInitiated) { [self] in
-                await self.sendCancel(jobId: target.jobId, token: target.token)
-            }
-        }
+        if let url { sendCancel(url) }
     }
 
-    // MARK: Local guards (zero network calls)
-
-    static func checkedPrompt(_ prompt: String) throws -> String {
-        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw RoomMakerError.emptyPrompt }
-        guard prompt.count <= 500 else { throw RoomMakerError.promptTooLong(maxCharacters: 500) }
-        if text.range(of: #"\b(?:pornographic|pornography|sexually explicit|nike logo|logo de nike)\b"#,
-                      options: [.regularExpression, .caseInsensitive]) != nil {
-            throw RoomMakerError.policyRefused("")
+    private func sendCancel(_ url: URL) {
+        let task = Task {
+            do { _ = try await cancel(url) }
+            catch { _ = try? await fetchBalance() }
         }
-        return text
+        lock.withLock { cancellation = task }
     }
 
-    /// Free-tier paywall guard: refuses free, lapsed, or 0-room accounts locally before any HTTP call.
-    /// `allowZeroBalance` is true for in-session preview re-rolls, build of an already-reserved session,
-    /// cancel, and balance checks (where the room is already reserved or no new room is being reserved).
-    private func requirePaidToken(allowZeroBalance: Bool = false) async throws -> String {
-        let state = await configuration.accountState()
-        guard state.plan.isUnlimited else {
-            RoomMakerLog.write("room maker: blocked locally (free plan paywall, 0 network calls)")
-            throw RoomMakerError.upgradeRequired
-        }
-        if !allowZeroBalance, let remaining = state.roomsRemaining, remaining <= 0 {
-            RoomMakerLog.write("room maker: blocked locally (0 rooms remaining, 0 network calls)")
-            throw RoomMakerError.upgradeRequired
-        }
-        guard let token = state.signedPlanToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
-            RoomMakerLog.write("room maker: blocked locally (missing signed plan token, 0 network calls)")
-            throw RoomMakerError.signInRequired
-        }
-        let cachedZero: Bool = lock.withLock {
-            if let cached = cachedRooms, cached.token == token {
-                return cached.remaining <= 0
-            }
-            cachedRooms = nil
-            return false
-        }
-        if !allowZeroBalance && cachedZero && state.roomsRemaining == nil {
-            RoomMakerLog.write("room maker: blocked locally (cached 0 rooms remaining, 0 network calls)")
-            throw RoomMakerError.upgradeRequired
-        }
-        return token
+    func waitForCancellation() async {
+        let task = lock.withLock { cancellation }
+        await task?.value
     }
 
-    /// Reads, validates, and checks the selected photo locally for people BEFORE upload (0 network calls on refusal).
-    private func prepareCheckedPhoto(from photoURL: URL) async throws -> CheckedPhotoPayload {
-        let rawData: Data
-        do {
-            rawData = try Data(contentsOf: photoURL)
-        } catch {
-            RoomMakerLog.write("room maker: blocked locally (could not read selected photo, 0 network calls)")
-            throw RoomMakerError.photoUnusable("")
-        }
-        guard !rawData.isEmpty else {
-            throw RoomMakerError.photoUnusable("")
-        }
-        let hasPerson: Bool
-        do {
-            hasPerson = try configuration.personDetector.containsPerson(in: rawData)
-        } catch let error as RoomMakerError {
-            RoomMakerLog.write("room maker: blocked locally (photo unreadable, 0 network calls)")
-            throw error
-        } catch {
-            RoomMakerLog.write("room maker: blocked locally (person check failed, 0 network calls)")
-            throw RoomMakerError.photoUnusable("")
-        }
-        if hasPerson {
-            RoomMakerLog.write("room maker: blocked locally (person detected in photo before upload, 0 network calls)")
-            throw RoomMakerError.personInPhoto("")
-        }
-        let encodedBytes: Data
-        let mimeType: String
-        if rawData.count >= 3 && rawData[0] == 0xFF && rawData[1] == 0xD8 && rawData[2] == 0xFF {
-            encodedBytes = rawData
-            mimeType = "image/jpeg"
-        } else if rawData.count >= 8 && rawData[0] == 0x89 && rawData[1] == 0x50 && rawData[2] == 0x4E && rawData[3] == 0x47 {
-            encodedBytes = rawData
-            mimeType = "image/png"
-        } else {
-            encodedBytes = try await RoomPhotoInput.jpeg(from: rawData)
-            mimeType = "image/jpeg"
-        }
-        let dims = Self.imageDimensions(from: encodedBytes)
-        return CheckedPhotoPayload(
-            base64: encodedBytes.base64EncodedString(),
-            mimeType: mimeType,
-            width: dims?.width,
-            height: dims?.height
-        )
-    }
-
-    private func loadSourceRoomBeauty(from roomURL: URL) async throws -> CheckedPhotoPayload {
-        guard let beauty = RoomCatalog.beautyURL(in: roomURL),
-              let rawData = try? Data(contentsOf: beauty),
-              !rawData.isEmpty else {
-            throw RoomMakerError.generationFailed("")
-        }
-        let encodedBytes: Data
-        let mimeType: String
-        if rawData.count >= 3 && rawData[0] == 0xFF && rawData[1] == 0xD8 && rawData[2] == 0xFF {
-            encodedBytes = rawData
-            mimeType = "image/jpeg"
-        } else if rawData.count >= 8 && rawData[0] == 0x89 && rawData[1] == 0x50 && rawData[2] == 0x4E && rawData[3] == 0x47 {
-            encodedBytes = rawData
-            mimeType = "image/png"
-        } else {
-            encodedBytes = try await RoomPhotoInput.jpeg(from: rawData)
-            mimeType = "image/jpeg"
-        }
-        let dims = Self.imageDimensions(from: encodedBytes)
-        return CheckedPhotoPayload(
-            base64: encodedBytes.base64EncodedString(),
-            mimeType: mimeType,
-            width: dims?.width,
-            height: dims?.height
-        )
-    }
-
-    private static func imageDimensions(from data: Data) -> (width: Int, height: Int)? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              w > 0, h > 0 else {
-            return nil
-        }
-        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-        return orientation >= 5 ? (h, w) : (w, h)
-    }
-
-    // MARK: Job lifecycle
-
-    private func runBuild(
-        payload: BuildRequestPayload,
-        token: String,
-        kind: String,
-        progress: @escaping RoomProgressHandler
-    ) async throws -> CreatedRoomResult {
-        let localID = UUID()
+    private func runBuild(body: Data, progress: @escaping RoomProgressHandler) async throws -> CreatedRoomResult {
+        let id = UUID()
         try lock.withLock {
-            guard !Task.isCancelled else { throw RoomMakerError.cancelled }
-            guard active == nil else {
-                log("room maker: refused \(kind): another room is still being made", secrets: [token])
-                throw RoomMakerError.generationFailed("")
-            }
-            active = ActiveJob(id: localID, serverJobId: nil, token: token)
+            guard active == nil else { throw RoomMakerError.conflict }
+            active = ActiveJob(id: id)
         }
-        defer {
-            lock.withLock {
-                if active?.id == localID { active = nil }
-            }
-        }
-
-        let started = Date()
-        log("room maker: start \(kind)", secrets: [token])
-        progress(RoomCreationProgress(stage: .checking, fraction: 0.05))
-
+        defer { lock.withLock { active = nil } }
+        progress(.init(stage: .checking, fraction: 0.05))
         return try await withTaskCancellationHandler {
-            try checkNotCancelled(localID: localID)
-
-            // 1. POST <apiBase>/api/rooms/build
-            let startedJob = try await postBuild(payload: payload, token: token)
-            if let remaining = startedJob.roomsRemaining ?? startedJob.creditsRemaining {
-                recordRooms(remaining, for: token)
+            try checkNotCancelled(localID: id)
+            // Keep the acceptance response alive through cancellation so the server can release the hold.
+            let job = try await Task<BuildResponseDTO, Error> {
+                try await json(endpoint("build"), method: "POST", body: body)
+            }.value
+            guard !job.jobId.isEmpty else { throw invalidResponse }
+            recordRooms(job.roomsRemaining ?? job.creditsRemaining)
+            let fallback = jobURL(job.jobId)
+            let pollURL = try resolved(job.pollUrl, fallback: fallback)
+            let cancelURL = try resolved(job.cancelUrl, fallback: fallback.appending(path: "cancel"))
+            let alreadyCancelled = lock.withLock {
+                active?.cancelURL = cancelURL
+                return active?.cancelled == true
             }
-            let jobId = startedJob.jobId
-            let cancelledWhileStarting: Bool = lock.withLock {
-                guard var current = active, current.id == localID else { return true }
-                current.serverJobId = jobId
-                if current.cancelled {
-                    current.cancelSent = true
-                    active = current
-                    return true
-                }
-                active = current
-                return false
-            }
-            if cancelledWhileStarting || Task.isCancelled {
-                await sendCancel(jobId: jobId, token: token)
+            if alreadyCancelled {
+                sendCancel(cancelURL)
                 throw RoomMakerError.cancelled
             }
-            log("room maker: remote build job \(jobId) created (status=\(startedJob.status ?? "queued"))", secrets: [token])
-
-            // 2. Poll GET <apiBase>/api/rooms/jobs/<jobId>
-            var lastStage: String?
             for _ in 0..<configuration.maxPollAttempts {
-                try checkNotCancelled(localID: localID)
-                let status = try await fetchJobStatus(jobId: jobId, token: token)
-                if let remaining = status.roomsRemaining ?? status.creditsRemaining {
-                    recordRooms(remaining, for: token)
+                try checkNotCancelled(localID: id)
+                let status: JobStatusResponseDTO
+                do { status = try await json(pollURL) }
+                catch RoomMakerError.notFound, RoomMakerError.expired {
+                    // Library IDs cannot identify which build finished. Never select an unrelated room.
+                    try await syncLibrary()
+                    throw RoomMakerError.jobExpired
                 }
-                if let packs = status.packs {
-                    recordPacks(packs)
-                }
-                let rawFraction = status.fraction ?? status.progress
-                let clamped = rawFraction.map { min(1.0, max(0.0, $0)) }
-                if let stage = status.stage, stage != lastStage {
-                    lastStage = stage
-                    log("room maker: remote job \(jobId) stage \(stage)", secrets: [token])
-                }
-                let mappedStage = status.stage.flatMap(RoomCreationStage.init(roomgen:))
-                if mappedStage != nil || clamped != nil {
-                    progress(RoomCreationProgress(stage: mappedStage, fraction: clamped))
-                }
-
+                try checkNotCancelled(localID: id)
+                guard status.jobId == nil || status.jobId == job.jobId else { throw invalidResponse }
+                recordRooms(status.roomsRemaining ?? status.creditsRemaining, packs: status.packs)
+                let fraction = (status.fraction ?? status.progress).map { min(1, max(0, $0)) }
+                progress(.init(stage: status.stage.flatMap(RoomCreationStage.init(roomgen:)), fraction: fraction))
                 switch status.status.lowercased() {
                 case "completed", "done", "succeeded":
-                    try checkNotCancelled(localID: localID)
-                    progress(RoomCreationProgress(stage: .finishing, fraction: 0.95))
-                    let dir = try await downloadAndInstallRoom(status: status, fallbackId: jobId, token: token)
-                    let elapsed = String(format: "%.1f s", Date().timeIntervalSince(started))
-                    log("room maker: remote job \(jobId) installed \(dir.lastPathComponent) in \(elapsed)", secrets: [token])
+                    progress(.init(stage: .finishing, fraction: 0.95))
+                    let dir = try await downloadAndInstallRoom(status: status)
                     let charged = status.roomCharged ?? status.creditCharged ?? status.chargesCredit ?? true
                     return CreatedRoomResult(directory: dir, chargesCredit: charged)
-
-                case "cancelled", "canceled":
-                    throw RoomMakerError.cancelled
-
+                case "cancelled", "canceled": throw RoomMakerError.cancelled
                 case "failed", "error":
-                    let code = status.errorCode ?? status.error
-                    let mapped = Self.mapErrorCode(code: code, message: status.errorMessage)
-                    log("room maker: remote job \(jobId) failed code=\(code ?? "unknown") refunded=\(status.refunded ?? status.creditRefunded ?? false)", secrets: [token])
-                    throw mapped
-
-                default:
-                    do {
-                        try await Task.sleep(for: configuration.pollInterval)
-                    } catch {
-                        await cancelIfActive(localID: localID)
-                        throw RoomMakerError.cancelled
-                    }
+                    throw Self.mapErrorCode(status.errorCode ?? status.error)
+                case "queued", "running":
+                    do { try await Task.sleep(for: configuration.pollInterval) }
+                    catch { throw RoomMakerError.cancelled }
+                default: throw invalidResponse
                 }
             }
-            log("room maker: remote job \(jobId) timed out waiting for completion", secrets: [token])
-            throw RoomMakerError.generationFailed("")
+            throw RoomMakerError.networkUnavailable("")
         } onCancel: {
             self.cancelCurrentJob()
         }
@@ -958,60 +680,78 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         }
     }
 
-    private func cancelIfActive(localID: UUID) async {
-        let target: (jobId: String, token: String)? = lock.withLock {
-            guard var current = active, current.id == localID else { return nil }
-            current.cancelled = true
-            guard let serverId = current.serverJobId, !current.cancelSent else {
-                active = current
-                return nil
-            }
-            current.cancelSent = true
-            active = current
-            return (serverId, current.token)
+    static func checkedPrompt(_ prompt: String) throws -> String {
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw RoomMakerError.emptyPrompt }
+        guard prompt.utf16.count <= 500 else { throw RoomMakerError.promptTooLong(maxCharacters: 500) }
+        if text.range(of: #"\b(?:pornographic|pornography|sexually explicit|nike logo|logo de nike)\b"#,
+                      options: [.regularExpression, .caseInsensitive]) != nil {
+            throw RoomMakerError.policyRefused("")
         }
-        if let target {
-            await sendCancel(jobId: target.jobId, token: target.token)
-        }
+        return text
     }
 
-    private func recordRooms(_ remaining: Int, for token: String) {
-        lock.withLock { cachedRooms = (token, remaining) }
-        configuration.onRoomsUpdated?(remaining)
+    private static func optionalPrompt(_ value: String?) throws -> String? {
+        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return try checkedPrompt(value)
     }
 
-    private func recordPacks(_ packs: [RemoteRoomPackOption]) {
-        guard !packs.isEmpty else { return }
-        lock.withLock { cachedPacks = packs }
+    static func encode(_ payload: some Encodable, limit: Int = 4_400_000) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let data = try encoder.encode(payload)
+        guard data.count <= limit else { throw RoomMakerError.payloadTooLarge }
+        return data
     }
 
-    // MARK: HTTP helpers
+    static let maxPhotoBytes = 3 * 1024 * 1024
 
-    private func makeRequest(path: String, method: String, token: String) -> URLRequest {
-        let clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
-        var req = URLRequest(url: configuration.apiBase.appendingPathComponent(clean))
-        req.httpMethod = method
-        for (header, value) in configuration.extraHeaders.sorted(by: { $0.key < $1.key }) {
-            req.setValue(value, forHTTPHeaderField: header)
+    static func validatePhoto(_ data: Data) throws {
+        guard data.count <= maxPhotoBytes else { throw RoomMakerError.payloadTooLarge }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) == 1,
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { throw RoomMakerError.photoUnusable("") }
+        try validatePixels(width: width, height: height)
+    }
+
+    static func validatePixels(width: Int, height: Int) throws {
+        guard width > 0, height > 0, width <= 32_000_000 / height else { throw RoomMakerError.payloadTooLarge }
+    }
+
+    private func prepareCheckedPhoto(from photoURL: URL) async throws -> CheckedPhotoPayload {
+        guard photoURL.isFileURL, let handle = try? FileHandle(forReadingFrom: photoURL) else {
+            throw RoomMakerError.photoUnusable("")
         }
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("mac-app", forHTTPHeaderField: "User-Agent")
-        return req
+        defer { try? handle.close() }
+        guard var data = try handle.read(upToCount: Self.maxPhotoBytes + 1) else {
+            throw RoomMakerError.photoUnusable("")
+        }
+        try Self.validatePhoto(data)
+        let mime: String
+        if data.starts(with: [0xFF, 0xD8, 0xFF]) {
+            mime = "image/jpeg"
+        } else if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
+            mime = "image/png"
+        } else if data.starts(with: "RIFF".utf8), data.dropFirst(8).starts(with: "WEBP".utf8) {
+            mime = "image/webp"
+        } else {
+            data = try await RoomPhotoInput.jpeg(from: data)
+            try Self.validatePhoto(data)
+            mime = "image/jpeg"
+        }
+        if try configuration.personDetector.containsPerson(in: data) { throw RoomMakerError.personInPhoto("") }
+        return CheckedPhotoPayload(base64: data.base64EncodedString(), mimeType: mime)
     }
 
-    private func postPreview(payload: PreviewRequestPayload, token: String) async throws -> RemoteRoomPreviewSession {
-        var req = makeRequest(path: "api/rooms/preview", method: "POST", token: token)
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(payload)
-        let (data, http) = try await send(req, token: token)
-        guard (200...299).contains(http.statusCode) else {
-            throw mapHTTPFailure(statusCode: http.statusCode, data: data, token: token)
-        }
-        guard let decoded = try? JSONDecoder().decode(PreviewResponseDTO.self, from: data),
-              !decoded.sessionId.isEmpty else {
-            log("room maker: malformed preview response (HTTP \(http.statusCode))", secrets: [token])
-            throw RoomMakerError.generationFailed("")
+    private func postPreview(_ payload: PreviewRequestPayload) async throws -> RemoteRoomPreviewSession {
+        let route = payload.sessionId != nil ? "preview" : (payload.kind == "edit" ? "refine" : "generate")
+        let decoded: PreviewResponseDTO = try await json(endpoint(route), method: "POST", body: Self.encode(payload),
+                                                         reserving: payload.sessionId == nil)
+        guard !decoded.sessionId.isEmpty, payload.sessionId == nil || decoded.sessionId == payload.sessionId else {
+            throw invalidResponse
         }
         var items: [RemoteRoomPreviewItem] = []
         if let list = decoded.previews {
@@ -1042,17 +782,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
                 aspectRatio: "16:9"
             ))
         }
-        guard let latest = items.last else {
-            log("room maker: preview response contained no decodable preview image", secrets: [token])
-            throw RoomMakerError.generationFailed("")
-        }
+        guard let latest = items.last else { throw invalidResponse }
         let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining
-        if let remaining {
-            recordRooms(remaining, for: token)
-        }
-        if let packs = decoded.packs {
-            recordPacks(packs)
-        }
+        recordRooms(remaining, packs: decoded.packs)
         let used = decoded.previewsUsed ?? items.count
         let maxP = decoded.maxPreviews ?? max(used, 5)
         let remP = decoded.previewsRemaining ?? max(0, maxP - used)
@@ -1070,100 +802,156 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         )
     }
 
-    private func postBuild(payload: BuildRequestPayload, token: String) async throws -> BuildResponseDTO {
-        var req = makeRequest(path: "api/rooms/build", method: "POST", token: token)
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(payload)
-        let (data, http) = try await send(req, token: token)
-        guard (200...299).contains(http.statusCode) else {
-            throw mapHTTPFailure(statusCode: http.statusCode, data: data, token: token)
-        }
-        guard let decoded = try? JSONDecoder().decode(BuildResponseDTO.self, from: data), !decoded.jobId.isEmpty else {
-            log("room maker: malformed build response (HTTP \(http.statusCode))", secrets: [token])
-            throw RoomMakerError.generationFailed("")
-        }
-        return decoded
+    private var invalidResponse: RoomMakerError { .generationFailed("") }
+
+    private func endpoint(_ path: String = "") -> URL {
+        let root = configuration.apiBase.appending(path: "api/rooms", directoryHint: .notDirectory)
+        return path.isEmpty ? root : root.appending(path: path, directoryHint: .notDirectory)
     }
 
-    private func fetchJobStatus(jobId: String, token: String) async throws -> JobStatusResponseDTO {
-        let safeJobId = jobId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? jobId
-        let req = makeRequest(path: "api/rooms/jobs/\(safeJobId)", method: "GET", token: token)
-        let (data, http) = try await send(req, token: token)
-        guard (200...299).contains(http.statusCode) else {
-            throw mapHTTPFailure(statusCode: http.statusCode, data: data, token: token)
-        }
-        guard let decoded = try? JSONDecoder().decode(JobStatusResponseDTO.self, from: data) else {
-            log("room maker: malformed job status response for \(jobId)", secrets: [token])
-            throw RoomMakerError.generationFailed("")
-        }
-        return decoded
+    private func jobURL(_ id: String) -> URL {
+        endpoint("jobs").appending(component: id, directoryHint: .notDirectory)
     }
 
-    private func sendCancel(jobId: String, token: String) async {
-        let safeJobId = jobId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? jobId
-        let req = makeRequest(path: "api/rooms/jobs/\(safeJobId)/cancel", method: "POST", token: token)
-        do {
-            let (data, response) = try await session.data(for: req)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if let decoded = try? JSONDecoder().decode(CancelResponseDTO.self, from: data),
-               let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining {
-                recordRooms(remaining, for: token)
+    private func resolved(_ path: String?, fallback: URL) throws -> URL {
+        guard let path else { return fallback }
+        guard let url = URL(string: path, relativeTo: configuration.apiBase)?.absoluteURL,
+              sameOrigin(url) else { throw invalidResponse }
+        return url
+    }
+
+    private func sameOrigin(_ url: URL) -> Bool {
+        let base = configuration.apiBase
+        let scheme = base.scheme?.lowercased()
+        let port = scheme == "https" ? 443 : 80
+        let host = base.host?.lowercased()
+        return (scheme == "https" || (scheme == "http" && (host == "localhost" || host == "127.0.0.1")))
+            && url.scheme?.lowercased() == scheme && host != nil && url.host?.lowercased() == host
+            && (url.port ?? port) == (base.port ?? port) && url.user == nil && url.password == nil
+            && url.fragment == nil
+    }
+
+    private func authorization(reserving: Bool, replacing rejected: String? = nil) async throws -> String {
+        let state = await configuration.accountState()
+        let remaining = lock.withLock {
+            if owner != state.owner {
+                owner = state.owner
+                cachedRooms = nil
+                cachedPacks = []
             }
-            log("room maker: remote cancel for \(jobId) returned HTTP \(code)", secrets: [token])
-        } catch {
-            log("room maker: remote cancel for \(jobId) failed: \(error.localizedDescription)", secrets: [token])
+            return state.roomsRemaining ?? cachedRooms
         }
+        if state.plan == .anonymousFree && state.signedPlanToken == nil { throw RoomMakerError.signInRequired }
+        guard state.plan.isUnlimited else { throw RoomMakerError.upgradeRequired }
+        if reserving, let remaining, remaining <= 0 { throw RoomMakerError.upgradeRequired }
+        if let provider = configuration.roomToken {
+            do { return try await provider(rejected) }
+            catch AccountAPIError.credentialRevoked { throw RoomMakerError.signInRequired }
+            catch AccountAPIError.offline { throw RoomMakerError.networkUnavailable("") }
+            catch { throw RoomMakerError.serviceUnavailable }
+        }
+        guard let token = state.signedPlanToken, !token.isEmpty else { throw RoomMakerError.signInRequired }
+        return token
     }
 
-    private func send(_ req: URLRequest, token: String) async throws -> (Data, HTTPURLResponse) {
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch let error as URLError where error.code == .cancelled {
-            throw RoomMakerError.cancelled
-        } catch is CancellationError {
-            throw RoomMakerError.cancelled
-        } catch {
-            log("room maker: network error: \(error.localizedDescription)", secrets: [token])
-            throw RoomMakerError.networkUnavailable("")
+    private func recordRooms(_ remaining: Int?, packs: [RemoteRoomPackOption]? = nil) {
+        lock.withLock {
+            if let remaining { cachedRooms = remaining }
+            if let packs, !packs.isEmpty { cachedPacks = packs }
         }
-        guard let http = response as? HTTPURLResponse else {
-            throw RoomMakerError.generationFailed("")
-        }
-        return (data, http)
+        if let remaining { configuration.onRoomsUpdated?(remaining) }
     }
 
-    private func mapHTTPFailure(statusCode: Int, data: Data, token: String) -> RoomMakerError {
+    private func json<T: Decodable>(_ url: URL, method: String = "GET", body: Data? = nil,
+                                    reserving: Bool = false) async throws -> T {
+        let data = try await send(url, method: method, body: body, reserving: reserving)
+        guard let result = try? JSONDecoder().decode(T.self, from: data) else { throw invalidResponse }
+        return result
+    }
+
+    /// Authorize each poll and download independently. A long build can outlive its first token.
+    @discardableResult
+    private func send(_ url: URL, method: String = "GET", body: Data? = nil,
+                      reserving: Bool = false, archive: URL? = nil) async throws -> Data {
+        guard sameOrigin(url) else { throw invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
+        for (header, value) in configuration.extraHeaders { request.setValue(value, forHTTPHeaderField: header) }
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        request.setValue(archive == nil ? "application/json" : "application/zip", forHTTPHeaderField: "Accept")
+        request.setValue("mac-app", forHTTPHeaderField: "User-Agent")
+        var token = try await authorization(reserving: reserving)
+        for attempt in 0...1 {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let data: Data
+            let response: URLResponse
+            do {
+                if let archive {
+                    let (file, reply) = try await session.download(for: request, delegate: RejectRedirects())
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    response = reply
+                    if (reply as? HTTPURLResponse)?.statusCode == 200 {
+                        guard reply.mimeType == "application/zip",
+                              let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                              (1...67_174_400).contains(size) else { throw invalidResponse }
+                        try FileManager.default.moveItem(at: file, to: archive)
+                        return Data()
+                    }
+                    data = try Data(contentsOf: file)
+                } else {
+                    (data, response) = try await session.data(for: request, delegate: RejectRedirects())
+                }
+            } catch let error as RoomMakerError { throw error }
+            catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw RoomMakerError.cancelled }
+                throw RoomMakerError.networkUnavailable("")
+            }
+            guard let http = response as? HTTPURLResponse else { throw invalidResponse }
+            if http.statusCode == 401, attempt == 0, configuration.roomToken != nil {
+                token = try await authorization(reserving: false, replacing: token)
+                continue
+            }
+            guard (200...299).contains(http.statusCode), archive == nil else {
+                throw mapHTTPFailure(http, data: data)
+            }
+            return data
+        }
+        throw RoomMakerError.signInRequired
+    }
+
+    private func mapHTTPFailure(_ response: HTTPURLResponse, data: Data) -> RoomMakerError {
         let payload = try? JSONDecoder().decode(APIErrorPayload.self, from: data)
         let code = payload?.code ?? payload?.error
-        if let remaining = payload?.roomsRemaining ?? payload?.creditsRemaining {
-            recordRooms(remaining, for: token)
-        }
-        if let packs = payload?.packs {
-            recordPacks(packs)
-        }
-        log("room maker: remote HTTP \(statusCode) code=\(code ?? "none")", secrets: [token])
+        let remaining = payload?.roomsRemaining ?? payload?.creditsRemaining
+        recordRooms(remaining ?? (response.statusCode == 402 ? 0 : nil), packs: payload?.packs)
         if code == "preview_cap_reached" {
             return .previewLimitReached(used: payload?.previewsUsed ?? 5, max: payload?.maxPreviews ?? 5)
         }
-        switch statusCode {
-        case 401:
-            return .signInRequired
-        case 402:
-            recordRooms(payload?.roomsRemaining ?? payload?.creditsRemaining ?? 0, for: token)
-            return .upgradeRequired
+        switch response.statusCode {
+        case 401: return .signInRequired
+        case 402: return .upgradeRequired
+        case 403: return code == "invalid_download" ? .expiredTicket : .accessDenied
+        case 404: return .notFound
+        case 409: return .conflict
+        case 410: return .expired
+        case 413: return .roomTooLarge
         case 429:
+            if code == "build_already_in_progress" { return .conflict }
+            let seconds = response.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? payload?.retryAfterSeconds
+            if let seconds, seconds > 0 { return .retryAfter(seconds) }
             return .rateLimited
-        case 400, 409, 422:
-            return Self.mapErrorCode(code: code, message: payload?.message)
-        default:
-            return .generationFailed("")
+        case 499: return .cancelled
+        case 500, 502, 503: return .serviceUnavailable
+        default: return Self.mapErrorCode(code)
         }
     }
 
-    private static func mapErrorCode(code: String?, message: String?) -> RoomMakerError {
+    private static func mapErrorCode(_ code: String?) -> RoomMakerError {
         switch code {
+        case "room_too_large", "storage_full": return .roomTooLarge
+        case "empty_prompt": return .emptyPrompt
+        case "invalid_payload": return .photoUnusable("")
         case "upgrade_required", "paid_plan_required", "no_rooms_remaining", "no_credits_remaining",
              "insufficient_credits", "no_credits", "payment_required":
             return .upgradeRequired
@@ -1175,59 +963,146 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         case "rate_limited", "too_many_requests", "build_already_in_progress":
             return .rateLimited
         default:
-            return RoomMakerError.roomgen(code: code, message: message)
+            return RoomMakerError.roomgen(code: code, message: nil)
         }
     }
 
-    // MARK: Bundle / Pack download & unpack
+    // MARK: Cloud library
 
-    private func downloadAndInstallRoom(status: JobStatusResponseDTO, fallbackId: String, token: String) async throws -> URL {
-        let fm = FileManager.default
-        let staging = fm.temporaryDirectory.appendingPathComponent("littleset-room-unpack-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: staging) }
+    private struct Ticket: Decodable {
+        let roomId: String
+        let bundleUrl: String
+        let expiresAt: Int64
+    }
 
-        let unpackedDir: URL
-        let resolvedRoomId: String
+    private func libraryIDs() async throws -> [String] {
+        struct Library: Decodable { let roomIds: [String] }
+        let library: Library = try await json(endpoint())
+        return library.roomIds
+    }
+
+    private func destination(_ id: String) throws -> URL {
+        guard !id.isEmpty, !id.hasPrefix("."), !id.contains("/"), !id.contains("\\"),
+              !id.contains("\0") else { throw invalidResponse }
+        return configuration.roomsDirectory.appending(component: id, directoryHint: .isDirectory)
+    }
+
+    /// Local-only rooms stay available for Refine. Never infer a deletion from a missing library entry.
+    @discardableResult
+    func syncLibrary() async throws -> [URL] {
+        let started = lock.withLock {
+            guard !syncing, deleting.isEmpty else { return false }
+            syncing = true
+            return true
+        }
+        guard started else { return [] }
+        defer { lock.withLock { syncing = false } }
+        var added: [URL] = []
+        for id in try await libraryIDs() {
+            let folder = try destination(id)
+            if RoomCatalog.owns(folder, under: configuration.roomsDirectory),
+               RoomCatalog.room(at: folder) != nil, RoomCatalog.beautyURL(in: folder) != nil { continue }
+            added.append(try await install(id: id))
+        }
+        return added
+    }
+
+    func deleteRoom(_ room: RoomInfo) async throws {
+        struct Deleted: Decodable { let deleted: Bool }
+        guard room.isUserOwned, let directory = room.directory,
+              RoomCatalog.owns(directory, under: configuration.roomsDirectory) else { throw invalidResponse }
+        let id = directory.lastPathComponent
+        guard lock.withLock({ !syncing && deleting.insert(id).inserted }) else { throw RoomMakerError.conflict }
+        defer { lock.withLock { _ = deleting.remove(id) } }
+        do {
+            let deleted: Deleted = try await json(endpoint().appending(component: id), method: "DELETE")
+            guard deleted.deleted else { throw invalidResponse }
+        } catch RoomMakerError.notFound {
+            // A retry after interrupted local removal is safe.
+        }
+        try RoomCatalog.delete(room, under: configuration.roomsDirectory)
+    }
+
+    private func downloadAndInstallRoom(status: JobStatusResponseDTO) async throws -> URL {
         if let pack = status.roomPack ?? status.result, !pack.files.isEmpty {
-            unpackedDir = try unpackInlinePack(pack, into: staging)
-            resolvedRoomId = pack.roomId
-        } else if let bundleString = status.bundleUrl, let bundleURL = URL(string: bundleString), isAllowedDownloadURL(bundleURL) {
-            let bytes = try await downloadBytes(from: bundleURL, token: token)
-            unpackedDir = try unpackArchive(bytes: bytes, into: staging)
-            resolvedRoomId = status.roomId ?? fallbackId
-        } else if let files = status.files, !files.isEmpty {
-            unpackedDir = try await downloadFiles(files, into: staging, token: token)
-            resolvedRoomId = status.roomId ?? fallbackId
+            guard pack.checkRoomPassed != false else { throw invalidResponse }
+            return try await install(id: pack.roomId, pack: pack)
+        }
+        guard let id = status.roomId else { throw invalidResponse }
+        return try await install(id: id, bundle: status.bundleUrl, expires: status.expiresAt, files: status.files)
+    }
+
+    private func install(id: String, bundle: String? = nil, expires: Int64? = nil,
+                         pack: InlineRoomPackDTO? = nil, files: [String: String]? = nil) async throws -> URL {
+        let fm = FileManager.default
+        let destination = try destination(id)
+        let root = configuration.roomsDirectory
+        let staging = root.appending(component: ".install-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: staging) }
+        let folder: URL
+        if let pack {
+            folder = try unpackInlinePack(pack, into: staging)
+        } else if bundle == nil, let files, !files.isEmpty {
+            folder = try await downloadFiles(files, into: staging)
         } else {
-            log("room maker: completed job missing roomPack, bundleUrl, and files", secrets: [token])
-            throw RoomMakerError.generationFailed("")
+            let archive = staging.appending(path: "room.zip")
+            try await download(id: id, bundle: bundle, expires: expires, to: archive)
+            folder = try RoomArchive.unpack(archive, into: staging)
         }
+        try Task.checkCancellation()
+        guard RoomCatalog.room(at: folder) != nil, let beauty = RoomCatalog.beautyURL(in: folder),
+              let source = CGImageSourceCreateWithURL(beauty as CFURL, nil),
+              CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 480,
+              ] as CFDictionary) != nil else { throw invalidResponse }
+        // Staging and destination share a volume. Never overwrite an existing personal room.
+        if fm.fileExists(atPath: destination.path) {
+            guard RoomCatalog.owns(destination, under: root), RoomCatalog.room(at: destination) != nil,
+                  RoomCatalog.beautyURL(in: destination) != nil else { throw RoomMakerError.conflict }
+        } else {
+            try fm.moveItem(at: folder, to: destination)
+        }
+        return destination
+    }
 
-        guard Self.containsNoSymlinks(in: unpackedDir), RoomCatalog.room(at: unpackedDir) != nil else {
-            log("room maker: downloaded room failed safety or completeness check", secrets: [token])
-            throw RoomMakerError.generationFailed("")
+    private func download(id: String, bundle: String?, expires: Int64?, to file: URL) async throws {
+        var current = bundle
+        var deadline = expires
+        for attempt in 0...1 {
+            if current == nil || Self.expired(deadline) {
+                let ticket: Ticket = try await json(endpoint().appending(component: id).appending(path: "download"))
+                guard ticket.roomId == id else { throw invalidResponse }
+                current = ticket.bundleUrl
+                deadline = ticket.expiresAt
+            }
+            guard let currentURL = current, let url = URL(string: currentURL), sameOrigin(url) else {
+                throw invalidResponse
+            }
+            do {
+                guard !Self.expired(deadline) else { throw RoomMakerError.expiredTicket }
+                try await send(url, archive: file)
+                return
+            } catch RoomMakerError.expiredTicket where attempt == 0 {
+                current = nil
+            }
         }
+        throw RoomMakerError.expiredTicket
+    }
 
-        try fm.createDirectory(at: configuration.roomsDirectory, withIntermediateDirectories: true)
-        let baseName = Self.sanitizedRoomFolderName(resolvedRoomId)
-        let dest = Self.uniqueDestination(baseName: baseName, in: configuration.roomsDirectory)
-        try fm.moveItem(at: unpackedDir, to: dest)
-        guard RoomCatalog.owns(dest, under: configuration.roomsDirectory), RoomCatalog.room(at: dest) != nil else {
-            try? fm.removeItem(at: dest)
-            throw RoomMakerError.generationFailed("")
-        }
-        return dest
+    private static func expired(_ milliseconds: Int64?) -> Bool {
+        guard let milliseconds else { return false }
+        return Double(milliseconds) <= Date().timeIntervalSince1970 * 1000
     }
 
     private func unpackInlinePack(_ pack: InlineRoomPackDTO, into staging: URL) throws -> URL {
         let fm = FileManager.default
         let dir = staging.appendingPathComponent("room", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let rootPath = dir.standardizedFileURL.resolvingSymlinksInPath().path
 
         for (relPath, entry) in pack.files.sorted(by: { $0.key < $1.key }) {
-            guard let target = Self.safeRelativeDestination(relPath, under: dir, resolvedRootPath: rootPath),
+            guard let target = RoomArchive.safeDestination(relPath, under: dir),
                   let bytes = Data(base64Encoded: entry.base64) else {
                 throw RoomMakerError.generationFailed("")
             }
@@ -1237,147 +1112,19 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         return dir
     }
 
-    private static func safeRelativeDestination(_ relPath: String, under root: URL, resolvedRootPath: String) -> URL? {
-        guard !relPath.isEmpty, !relPath.hasPrefix("/"), !relPath.contains("\\") else { return nil }
-        let parts = relPath.split(separator: "/", omittingEmptySubsequences: false)
-        guard !parts.isEmpty else { return nil }
-        for part in parts {
-            if part.isEmpty || part == "." || part == ".." { return nil }
-        }
-        var target = root
-        for part in parts {
-            target = target.appendingPathComponent(String(part))
-        }
-        let resolvedTarget = target.standardizedFileURL.path
-        guard resolvedTarget.hasPrefix(resolvedRootPath + "/") else { return nil }
-        return target
-    }
-
-    private func isAllowedDownloadURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        if scheme == "https" { return true }
-        return scheme == "http" && configuration.apiBase.scheme?.lowercased() == "http"
-    }
-
-    private func downloadBytes(from url: URL, token: String) async throws -> Data {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.setValue("mac-app", forHTTPHeaderField: "User-Agent")
-        // Never send the user's signed plan token or extra API headers to third-party storage hosts.
-        if url.host == configuration.apiBase.host && url.scheme == configuration.apiBase.scheme {
-            for (header, value) in configuration.extraHeaders.sorted(by: { $0.key < $1.key }) {
-                req.setValue(value, forHTTPHeaderField: header)
-            }
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        let (data, http) = try await send(req, token: token)
-        guard (200...299).contains(http.statusCode), !data.isEmpty else {
-            throw mapHTTPFailure(statusCode: http.statusCode, data: data, token: token)
-        }
-        return data
-    }
-
-    private func downloadFiles(_ files: [String: String], into staging: URL, token: String) async throws -> URL {
+    private func downloadFiles(_ files: [String: String], into staging: URL) async throws -> URL {
         let fm = FileManager.default
         let dir = staging.appendingPathComponent("room", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let rootPath = dir.standardizedFileURL.resolvingSymlinksInPath().path
         for (name, urlString) in files.sorted(by: { $0.key < $1.key }) {
-            guard let target = Self.safeRelativeDestination(name, under: dir, resolvedRootPath: rootPath),
-                  let url = URL(string: urlString), isAllowedDownloadURL(url) else {
+            guard let target = RoomArchive.safeDestination(name, under: dir),
+                  let url = URL(string: urlString), sameOrigin(url) else {
                 throw RoomMakerError.generationFailed("")
             }
-            let bytes = try await downloadBytes(from: url, token: token)
+            let bytes = try await send(url)
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try bytes.write(to: target, options: .atomic)
         }
         return dir
-    }
-
-    private func unpackArchive(bytes: Data, into staging: URL) throws -> URL {
-        let fm = FileManager.default
-        let extractDir = staging.appendingPathComponent("extracted", isDirectory: true)
-        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
-
-        let process = Process()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-
-        if bytes.count >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04 {
-            let archive = staging.appendingPathComponent("bundle.zip")
-            try bytes.write(to: archive, options: .atomic)
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-            process.arguments = ["-xk", archive.path, extractDir.path]
-        } else if bytes.count >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
-            let archive = staging.appendingPathComponent("bundle.tar.gz")
-            try bytes.write(to: archive, options: .atomic)
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            process.arguments = ["-xzf", archive.path, "-C", extractDir.path]
-        } else {
-            throw RoomMakerError.generationFailed("")
-        }
-
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw RoomMakerError.generationFailed("")
-        }
-
-        if fm.fileExists(atPath: extractDir.appendingPathComponent("set.json").path) {
-            return extractDir
-        }
-        let children = (try? fm.contentsOfDirectory(at: extractDir, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
-        let dirs = children.filter {
-            $0.lastPathComponent != "__MACOSX" && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-        }
-        guard dirs.count == 1 else {
-            throw RoomMakerError.generationFailed("")
-        }
-        return dirs[0]
-    }
-
-    private static func containsNoSymlinks(in root: URL) -> Bool {
-        let fm = FileManager.default
-        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath().path
-        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey], options: []) else {
-            return false
-        }
-        for case let item as URL in enumerator {
-            guard let values = try? item.resourceValues(forKeys: [.isSymbolicLinkKey]),
-                  values.isSymbolicLink != true else {
-                return false
-            }
-            let resolvedItem = item.standardizedFileURL.resolvingSymlinksInPath().path
-            guard resolvedItem == resolvedRoot || resolvedItem.hasPrefix(resolvedRoot + "/") else {
-                return false
-            }
-        }
-        return true
-    }
-
-    static func sanitizedRoomFolderName(_ raw: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
-        let collapsed = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
-        if collapsed.isEmpty || collapsed == "." || collapsed == ".." {
-            return "room-\(UUID().uuidString.prefix(8).lowercased())"
-        }
-        return String(collapsed.prefix(64))
-    }
-
-    private static func uniqueDestination(baseName: String, in directory: URL) -> URL {
-        let fm = FileManager.default
-        let first = directory.appendingPathComponent(baseName, isDirectory: true)
-        if !fm.fileExists(atPath: first.path) { return first }
-        for index in 2...999 {
-            let candidate = directory.appendingPathComponent("\(baseName)-\(index)", isDirectory: true)
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
-        }
-        return directory.appendingPathComponent("\(baseName)-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
-    }
-
-    private func log(_ line: String, secrets: [String]) {
-        let allSecrets = secrets + Array(configuration.extraHeaders.values)
-        RoomMakerLog.write(SecretScrubber.scrub(line, secrets: allSecrets))
     }
 }

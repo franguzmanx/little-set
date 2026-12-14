@@ -111,4 +111,56 @@ struct WebAPITests {
         }
         StubSite.failWith = nil
     }
+
+    @MainActor @Test("A room refresh rotates the device credential before 900 seconds and reuses a concurrent refresh")
+    func roomRotation() async throws {
+        let signer = Signer()
+        let store = InMemoryStore()
+        let clock = Box(t0)
+        let old = signer.token(issuedAt: t0.addingTimeInterval(-839))
+        try store.write(Data(old.utf8), for: "entitlement")
+        try store.write(Data("device-one".utf8), for: "device_credential")
+        let account = AccountService(config: testConfig(signer), api: api(), store: store,
+                                     browser: FakeBrowser(.cancel), clock: { clock.current })
+        let fresh = signer.token(issuedAt: t0)
+        reply(200, #"{"device_credential":"device-two","entitlement":"\#(fresh)"}"#)
+        let first = try await account.roomToken()
+        #expect(first == old)
+        #expect(StubSite.seen.isEmpty)
+        clock.current = t0.addingTimeInterval(1)
+        async let a = account.roomToken()
+        async let b = account.roomToken()
+        let results = try await [a, b]
+        #expect(results == [fresh, fresh])
+        #expect(StubSite.seen.count == 1)
+        #expect(StubSite.seen.first?.headers["Authorization"] == "Bearer device-one")
+        #expect(try store.read("device_credential") == Data("device-two".utf8))
+        reply(503, #"{"error":"unavailable"}"#)
+        do {
+            _ = try await account.roomToken(replacing: fresh)
+            Issue.record("Unavailable renewal must fail this request")
+        } catch { #expect(error as? AccountAPIError == .unavailable) }
+        #expect(StubSite.seen.first?.headers["Authorization"] == "Bearer device-two")
+        #expect(account.signedPlanToken == fresh)
+        #expect(account.isSignedIn && account.mayUseCallCamera)
+        reply(401, #"{"error":"credential_invalid"}"#)
+        _ = try? await account.roomToken(replacing: fresh)
+        #expect(!account.isSignedIn)
+        #expect(try store.read("device_credential") == nil)
+    }
+
+    @MainActor @Test("An unknown key ID cannot authorize rooms even with a matching signature")
+    func roomKeyID() async throws {
+        let signer = Signer()
+        let store = InMemoryStore()
+        try store.write(Data(signer.token(kid: "different").utf8), for: "entitlement")
+        try store.write(Data("device".utf8), for: "device_credential")
+        let account = AccountService(config: testConfig(signer), api: api(), store: store,
+                                     browser: FakeBrowser(.cancel), clock: { t0 })
+        do {
+            _ = try await account.roomToken()
+            Issue.record("Unexpected room authorization")
+        } catch { #expect(error as? TokenError == .unknownKey) }
+        #expect(account.isSignedIn)
+    }
 }

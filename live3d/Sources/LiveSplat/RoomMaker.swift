@@ -41,6 +41,8 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
     case photoUnusable(String)
     case upgradeRequired, signInRequired, rateLimited
     case previewLimitReached(used: Int, max: Int)
+    case payloadTooLarge, roomTooLarge, accessDenied, expiredTicket, notFound, conflict, expired, jobExpired
+    case retryAfter(Int), serviceUnavailable
 
     var chargesCredit: Bool { false }
     var errorDescription: String? {
@@ -58,6 +60,14 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .upgradeRequired: return L10n.t("maker.upgrade")
         case .signInRequired: return L10n.t("maker.signIn")
         case .rateLimited: return L10n.t("maker.rateLimit")
+        case .serviceUnavailable: return L10n.t("maker.serviceUnavailable")
+        case .retryAfter(let seconds): return L10n.f("maker.retryAfter", seconds)
+        case .payloadTooLarge: return L10n.t("maker.photoLimit")
+        case .roomTooLarge: return L10n.t("maker.roomLimit")
+        case .accessDenied: return L10n.t("maker.accessDenied")
+        case .expiredTicket, .notFound, .expired: return L10n.t("maker.expired")
+        case .conflict: return L10n.t("maker.conflict")
+        case .jobExpired: return L10n.t("maker.jobExpired")
         case .previewLimitReached(let used, let max): return L10n.f("maker.previewLimit", used, max)
         }
     }
@@ -736,7 +746,7 @@ final class RoomCameraPhoto: @unchecked Sendable {
 // MARK: Notices
 
 /// What the window says after room making stops, or after a rename or delete fails: a short title, one line that says what to do,
-/// and the buttons that do it. A failed creation always says that nothing was charged.
+/// and the buttons that do it.
 struct CreationNotice: Equatable {
     enum Action: String, Equatable { case retry, editDescription, choosePhoto, openLog, upgrade, signIn, dismiss }
     enum Cause: String, Equatable { case connection, person, photo, wording, tooLong, empty, generator, noCredits, upgrade, signIn, rateLimit, previewLimit, comingSoon, other }
@@ -764,6 +774,12 @@ struct CreationNotice: Equatable {
         }
         switch reason {
         case .cancelled: return nil
+        case .serviceUnavailable:
+            return CreationNotice(cause: .connection, title: reason.localizedDescription,
+                                  detail: L10n.t("maker.checkBalance"), actions: [.dismiss])
+        case .retryAfter, .payloadTooLarge, .roomTooLarge, .accessDenied, .expiredTicket, .notFound,
+             .conflict, .expired, .jobExpired:
+            return CreationNotice(text: reason.localizedDescription)
         case .networkUnavailable: return make(.connection, "connection", L10n.t("maker.network"), [.retry])
         case .personInPhoto: return make(.person, "person", L10n.t("maker.person"), [.choosePhoto])
         case .photoUnusable: return make(.photo, "photo", L10n.t("maker.photoBad"), [.choosePhoto])

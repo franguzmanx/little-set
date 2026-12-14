@@ -45,11 +45,13 @@ let defaultRoomMaker: any RoomMaker = {
                 return RemoteRoomAccountState(
                     plan: account.plan,
                     signedPlanToken: account.signedPlanToken,
-                    roomsRemaining: nil
+                    owner: account.claims?.sub
                 )
             }
-        }
+        },
+        roomToken: { rejected in try await AppAccount.shared.roomToken(replacing: rejected) }
     )
+    if isOfficialBuild { return RemoteRoomMaker(configuration: remote) }
     return RoomMakerFactory.makeDefault(environment: env, remote: remote)
 }()
 let userRooms = (defaultRoomMaker as? LocalScriptRoomMaker)?.configuration.output ?? RoomCatalog.userRoomsURL

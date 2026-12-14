@@ -72,7 +72,7 @@ public struct EntitlementVerifier: Sendable {
 
     /// Checks the signature, issuer, audience and version. It does NOT check expiry:
     /// expiry and grace belong to `PlanResolver`, so one clock rule lives in one place.
-    public func verify(_ jwt: String) throws -> EntitlementClaims {
+    public func verify(_ jwt: String, requireKnownKey: Bool = false) throws -> EntitlementClaims {
         let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3,
               let headerData = Base64URL.decode(String(parts[0])),
@@ -84,6 +84,7 @@ public struct EntitlementVerifier: Sendable {
         // Only EdDSA. "none" and HMAC algorithms are refused before any key lookup.
         guard header.alg == "EdDSA" else { throw TokenError.unsupportedAlgorithm }
         let (candidates, named) = keyRing.candidates(for: header.kid)
+        if requireKnownKey && !named { throw TokenError.unknownKey }
         let signedBytes = Data("\(parts[0]).\(parts[1])".utf8)
         guard candidates.contains(where: { $0.isValidSignature(signature, for: signedBytes) }) else {
             throw named ? TokenError.badSignature : TokenError.unknownKey

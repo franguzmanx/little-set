@@ -132,8 +132,9 @@ extension Engine: RoomSwitching {}
     struct RoomDraft {
         var prompt = ""
         var photo: RoomPhotoInput?
+        var improved = false
     }
-    static let roomPhotoTypes: [UTType] = [.png, .jpeg, .heic]
+    static let roomPhotoTypes: [UTType] = [.png, .jpeg, .heic, .webP]
     var composer: Composer?
     var draft = RoomDraft()
     @ObservationIgnored private var draftMode: Composer?
@@ -162,7 +163,18 @@ extension Engine: RoomSwitching {}
         var selectedPreview: RemoteRoomPreviewItem? {
             previews.first(where: { $0.previewId == selectedPreviewId }) ?? previews.last
         }
-        var canReroll: Bool { previewsUsed < maxPreviews }
+        var canEdit: Bool { previewsUsed < maxPreviews }
+        var canReroll: Bool { maxPreviews - previewsUsed >= (kind == "photo_improved" ? 3 : 1) }
+
+        mutating func append(_ session: RemoteRoomPreviewSession) {
+            for item in session.previews where !previews.contains(where: { $0.previewId == item.previewId }) {
+                previews.append(item)
+            }
+            selectedPreviewId = session.latestPreview.previewId
+            previewsUsed = session.previewsUsed
+            maxPreviews = session.maxPreviews
+            roomsRemaining = session.roomsRemaining ?? roomsRemaining
+        }
     }
     enum RoomsFilter: String, Equatable { case included, yours }
     var roomsFilter: RoomsFilter = .included {
@@ -182,6 +194,7 @@ extension Engine: RoomSwitching {}
     var remotePreviewBusy = false
     var remotePreviewEditPrompt = ""
     var showBuyRooms = false
+    var checkoutBusy = false
     var displayedRoomsRemaining: Int { remoteRoomsRemaining ?? credits.previewRoomCreditsRemaining }
     var displayedRemotePacks: [RemoteRoomPackOption] {
         if !remotePacks.isEmpty { return remotePacks }
@@ -378,19 +391,19 @@ extension Engine: RoomSwitching {}
         withAnimation(CreationLayout.panelSpring) { showBuyRooms = false }
     }
 
-    @MainActor func buyRoomPack(_ packId: String?) {
-        guard !readOnly else { return }
+    @MainActor func buyRoomPack(_ packId: String) async throws {
+        guard !readOnly, !checkoutBusy else { throw RoomMakerError.conflict }
+        checkoutBusy = true
+        defer { checkoutBusy = false }
+        let url: URL
         if let remote = maker as? RemoteRoomMaker {
-            var comps = URLComponents(url: remote.configuration.apiBase.appendingPathComponent("account"), resolvingAgainstBaseURL: false)
-            if let packId, !packId.isEmpty {
-                comps?.queryItems = [URLQueryItem(name: "pack", value: packId)]
-            }
-            if let url = comps?.url {
-                NSWorkspace.shared.open(url)
-                return
-            }
+            url = try await remote.checkout(packId: packId)
+        } else if let page = AppAccount.shared.accountPageURL {
+            url = page
+        } else {
+            throw RoomMakerError.signInRequired
         }
-        if let url = AppAccount.shared.accountPageURL { NSWorkspace.shared.open(url) }
+        guard NSWorkspace.shared.open(url) else { throw RoomMakerError.networkUnavailable("") }
     }
 
     /// Close the composer. What was written stays in the draft for the next time.
@@ -408,9 +421,7 @@ extension Engine: RoomSwitching {}
         creationNotice = nil
         creationStatus = .idle
         syncRemoteRoomsRemaining()
-        if !readOnly, maker is RemoteRoomMaker {
-            Task { @MainActor [weak self] in await self?.refreshRemoteBalance() }
-        }
+        refreshBalanceAfterChange()
         withAnimation(CreationLayout.panelSpring) {
             composer = mode
         }
@@ -437,9 +448,12 @@ extension Engine: RoomSwitching {}
             chooseRoomPhoto()
         case .upgrade:
             creationNotice = nil
-            openBuyRooms()
+            if maker is RemoteRoomMaker && !AppAccount.shared.mayUseCallCamera {
+                dismissComposer()
+                SettingsWindow.show(model: self, account: true)
+            } else { openBuyRooms() }
         case .signIn:
-            creationNotice = nil
+            dismissComposer()
             guard !readOnly else { return }
             SettingsWindow.show(model: self, account: true)
         }
@@ -485,7 +499,12 @@ extension Engine: RoomSwitching {}
                     guard let captured = job.tempPhoto else { throw RoomMakerError.generationFailed("") }
                     let bytes: Data
                     if case .image(let data) = photo {
-                        bytes = try await RoomPhotoInput.jpeg(from: data)
+                        if maker is RemoteRoomMaker {
+                            try RemoteRoomMaker.validatePhoto(data)
+                            bytes = data
+                        } else {
+                            bytes = try await RoomPhotoInput.jpeg(from: data)
+                        }
                     } else {
                         for second in (1...3).reversed() {
                             creationStatus = .countdown(second)
@@ -524,7 +543,7 @@ extension Engine: RoomSwitching {}
                             session = try await remote.createPreview(
                                 photoURL: input,
                                 hint: prompt.isEmpty ? nil : prompt,
-                                improved: false
+                                improved: draft.improved
                             )
                         } else {
                             session = try await remote.createPreview(prompt: prompt)
@@ -614,20 +633,23 @@ extension Engine: RoomSwitching {}
         return true
     }
 
-    /// The Cancel button of the wait card and of the versions picker. The local generator stops at once and the reserved creation
-    /// comes back; a versions session (it holds a cleaned copy of the photo) is deleted. A gateway call that was already sent may
-    /// still be billed to Little Set; the owner is never charged.
+    /// Close local progress immediately. The server reports the final balance after cancellation.
     func cancelRoomCreation() {
         guard let job = credits.pending else { closeVariants(); remotePreview = nil; return }
-        let choosing = variantPicker?.finished == true
-        RoomMakerLog.write(String(format: "room maker: owner pressed Cancel %@after %.1f s; reservation returned",
-                                  choosing ? "on the versions without choosing " : "", Date().timeIntervalSince(job.startedAt)))
-        creationTask?.cancel()
+        RoomMakerLog.write("room maker: owner pressed Cancel")
+        let pending = creationTask
+        pending?.cancel()
         maker.cancelCurrentJob()
         credits.finish(job.id, charge: false)
         syncRemoteRoomsRemaining()
         creationTask = nil
-        refreshBalanceAfterChange()
+        if let remote = maker as? RemoteRoomMaker {
+            Task { @MainActor in
+                await pending?.value
+                await remote.waitForCancellation()
+                await refreshRemoteRooms()
+            }
+        }
         creationStatus = .idle
         remotePreview = nil
         closeVariants()
@@ -651,56 +673,30 @@ extension Engine: RoomSwitching {}
         Task { @MainActor [weak self] in await self?.refreshRemoteBalance() }
     }
 
-    @MainActor func refreshRemoteBalance() async {
-        guard !readOnly else { return }
-        guard let remote = maker as? RemoteRoomMaker else { return }
-        if let balance = try? await remote.fetchBalance() {
-            remoteRoomsRemaining = balance.roomsRemaining
-            if !balance.packs.isEmpty { remotePacks = balance.packs }
+    @MainActor func refreshRemoteRooms() async {
+        guard !readOnly, !UIShot.active, let remote = maker as? RemoteRoomMaker else { return }
+        guard await refreshRemoteBalance() else { return }
+        do {
+            if try await !remote.syncLibrary().isEmpty { reloadRooms() }
+        } catch {
+            // Earlier downloads may have completed before a ticket failed or the budget ran out.
+            reloadRooms()
         }
     }
 
-    @MainActor func requestRemotePreview(prompt: String, photo: RoomPhotoInput? = nil, improved: Bool = false) async {
-        guard let remote = maker as? RemoteRoomMaker else { return }
-        creationNotice = nil
-        remotePreviewBusy = true
-        defer { remotePreviewBusy = false }
-        do {
-            let session: RemoteRoomPreviewSession
-            let sourceURL: URL?
-            if case .edit(let room) = composer, let dir = room.directory {
-                sourceURL = dir
-                session = try await remote.createEditPreview(sourceRoomURL: dir, prompt: prompt)
-            } else if case .file(let photoURL) = photo {
-                sourceURL = nil
-                session = try await remote.createPreview(
-                    photoURL: photoURL,
-                    hint: prompt.isEmpty ? nil : prompt,
-                    improved: improved
-                )
-            } else {
-                sourceURL = nil
-                session = try await remote.createPreview(prompt: prompt)
-            }
-            let remaining = session.roomsRemaining ?? remoteRoomsRemaining ?? displayedRoomsRemaining
-            remotePreviewEditPrompt = ""
-            remotePreview = RemotePreviewUIState(
-                sessionId: session.sessionId,
-                previews: session.previews,
-                selectedPreviewId: session.latestPreview.previewId,
-                previewsUsed: session.previewsUsed,
-                maxPreviews: session.maxPreviews,
-                roomsRemaining: remaining,
-                kind: session.kind,
-                sourceRoomURL: sourceURL
-            )
-            if let left = session.roomsRemaining { remoteRoomsRemaining = left }
-            syncRemoteRoomsRemaining()
-            withAnimation(CreationLayout.panelSpring) { composer = nil }
-        } catch {
-            syncRemoteRoomsRemaining()
-            reportCreationError(error)
+    @discardableResult
+    @MainActor func refreshRemoteBalance() async -> Bool {
+        guard !readOnly, !UIShot.active, let remote = maker as? RemoteRoomMaker else { return false }
+        if let balance = try? await remote.fetchBalance() {
+            remoteRoomsRemaining = balance.roomsRemaining
+            if !balance.packs.isEmpty { remotePacks = balance.packs }
+            return true
         }
+        if !(await remote.configuration.accountState()).plan.isUnlimited {
+            remoteRoomsRemaining = nil
+            remotePacks = []
+        }
+        return false
     }
 
     @MainActor func rerollRemotePreview(prompt: String? = nil) async {
@@ -710,17 +706,9 @@ extension Engine: RoomSwitching {}
         defer { remotePreviewBusy = false }
         do {
             let session = try await remote.rerollPreview(sessionId: active.sessionId, prompt: prompt)
-            let remaining = session.roomsRemaining ?? active.roomsRemaining
-            remotePreview = RemotePreviewUIState(
-                sessionId: session.sessionId,
-                previews: session.previews,
-                selectedPreviewId: session.latestPreview.previewId,
-                previewsUsed: session.previewsUsed,
-                maxPreviews: session.maxPreviews,
-                roomsRemaining: remaining,
-                kind: session.kind,
-                sourceRoomURL: active.sourceRoomURL
-            )
+            guard remotePreview?.sessionId == active.sessionId else { return }
+            remotePreview?.append(session)
+            remotePreviewEditPrompt = ""
             if let left = session.roomsRemaining { remoteRoomsRemaining = left }
             syncRemoteRoomsRemaining()
         } catch {
@@ -740,18 +728,9 @@ extension Engine: RoomSwitching {}
                 basePreviewId: active.selectedPreviewId,
                 editPrompt: instruction
             )
-            let remaining = session.roomsRemaining ?? active.roomsRemaining
+            guard remotePreview?.sessionId == active.sessionId else { return }
+            remotePreview?.append(session)
             remotePreviewEditPrompt = ""
-            remotePreview = RemotePreviewUIState(
-                sessionId: session.sessionId,
-                previews: session.previews,
-                selectedPreviewId: session.latestPreview.previewId,
-                previewsUsed: session.previewsUsed,
-                maxPreviews: session.maxPreviews,
-                roomsRemaining: remaining,
-                kind: session.kind,
-                sourceRoomURL: active.sourceRoomURL
-            )
             if let left = session.roomsRemaining { remoteRoomsRemaining = left }
             syncRemoteRoomsRemaining()
         } catch {
@@ -797,6 +776,7 @@ extension Engine: RoomSwitching {}
                 credits.finish(job.id, charge: false)
                 syncRemoteRoomsRemaining()
                 creationStatus = .idle
+                if error as? RoomMakerError == .jobExpired { reloadRooms() }
                 reportCreationError(error)
             }
             creationTask = nil
@@ -935,9 +915,19 @@ extension Engine: RoomSwitching {}
 
     private func reportCreationError(_ error: Error) {
         guard let notice = CreationNotice.failure(error) else { return }
-        // roomgen's own failures are logged in detail by the maker; this line also covers what fails before it runs.
-        RoomMakerLog.write("room maker: notice \(notice.cause.rawValue) shown for \(SecretScrubber.scrub(String(describing: error)))")
-        creationNotice = notice
+        RoomMakerLog.write("room maker: notice \(notice.cause.rawValue)")
+        if maker is RemoteRoomMaker, notice.cause == .connection || notice.cause == .generator {
+            creationNotice = CreationNotice(cause: notice.cause, title: notice.title,
+                                            detail: L10n.t("maker.checkBalance"), actions: [.dismiss])
+        } else {
+            creationNotice = notice
+        }
+        if let reason = error as? RoomMakerError {
+            switch reason {
+            case .rateLimited, .retryAfter, .signInRequired, .upgradeRequired, .serviceUnavailable: return
+            default: break
+            }
+        }
         refreshBalanceAfterChange()
     }
 
@@ -950,6 +940,17 @@ extension Engine: RoomSwitching {}
         guard room.isUserOwned, let directory = room.directory, RoomCatalog.owns(directory, under: ownedRoot),
               !loadingRoom, credits.pending == nil else { creationNotice = CreationNotice(text: L10n.t("maker.deleteFailed")); return }
         let remove = {
+            if let remote = self.maker as? RemoteRoomMaker {
+                Task { @MainActor in
+                    do {
+                        try await remote.deleteRoom(room)
+                        self.reloadRooms()
+                    } catch {
+                        self.creationNotice = CreationNotice(text: L10n.t("maker.deleteFailed"))
+                    }
+                }
+                return
+            }
             do { try RoomCatalog.delete(room, under: self.ownedRoot); self.reloadRooms() }
             catch { self.creationNotice = CreationNotice(text: L10n.t("maker.deleteFailed")) }
         }
@@ -1361,7 +1362,7 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
             model?.refresh()
             Task { @MainActor in
                 await AppAccount.shared.refreshIfWaitingForPurchase()
-                if AppAccount.shared.mayUseCallCamera { await model?.refreshRemoteBalance() }
+                if AppAccount.shared.mayUseCallCamera { await model?.refreshRemoteRooms() }
             }
         }
     }

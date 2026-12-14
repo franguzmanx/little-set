@@ -116,6 +116,12 @@ struct Viewer<Picture: View>: View {
                 }
             }
         }
+        .task(id: AppAccount.shared.claims?.sub) {
+            guard !UIShot.active else { return }
+            model.remoteRoomsRemaining = nil
+            model.remotePacks = []
+            if AppAccount.shared.mayUseCallCamera { await model.refreshRemoteRooms() }
+        }
         .onChange(of: model.ui.stripOpen) { _, expanded in model.resizeViewer(expanded: expanded) }
         .sheet(isPresented: $model.showsCallsSheet) { CallsSheet() }
         .sheet(isPresented: Binding(get: { model.composer != nil || model.remotePreview != nil || model.showBuyRooms ||
@@ -134,6 +140,8 @@ struct Viewer<Picture: View>: View {
                presenting: model.deleteTarget) { room in
             Button(L10n.t("maker.cancel"), role: .cancel) {}
             Button(L10n.t("maker.remove"), role: .destructive) { model.confirmDelete(room) }
+        } message: { _ in
+            if model.maker is RemoteRoomMaker { Text(L10n.t("maker.deleteBoth")) }
         }
     }
 
@@ -250,8 +258,14 @@ struct RoomShelf: View {
                 Spacer(minLength: 0)
                 if model.roomsFilter == .yours {
                     Menu(model.balanceLabel) {
-                        Button(L10n.t("ui.buyMore")) { model.openBuyRooms() }
-                    }.fixedSize().task { await model.refreshRemoteBalance() }
+                        if model.maker is RemoteRoomMaker && !AppAccount.shared.mayUseCallCamera {
+                            Button(L10n.t(AppAccount.shared.isSignedIn ? "account.buy" : "account.sign_in")) {
+                                SettingsWindow.show(model: model, account: true)
+                            }
+                        } else {
+                            Button(L10n.t("ui.buyMore")) { model.openBuyRooms() }
+                        }
+                    }.fixedSize().task { await model.refreshRemoteRooms() }
                 }
                 Button(L10n.t("ui.newRoom"), systemImage: "plus") { model.openComposer(.create) }
                     .disabled(!model.canCreate)

@@ -29,6 +29,15 @@ public protocol AccountAPI: Sendable {
     func renew(credential: String) async throws -> TokenGrant
 }
 
+/// A redirect must never carry a device credential, room ticket or request body elsewhere.
+public final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+    public func urlSession(_ session: URLSession, task: URLSessionTask,
+                           willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                           completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 public struct WebAccountAPI: AccountAPI {
     let baseURL: URL
     let session: URLSession
@@ -44,6 +53,7 @@ public struct WebAccountAPI: AccountAPI {
         cfg.waitsForConnectivity = false
         cfg.httpCookieStorage = nil
         cfg.urlCache = nil
+        cfg.urlCredentialStorage = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg)
     }
@@ -79,7 +89,7 @@ public struct WebAccountAPI: AccountAPI {
 
     private func send(_ req: URLRequest) async throws -> TokenGrant {
         let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: req) } catch { throw AccountAPIError.offline }
+        do { (data, response) = try await session.data(for: req, delegate: RejectRedirects()) } catch { throw AccountAPIError.offline }
         guard let http = response as? HTTPURLResponse else { throw AccountAPIError.malformedResponse }
         switch http.statusCode {
         case 200:

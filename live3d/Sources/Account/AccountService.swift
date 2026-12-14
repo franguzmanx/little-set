@@ -45,6 +45,7 @@ public final class AccountService {
     private let store: any SecretStore
     private let browser: any AuthorizationBrowser
     private let clock: @Sendable () -> Date
+    @ObservationIgnored private var pendingRenewal: Task<Bool, Never>?
     @ObservationIgnored private var renewalTask: Task<Void, Never>?
     @ObservationIgnored private var lastActiveRefresh: Date?
     /// The app becoming active asks the website at most this often.
@@ -131,19 +132,51 @@ public final class AccountService {
         await renew(reportErrors: false)
     }
 
-    private func renew(reportErrors: Bool) async {
-        guard !isWorking, let api, let verifier else { return }
-        guard let credData = (try? store.read(Key.credential)) ?? nil, let credential = String(data: credData, encoding: .utf8) else { return }
+    /// Room requests need a fresh server entitlement even for a permanent camera purchase.
+    public func roomToken(replacing rejected: String? = nil) async throws -> String {
+        guard isSignedIn else { throw AccountAPIError.credentialRevoked }
+        let now = clock()
+        let age = claims.map { now.timeIntervalSince($0.issuedAt) } ?? .infinity
+        let lifetime = claims?.expiresAt.timeIntervalSince(now) ?? 0
+        if signedPlanToken == rejected || age >= 840 || lifetime <= 60 {
+            guard await renew(reportErrors: false) else {
+                throw isSignedIn ? AccountAPIError.unavailable : AccountAPIError.credentialRevoked
+            }
+        }
+        guard let jwt = signedPlanToken, let checked = try verifier?.verify(jwt, requireKnownKey: true),
+              checked.plan == .pro, checked.expiresAt > clock(),
+              (0..<900).contains(clock().timeIntervalSince(checked.issuedAt)) else {
+            throw AccountAPIError.unavailable
+        }
+        return jwt
+    }
+
+    @discardableResult
+    private func renew(reportErrors: Bool) async -> Bool {
+        if let pendingRenewal { return await pendingRenewal.value }
+        guard !isWorking else { return false }
+        let task = Task { await self.performRenewal(reportErrors: reportErrors) }
+        pendingRenewal = task
+        defer { pendingRenewal = nil }
+        return await task.value
+    }
+
+    private func performRenewal(reportErrors: Bool) async -> Bool {
+        guard !isWorking, let api, let verifier else { return false }
+        guard let credData = (try? store.read(Key.credential)) ?? nil, let credential = String(data: credData, encoding: .utf8) else { return false }
         isWorking = true
         if reportErrors { message = nil }
         defer { isWorking = false }
         do {
             let grant = try await api.renew(credential: credential)
+            guard try store.read(Key.credential) == credData else { return false }
             _ = try verifier.verify(grant.entitlement)
             try save(grant)
             load()
             log("account: renewed, plan \(claims?.plan.rawValue ?? "unknown") \(claims?.interval ?? "-")")
+            return true
         } catch AccountAPIError.credentialRevoked {
+            guard (try? store.read(Key.credential)) == credData else { return false }
             log("account: the website ended this Mac's sign-in")
             clear()
             message = AccountL10n.text("signed_out")
@@ -152,6 +185,7 @@ public final class AccountService {
             log("account: renewal skipped: \(Self.describe(error))")
             if reportErrors { message = Self.text(for: error) }
         }
+        return false
     }
 
     /// Checks about once an hour; `renewIfNeeded` decides if a renewal is due. The first check waits a little after launch.

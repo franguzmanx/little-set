@@ -21,6 +21,7 @@ final class MockRoomURLProtocol: URLProtocol, @unchecked Sendable {
         let status: Int
         let body: Data
         let contentType: String
+        var headers: [String: String] = [:]
 
         static func json(_ status: Int, _ object: [String: Any]) -> StubResponse {
             let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
@@ -84,7 +85,7 @@ final class MockRoomURLProtocol: URLProtocol, @unchecked Sendable {
                 url: rec.url,
                 statusCode: reply.status,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": reply.contentType, "Cache-Control": "no-store"]
+                headerFields: reply.headers.merging(["Content-Type": reply.contentType, "Cache-Control": "no-store"]) { _, new in new }
             )!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: reply.body)
@@ -189,11 +190,21 @@ final class RemoteRoomMakerTests: XCTestCase {
         ]
     }
 
-    private func makeSampleRoomZip(wrappedFolder: String = "rg-remote-room") throws -> Data {
+    private func makeSampleRoomZip(wrappedFolder: String = "rg-remote-room", malicious: String? = nil) throws -> Data {
         let stage = base.appendingPathComponent("zip-stage-\(UUID().uuidString)", isDirectory: true)
         let folder = stage.appendingPathComponent(wrappedFolder, isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: true)
         try fm.copyItem(at: sampleRoom, to: folder)
+        try Data(base64Encoded: tinyPngBase64)?.write(to: folder.appending(path: "beauty.png"))
+        var metadata = try XCTUnwrap(RoomCatalog.metadata(in: folder))
+        metadata["name"] = "Desk"
+        metadata["subtitle"] = "Daylight"
+        try JSONSerialization.data(withJSONObject: metadata).write(to: folder.appending(path: "set.json"))
+        if malicious == "link" {
+            try fm.createSymbolicLink(atPath: folder.appending(path: "link").path, withDestinationPath: "beauty.png")
+        } else if malicious != nil {
+            try Data("test".utf8).write(to: folder.appending(path: "x"))
+        }
         let zipURL = base.appendingPathComponent("room-\(UUID().uuidString).zip")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -201,7 +212,19 @@ final class RemoteRoomMakerTests: XCTestCase {
         try proc.run()
         proc.waitUntilExit()
         XCTAssertEqual(proc.terminationStatus, 0)
-        return try Data(contentsOf: zipURL)
+        var zip = try Data(contentsOf: zipURL)
+        if let malicious, malicious != "link" {
+            let original = Data("wrapped/x".utf8)
+            let replacement = Data(malicious.utf8)
+            XCTAssertEqual(original.count, replacement.count)
+            var replaced = 0
+            while let range = zip.range(of: original) {
+                zip.replaceSubrange(range, with: replacement)
+                replaced += 1
+            }
+            XCTAssertEqual(replaced, 2)
+        }
+        return zip
     }
 
     // MARK: 1. Local guards (ZERO network calls)
@@ -323,7 +346,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         nonisolated(unsafe) var pollCount = 0
 
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+            if req.method == "POST" && ["/api/rooms/preview", "/api/rooms/generate"].contains(req.url.path) {
                 let body = req.jsonBody ?? [:]
                 let n = previewLock.withLock { () -> Int in previewCount += 1; return previewCount }
                 if n > 2 && body["sessionId"] != nil && body["editPrompt"] == nil {
@@ -441,7 +464,8 @@ final class RemoteRoomMakerTests: XCTestCase {
         let zipData = try makeSampleRoomZip(wrappedFolder: "photo-room")
         let png = tinyPngBase64
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+            if req.url.path == "/api/rooms" { return .json(200, ["roomIds": ["mode-room"]]) }
+            if req.method == "POST" && ["/api/rooms/refine", "/api/rooms/generate"].contains(req.url.path) {
                 let body = req.jsonBody ?? [:]
                 return .json(200, [
                     "sessionId": "rs-mode-1",
@@ -461,13 +485,13 @@ final class RemoteRoomMakerTests: XCTestCase {
                 return .json(200, [
                     "jobId": "job-mode",
                     "status": "completed",
-                    "roomId": "mode-room",
-                    "bundleUrl": "https://cdn.storage.test/bundles/job-mode.zip",
+                    "roomId": MockRoomURLProtocol.requests.contains { $0.url.path == "/api/rooms/refine" } ? "refined-room" : "mode-room",
+                    "bundleUrl": "https://api.littleset.test/bundles/job-mode.zip?expires=123&sig=fixture",
                     "roomCharged": true,
                     "roomsRemaining": 1,
                 ])
             }
-            if req.method == "GET" && req.url.absoluteString == "https://cdn.storage.test/bundles/job-mode.zip" {
+            if req.method == "GET" && req.url.absoluteString == "https://api.littleset.test/bundles/job-mode.zip?expires=123&sig=fixture" {
                 return .binary(200, zipData)
             }
             return .json(404, [:])
@@ -478,7 +502,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         let created = try await maker.createRoom(photoURL: photoURL, hint: "warmer lamp", progress: { _ in })
         XCTAssertNotNil(RoomCatalog.room(at: created.directory))
 
-        let photoPrev = try XCTUnwrap(MockRoomURLProtocol.requests.first { $0.url.path == "/api/rooms/preview" })
+        let photoPrev = try XCTUnwrap(MockRoomURLProtocol.requests.first { $0.url.path == "/api/rooms/generate" })
         let photoJSON = try XCTUnwrap(photoPrev.jsonBody)
         XCTAssertEqual(photoJSON["kind"] as? String, "photo")
         XCTAssertEqual(photoJSON["prompt"] as? String, "warmer lamp")
@@ -486,15 +510,17 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertFalse(b64.isEmpty)
         XCTAssertNotNil(Data(base64Encoded: b64))
 
-        let dlReq = try XCTUnwrap(MockRoomURLProtocol.requests.first { $0.url.absoluteString == "https://cdn.storage.test/bundles/job-mode.zip" })
-        XCTAssertNil(dlReq.headers["Authorization"], "Bearer token must never be forwarded to third-party storage hosts")
+        let dlReq = try XCTUnwrap(MockRoomURLProtocol.requests.first { $0.url.absoluteString == "https://api.littleset.test/bundles/job-mode.zip?expires=123&sig=fixture" })
+        XCTAssertEqual(dlReq.headers["Authorization"], "Bearer \(testToken)")
 
         let edited = try await maker.editRoom(sourceRoomURL: created.directory, prompt: "add a plant", progress: { _ in })
         XCTAssertNotNil(RoomCatalog.room(at: edited.directory))
         XCTAssertNotEqual(edited.directory.lastPathComponent, created.directory.lastPathComponent, "Edit saves a separate copy")
 
-        let editPrev = try XCTUnwrap(MockRoomURLProtocol.requests.last { $0.url.path == "/api/rooms/preview" })
+        let editPrev = try XCTUnwrap(MockRoomURLProtocol.requests.last { $0.url.path == "/api/rooms/refine" })
         let editJSON = try XCTUnwrap(editPrev.jsonBody)
+        XCTAssertNotNil(RoomCatalog.room(at: created.directory))
+        XCTAssertNil(editJSON["sourceDayBase64"])
         XCTAssertEqual(editJSON["kind"] as? String, "edit")
         XCTAssertEqual(editJSON["prompt"] as? String, "add a plant")
         XCTAssertEqual(editJSON["sourceRoomId"] as? String, created.directory.lastPathComponent)
@@ -511,7 +537,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         let png = tinyPngBase64
 
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+            if req.method == "POST" && req.url.path == "/api/rooms/generate" {
                 return .json(200, [
                     "sessionId": "rs-cancel-9",
                     "previewsUsed": 1,
@@ -522,7 +548,8 @@ final class RemoteRoomMakerTests: XCTestCase {
                 ])
             }
             if req.method == "POST" && req.url.path == "/api/rooms/build" {
-                return .json(202, ["jobId": "job-cancel-9", "status": "queued", "roomsRemaining": 2])
+                return .json(202, ["jobId": "job-cancel-9", "status": "queued", "roomsRemaining": 2,
+                                   "cancelUrl": "/api/rooms/jobs/job-cancel-9/cancel?confirm=1"])
             }
             if req.method == "GET" && req.url.path == "/api/rooms/jobs/job-cancel-9" {
                 let shouldFulfill = onceLock.withLock { () -> Bool in
@@ -533,6 +560,7 @@ final class RemoteRoomMakerTests: XCTestCase {
                 return .json(200, ["jobId": "job-cancel-9", "status": "running", "stage": "night", "progress": 0.2])
             }
             if req.method == "POST" && req.url.path == "/api/rooms/jobs/job-cancel-9/cancel" {
+                XCTAssertEqual(req.url.query, "confirm=1")
                 let shouldFulfill = onceLock.withLock { () -> Bool in
                     if !fulfilledCancel { fulfilledCancel = true; return true }
                     return false
@@ -560,6 +588,8 @@ final class RemoteRoomMakerTests: XCTestCase {
             XCTAssertEqual(error, .cancelled)
         }
 
+        await maker.waitForCancellation()
+        XCTAssertEqual(maker.lastKnownRoomsRemaining, 3)
         let cancelReqs = MockRoomURLProtocol.requests.filter { $0.url.path == "/api/rooms/jobs/job-cancel-9/cancel" }
         XCTAssertEqual(cancelReqs.count, 1)
         XCTAssertEqual(cancelReqs.first?.method, "POST")
@@ -569,7 +599,7 @@ final class RemoteRoomMakerTests: XCTestCase {
     func testBuildFailureRefundRestoresRoomsRemaining() async throws {
         let png = tinyPngBase64
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+            if req.method == "POST" && req.url.path == "/api/rooms/generate" {
                 return .json(200, [
                     "sessionId": "rs-fail-1",
                     "previewsUsed": 1,
@@ -742,7 +772,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         MockRoomURLProtocol.reset { req in
-            if req.method == "POST" && req.url.path == "/api/rooms/preview" {
+            if req.method == "POST" && ["/api/rooms/preview", "/api/rooms/generate"].contains(req.url.path) {
                 let body = req.jsonBody ?? [:]
                 let isReroll = body["sessionId"] != nil
                 let pid = isReroll ? "pv-ui-2" : "pv-ui-1"
@@ -783,13 +813,18 @@ final class RemoteRoomMakerTests: XCTestCase {
         )
         ui.readOnly = true
         ui.openComposer(.create)
-        await ui.requestRemotePreview(prompt: "warm cedar desk")
+        ui.submitRoom(prompt: "warm cedar desk")
+        let previewDeadline = ContinuousClock.now + .seconds(3)
+        while ui.remotePreview == nil, ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(ui.remoteRoomsRemaining, 2)
         XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "pv-ui-1")
 
         await ui.rerollRemotePreview()
         XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "pv-ui-2")
         XCTAssertEqual(ui.remotePreview?.previewsUsed, 2)
+        XCTAssertEqual(ui.remotePreview?.previews.map(\.previewId), ["pv-ui-1", "pv-ui-2"])
 
         ui.confirmRemotePreviewBuild()
         let deadline = ContinuousClock.now + .seconds(4)
@@ -939,5 +974,363 @@ final class RemoteRoomMakerTests: XCTestCase {
                 XCTAssertNil(forbidden.firstMatch(in: value, range: range), "L10n \(lang) \(key) has forbidden wording: \(value)")
             }
         }
+    }
+
+    func testSingleRetryUsesRotatedEntitlementAndIdenticalBody() async throws {
+        let token = testToken
+        let png = tinyPngBase64
+        let maker = RemoteRoomMaker(configuration: .init(
+            apiBase: apiBase, roomsDirectory: roomsDir,
+            accountState: { .init(plan: .pro(email: nil, confidence: .purchased), signedPlanToken: token) },
+            roomToken: { rejected in
+                if let rejected { XCTAssertEqual(rejected, token); return "renewed" }
+                return token
+            }, sessionConfiguration: makeSessionConfig()
+        ))
+        MockRoomURLProtocol.reset { req in
+            XCTAssertEqual(req.url.path, "/api/rooms/generate")
+            if req.headers["Authorization"] == "Bearer \(token)" { return .json(401, ["error": "token_invalid"]) }
+            XCTAssertEqual(req.headers["Authorization"], "Bearer renewed")
+            return .json(200, ["sessionId": "s", "previewId": "p", "previewImageBase64": png])
+        }
+        _ = try await maker.createPreview(prompt: "desk")
+        let requests = MockRoomURLProtocol.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.body, requests.last?.body)
+        MockRoomURLProtocol.reset { _ in .json(401, ["error": "auth_required"]) }
+        do {
+            _ = try await maker.fetchBalance()
+            XCTFail("Second 401 must end the request")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .signInRequired) }
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 2)
+    }
+
+    func testCheckoutOnlyUpdatesBalanceFromServer() async throws {
+        let maker = makeMaker(roomsRemaining: nil)
+        MockRoomURLProtocol.reset { req in
+            if req.url.path == "/api/rooms/balance" {
+                return .json(200, ["roomsRemaining": MockRoomURLProtocol.requests.count > 3 ? 5 : 0])
+            }
+            XCTAssertEqual(req.method, "POST")
+            XCTAssertEqual(req.url.path, "/api/rooms/packs/checkout")
+            let pack = try XCTUnwrap(req.jsonBody?["packId"] as? String)
+            return .json(200, ["packId": pack, "url": "https://checkout.example.test/\(pack)"])
+        }
+        _ = try await maker.fetchBalance()
+        for id in ["pack_5", "pack_15"] {
+            let url = try await maker.checkout(packId: id)
+            XCTAssertEqual(url.lastPathComponent, id)
+            XCTAssertEqual(maker.lastKnownRoomsRemaining, 0)
+        }
+        _ = try await maker.fetchBalance()
+        XCTAssertEqual(maker.lastKnownRoomsRemaining, 5)
+    }
+
+    func testExactFileBodyPixelAndTextLimits() async throws {
+        let maker = makeMaker()
+        let photo = base.appending(path: "image.png")
+        var bytes = try XCTUnwrap(Data(base64Encoded: tinyPngBase64))
+        bytes.append(Data(repeating: 255, count: 3 * 1024 * 1024 - bytes.count))
+        try bytes.write(to: photo)
+        let png = tinyPngBase64
+        MockRoomURLProtocol.reset { req in
+            XCTAssertLessThanOrEqual(req.body?.count ?? Int.max, 4_400_000)
+            let encoded = try XCTUnwrap(req.jsonBody?["photoBase64"] as? String)
+            XCTAssertEqual(Data(base64Encoded: encoded)?.count, 3 * 1024 * 1024)
+            XCTAssertEqual(req.jsonBody?["localPersonCheckPassed"] as? Bool, true)
+            return .json(200, ["sessionId": "s", "previewId": "p", "previewImageBase64": png])
+        }
+        _ = try await maker.createPreview(photoURL: photo, hint: String(repeating: "x", count: 500))
+        bytes.append(0)
+        try bytes.write(to: photo)
+        do {
+            _ = try await maker.createPreview(photoURL: photo, hint: nil)
+            XCTFail("Oversized file")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .payloadTooLarge) }
+        XCTAssertNoThrow(try RemoteRoomMaker.validatePixels(width: 8000, height: 4000))
+        XCTAssertThrowsError(try RemoteRoomMaker.validatePixels(width: 8001, height: 4000))
+        XCTAssertThrowsError(try RemoteRoomMaker.checkedPrompt(String(repeating: "x", count: 501)))
+        XCTAssertThrowsError(try RemoteRoomMaker.checkedPrompt(String(repeating: "🌿", count: 251)))
+        XCTAssertEqual(try RemoteRoomMaker.encode(String(repeating: "a", count: 4_399_998)).count, 4_400_000)
+        XCTAssertThrowsError(try RemoteRoomMaker.encode(String(repeating: "a", count: 4_399_999)))
+        do {
+            _ = try await maker.buildRoom(sessionId: "s", previewId: "p", displayName: String(repeating: "x", count: 81)) { _ in }
+            XCTFail("Oversized name")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .promptTooLong(maxCharacters: 80)) }
+        do {
+            _ = try await maker.buildRoom(sessionId: String(repeating: "s", count: 4096), previewId: "p") { _ in }
+            XCTFail("Oversized build")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .payloadTooLarge) }
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+    }
+
+    @MainActor func testImprovedPhotoRetainsEveryChoiceWhenEditingOneStill() async throws {
+        let png = tinyPngBase64
+        let variants = ["best_day", "makeover", "study"]
+        MockRoomURLProtocol.reset { req in
+            let body = try XCTUnwrap(req.jsonBody)
+            if req.url.path == "/api/rooms/generate" {
+                XCTAssertEqual(body["kind"] as? String, "photo_improved")
+                XCTAssertEqual(body["localPersonCheckPassed"] as? Bool, true)
+                let previews = variants.map { ["previewId": "id-\($0)", "variantId": $0, "imageBase64": png] }
+                return .json(200, ["sessionId": "s", "kind": "photo_improved", "previews": previews,
+                                   "previewsUsed": 3, "maxPreviews": 5, "roomsRemaining": 0])
+            }
+            XCTAssertEqual(req.url.path, "/api/rooms/preview")
+            XCTAssertEqual(body["sessionId"] as? String, "s")
+            XCTAssertEqual(body["basePreviewId"] as? String, "id-makeover")
+            XCTAssertEqual(body["editPrompt"] as? String, "More daylight")
+            return .json(200, ["sessionId": "s", "kind": "photo_improved", "previewsUsed": 4,
+                               "maxPreviews": 5, "previews": [["previewId": "edited", "imageBase64": png]]])
+        }
+        let suite = "PreviewTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ui = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: makeMaker(roomsRemaining: nil),
+                            ownedRoot: roomsDir, readCatalog: { [] })
+        ui.readOnly = true
+        ui.openComposer(.create)
+        ui.draft.improved = true
+        ui.submitRoom(prompt: "", photo: .file(sampleRoom.appending(path: "beauty.jpg")))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ui.remotePreview == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(ui.remotePreview?.previews.compactMap(\.variantId), variants)
+        ui.remotePreview?.selectedPreviewId = "id-makeover"
+        await ui.editRemotePreview(instruction: "More daylight")
+        XCTAssertEqual(ui.remotePreview?.previews.map(\.previewId), ["id-best_day", "id-makeover", "id-study", "edited"])
+        XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "edited")
+        XCTAssertEqual(ui.remotePreview?.canReroll, false)
+        XCTAssertEqual(ui.remotePreview?.canEdit, true)
+    }
+
+    func testLocalRefineScreensBeforePostingAndKeepsOriginal() async throws {
+        let png = tinyPngBase64
+        let room = roomsDir.appending(path: "old")
+        try fm.copyItem(at: sampleRoom, to: room)
+        let original = try Data(contentsOf: room.appending(path: "beauty.jpg"))
+        MockRoomURLProtocol.reset { req in
+            if req.method == "GET" { return .json(200, ["roomIds": []]) }
+            XCTAssertEqual(req.url.path, "/api/rooms/refine")
+            let body = try XCTUnwrap(req.jsonBody)
+            XCTAssertEqual(body["sourceRoomId"] as? String, "old")
+            XCTAssertEqual(body["sourceDayBase64"] as? String, original.base64EncodedString())
+            XCTAssertEqual(body["sourceDayMimeType"] as? String, "image/jpeg")
+            XCTAssertEqual(body["localPersonCheckPassed"] as? Bool, true)
+            return .json(200, ["sessionId": "s", "previewId": "p", "previewImageBase64": png])
+        }
+        do {
+            let blocked = makeMaker(personDetector: StubPersonDetector(result: true))
+            _ = try await blocked.createEditPreview(sourceRoomURL: room, prompt: "Daylight")
+            XCTFail("Person in local Refine source")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .personInPhoto("")) }
+        XCTAssertTrue(MockRoomURLProtocol.requests.allSatisfy { $0.method == "GET" && $0.body == nil })
+        _ = try await makeMaker().createEditPreview(sourceRoomURL: room, prompt: "Daylight")
+        XCTAssertEqual(try Data(contentsOf: room.appending(path: "beauty.jpg")), original)
+    }
+
+    private func stubLibrary(zip: Data, url: String = "https://api.littleset.test/api/rooms/cloud/download?expires=9999999999999&sig=fixture",
+                             expiredFirst: Bool = false) {
+        let token = testToken
+        MockRoomURLProtocol.reset { req in
+            XCTAssertEqual(req.headers["Authorization"], "Bearer \(token)")
+            XCTAssertEqual(req.method, "GET")
+            if req.url.path == "/api/rooms" { return .json(200, ["roomIds": ["cloud"]]) }
+            XCTAssertEqual(req.url.path, "/api/rooms/cloud/download")
+            if req.url.query == nil {
+                return .json(200, ["roomId": "cloud", "bundleUrl": url, "expiresAt": 9_999_999_999_999])
+            }
+            XCTAssertEqual(req.url.absoluteString, url)
+            if expiredFirst && MockRoomURLProtocol.requests.count == 3 { return .json(403, ["error": "invalid_download"]) }
+            return .binary(200, zip)
+        }
+    }
+
+    func testLibraryReconcilesMissingRoomsAndRefreshesExpiredTicket() async throws {
+        let local = roomsDir.appending(path: "local")
+        try fm.copyItem(at: sampleRoom, to: local)
+        stubLibrary(zip: try makeSampleRoomZip(), expiredFirst: true)
+        let maker = makeMaker()
+        let added = try await maker.syncLibrary()
+        XCTAssertEqual(added.map(\.lastPathComponent), ["cloud"])
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 5)
+        let repeated = try await maker.syncLibrary()
+        XCTAssertTrue(repeated.isEmpty)
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 6)
+        let rooms = RoomCatalog.discover(bundled: nil, user: roomsDir, development: nil, packaged: true)
+        XCTAssertEqual(rooms.map(\.id), ["cloud", "local"])
+        let cloud = try XCTUnwrap(rooms.first)
+        XCTAssertTrue(cloud.isUserOwned)
+        XCTAssertEqual(cloud.name, "Desk")
+        XCTAssertEqual(cloud.detail, "Daylight")
+        XCTAssertEqual(RoomCatalog.beautyURL(in: added[0])?.lastPathComponent, "beauty.png")
+        XCTAssertNotNil(RoomCatalog.picture(for: cloud))
+    }
+
+    func testBundleOriginMismatchAndRelativeTicketsNeverReceiveRequests() async throws {
+        for url in ["https://cdn.example.test/room", "https://api.littleset.test:8443/room",
+                    "http://api.littleset.test/room", "/room", "https://user@api.littleset.test/room"] {
+            stubLibrary(zip: Data(), url: url)
+            do {
+                _ = try await makeMaker().syncLibrary()
+                XCTFail("Untrusted ticket")
+            } catch { XCTAssertEqual(error as? RoomMakerError, .generationFailed("")) }
+            XCTAssertEqual(MockRoomURLProtocol.requests.count, 2)
+            XCTAssertTrue(try fm.contentsOfDirectory(atPath: roomsDir.path).isEmpty)
+        }
+    }
+
+    func testRejectsTraversalAbsolutePathsAndSymlinksBeforeInstall() async throws {
+        for bad in ["../escape", "/absolute", "link"] {
+            let zip = try makeSampleRoomZip(wrappedFolder: "wrapped", malicious: bad)
+            stubLibrary(zip: zip)
+            do {
+                _ = try await makeMaker().syncLibrary()
+                XCTFail("Unsafe archive installed")
+            } catch { XCTAssertEqual(error as? RoomMakerError, .generationFailed("")) }
+            XCTAssertTrue(try fm.contentsOfDirectory(atPath: roomsDir.path).isEmpty)
+        }
+    }
+
+    func testDualDeletePreservesLocalRoomUntilCloudDeletionConfirmed() async throws {
+        let maker = makeMaker()
+        for code in [503, 404, 200] {
+            let local = roomsDir.appending(path: "room-\(code)")
+            try fm.copyItem(at: sampleRoom, to: local)
+            let room = try XCTUnwrap(RoomCatalog.discover(bundled: nil, user: roomsDir, development: nil,
+                                                          packaged: true).first { $0.id == "room-\(code)" })
+            MockRoomURLProtocol.reset { req in
+                XCTAssertEqual(req.method, "DELETE")
+                XCTAssertEqual(req.url.path, "/api/rooms/room-\(code)")
+                XCTAssertNil(req.body)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: local.path))
+                return .json(code, ["deleted": code == 200])
+            }
+            do {
+                try await maker.deleteRoom(room)
+                XCTAssertNotEqual(code, 503)
+            } catch { XCTAssertEqual(code, 503) }
+            XCTAssertEqual(fm.fileExists(atPath: local.path), code == 503)
+        }
+    }
+
+    func testJobExpiryUsesLibraryAndDoesNotRepeatBuild() async throws {
+        let zip = try makeSampleRoomZip()
+        MockRoomURLProtocol.reset { req in
+            switch req.url.path {
+            case "/api/rooms/build":
+                XCTAssertEqual(req.jsonBody?["displayName"] as? String, String(repeating: "x", count: 80))
+                return .json(202, ["jobId": "opaque", "pollUrl": "/api/rooms/jobs/recovered?poll=1",
+                                   "cancelUrl": "/api/rooms/jobs/recovered/cancel"])
+            case "/api/rooms/jobs/recovered":
+                XCTAssertEqual(req.url.query, "poll=1")
+                return .json(404, ["error": "job_not_found"])
+            case "/api/rooms": return .json(200, ["roomIds": ["saved"]])
+            case "/api/rooms/saved/download":
+                if req.url.query != nil { return .binary(200, zip) }
+                return .json(200, ["roomId": "saved", "expiresAt": 9_999_999_999_999,
+                                   "bundleUrl": "https://api.littleset.test/api/rooms/saved/download?expires=9999999999999&sig=fixture"])
+            default: XCTFail("Unexpected request"); return .json(500, [:])
+            }
+        }
+        do {
+            _ = try await makeMaker().buildRoom(sessionId: "s", previewId: "p",
+                                                displayName: String(repeating: "x", count: 80)) { _ in }
+            XCTFail("Cannot attribute recovered IDs to an expired job")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .jobExpired) }
+        XCTAssertNotNil(RoomCatalog.room(at: roomsDir.appending(path: "saved")))
+        XCTAssertEqual(MockRoomURLProtocol.requests.filter { $0.method == "POST" }.count, 1)
+    }
+
+    func testContractErrorsAndRetryAfter() async throws {
+        let cases: [(Int, String, RoomMakerError)] = [
+            (400, "missing_fields", .generationFailed("")), (401, "token_invalid", .signInRequired),
+            (402, "no_rooms_remaining", .upgradeRequired), (403, "preview_access_denied", .accessDenied),
+            (404, "session_not_found", .notFound), (409, "session_not_open", .conflict), (410, "session_expired", .expired),
+            (413, "room_too_large", .roomTooLarge), (422, "person_detected", .personInPhoto("")),
+            (429, "rate_limited", .retryAfter(42)), (499, "cancelled", .cancelled),
+            (500, "internal_error", .serviceUnavailable), (502, "network_error", .serviceUnavailable),
+            (503, "daily_spend_cap_reached", .serviceUnavailable)
+        ]
+        for (code, reason, expected) in cases {
+            MockRoomURLProtocol.reset { _ in
+                var response = MockRoomURLProtocol.StubResponse.json(code, ["error": reason])
+                response.headers = ["Retry-After": "42"]
+                return response
+            }
+            do {
+                _ = try await makeMaker().fetchBalance()
+                XCTFail("Expected HTTP failure")
+            } catch { XCTAssertEqual(error as? RoomMakerError, expected) }
+        }
+    }
+
+    func testSignedDownloadRetriesOnceOn401WithoutChangingTicket() async throws {
+        let zip = try makeSampleRoomZip()
+        let ticket = "https://api.littleset.test/api/rooms/saved/download?expires=9999999999999&sig=a%2Fb"
+        let maker = RemoteRoomMaker(configuration: .init(
+            apiBase: apiBase, roomsDirectory: roomsDir,
+            accountState: { .init(plan: .pro(email: nil, confidence: .purchased), signedPlanToken: "initial") },
+            roomToken: { rejected in rejected == nil ? "initial" : "renewed" },
+            sessionConfiguration: makeSessionConfig()
+        ))
+        MockRoomURLProtocol.reset { request in
+            if request.url.path == "/api/rooms" { return .json(200, ["roomIds": ["saved"]]) }
+            if request.url.query == nil {
+                return .json(200, ["roomId": "saved", "expiresAt": 9_999_999_999_999, "bundleUrl": ticket])
+            }
+            XCTAssertEqual(request.url.absoluteString, ticket)
+            if request.headers["Authorization"] == "Bearer initial" { return .json(401, ["error": "token_invalid"]) }
+            XCTAssertEqual(request.headers["Authorization"], "Bearer renewed")
+            return .binary(200, zip)
+        }
+        let rooms = try await maker.syncLibrary()
+        XCTAssertEqual(rooms.map(\.lastPathComponent), ["saved"])
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 4)
+    }
+
+    func testExplicitCancelUsesServerRefundAndConflict() async throws {
+        let maker = makeMaker()
+        MockRoomURLProtocol.reset { request in
+            XCTAssertEqual(request.url.path, "/api/rooms/jobs/pending/cancel")
+            XCTAssertEqual(request.method, "POST")
+            XCTAssertNil(request.body)
+            return .json(200, ["jobId": "pending", "status": "cancelled", "refunded": true, "roomsRemaining": 4])
+        }
+        let reply = try await maker.cancelBuild(jobId: "pending")
+        XCTAssertTrue(reply.refunded)
+        XCTAssertEqual(reply.roomsRemaining, 4)
+        MockRoomURLProtocol.reset { _ in .json(409, ["error": "already_completed"]) }
+        do {
+            _ = try await maker.cancelBuild(jobId: "complete")
+            XCTFail("Completed rooms cannot be refunded by cancelling")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .conflict) }
+        XCTAssertEqual(maker.lastKnownRoomsRemaining, 4)
+    }
+
+    func testRejectsForeignJobURLsBeforePollingOrCancelling() async throws {
+        for key in ["pollUrl", "cancelUrl"] {
+            MockRoomURLProtocol.reset { req in
+                XCTAssertEqual(req.url.path, "/api/rooms/build")
+                return .json(202, ["jobId": "opaque", key: "https://other.example.test/job"])
+            }
+            do {
+                _ = try await makeMaker().buildRoom(sessionId: "session", previewId: "id") { _ in }
+                XCTFail("Invalid job URL")
+            } catch { XCTAssertEqual(error as? RoomMakerError, .generationFailed("")) }
+            XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+        }
+    }
+
+    func testSignedOutAccountGetsSignInBeforeNetwork() async throws {
+        let maker = RemoteRoomMaker(configuration: .init(
+            apiBase: apiBase, roomsDirectory: roomsDir,
+            accountState: { .init(plan: .anonymousFree, signedPlanToken: nil) },
+            sessionConfiguration: makeSessionConfig()
+        ))
+        do {
+            _ = try await maker.createPreview(prompt: "Garden")
+            XCTFail("Sign in is required")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .signInRequired) }
+        XCTAssertTrue(MockRoomURLProtocol.requests.isEmpty)
     }
 }

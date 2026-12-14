@@ -56,7 +56,19 @@ struct RoomSheet: View {
             } else if let preview = model.remotePreview {
                 PreviewPicker(preview: preview)
             } else if let mode = model.composer {
-                RoomComposer(mode: mode)
+                if model.maker is RemoteRoomMaker && !UIShot.active && !AppAccount.shared.mayUseCallCamera {
+                    let signedIn = AppAccount.shared.isSignedIn
+                    Text(L10n.t(signedIn ? "maker.fail.upgrade" : "account.sign_in_prompt")).font(.headline)
+                    HStack {
+                        Spacer()
+                        Button(L10n.t("maker.cancel")) { model.dismissComposer() }.keyboardShortcut(.cancelAction)
+                        Button(L10n.t(signedIn ? "account.buy" : "account.sign_in")) {
+                            model.performNoticeAction(signedIn ? .upgrade : .signIn)
+                        }.keyboardShortcut(.defaultAction)
+                    }
+                } else {
+                    RoomComposer(mode: mode)
+                }
             } else if let notice = model.creationNotice {
                 CreationFailure(notice: notice)
             }
@@ -137,6 +149,9 @@ private struct RoomComposer: View {
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(.quaternary))
                 .disabled(busy)
             if model.maker is RemoteRoomMaker {
+                if !mode.editing {
+                    Toggle(L10n.t("maker.improve"), isOn: $model.draft.improved).disabled(busy)
+                }
                 Text(L10n.t("ui.reserve")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
@@ -235,12 +250,14 @@ private struct PreviewPicker: View {
                     }.padding(3)
                 }.scrollIndicators(.hidden)
                 if model.remotePreviewBusy { ProgressView().controlSize(.small) }
-                else if preview.canReroll {
-                    Button(L10n.t("maker.preview.tryAgain")) { Task { await model.rerollRemotePreview() } }
+                else if preview.canEdit {
+                    if preview.canReroll {
+                        Button(L10n.t("maker.preview.tryAgain")) { Task { await model.rerollRemotePreview() } }
+                    }
                     Button(L10n.t("maker.preview.edit")) { refining.toggle() }
                 }
             }
-            if refining && preview.canReroll {
+            if refining && preview.canEdit {
                 HStack {
                     TextField(L10n.t("maker.preview.editPlaceholder"), text: $model.remotePreviewEditPrompt)
                     Button(L10n.t("ui.preview")) {
@@ -271,6 +288,7 @@ struct PackPicker: View {
     @Environment(AppUIModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var count = 5
+    @State private var failure: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -280,17 +298,26 @@ struct PackPicker: View {
                 Text(L10n.t("ui.pack15")).tag(15)
             }.labelsHidden().pickerStyle(.radioGroup)
             Text(L10n.t("calls.browser")).foregroundStyle(.secondary)
+            if let failure { Text(failure).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
                 Button(L10n.t("maker.cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(L10n.t("ui.checkout")) {
                     guard let pack = model.displayedRemotePacks.first(where: { $0.rooms == count }) else { return }
-                    model.buyRoomPack(pack.id)
-                    dismiss()
+                    Task {
+                        do {
+                            try await model.buyRoomPack(pack.id)
+                            dismiss()
+                        } catch {
+                            failure = (error as? RoomMakerError)?.errorDescription ?? L10n.t("maker.network")
+                        }
+                    }
                 }
                 .disabled(!model.displayedRemotePacks.contains { $0.rooms == count })
                 .keyboardShortcut(.defaultAction)
             }
         }
+        .disabled(model.checkoutBusy)
+        .interactiveDismissDisabled(model.checkoutBusy)
     }
 }
