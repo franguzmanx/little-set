@@ -110,6 +110,37 @@ final class FastWaveFingerHazeTests: XCTestCase {
         XCTAssertEqual(level(125), 0.5, accuracy: 0.01)
     }
 
+    func testPartialMatteCanAnchorACurlWithoutAnOpaqueCore() throws {
+        let w = 2016, h = 1512
+        let extent = CGRect(x: 0, y: 0, width: w, height: h)
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // Several curved strands have weak coverage. Vision drops their
+        // outermost tips. A nearby straight joint has the same contrast.
+        func sample(_ x: Int, _ y: Int, matte: Bool) -> SIMD4<Float> {
+            let dy = y - 400
+            if abs(dy) <= 31 {
+                let distance = 1020 - dy * dy / 24 - x
+                if (0...34).contains(distance) && distance % 8 < 3 {
+                    return gray(matte ? (x >= 1018 ? 0 : 0.13) : 0.16)
+                }
+                if x == 1027 { return gray(matte ? 0.13 : 0.16) }
+            }
+            return gray(matte ? 0 : 0.60)
+        }
+        let photo = try makeImage(width: w, height: h) { sample($0, $1, matte: false) }
+        let mask = try makeImage(width: w, height: h) { sample($0, $1, matte: true) }
+        let pixels = try renderComposite(
+            edge: SubjectEdge(), room: CIImage(color: .white).cropped(to: extent),
+            person: photo, mask: mask, frame: 0, useMetal: true,
+            sensorFace: CGRect(x: 640, y: 820, width: 340, height: 340)
+        )
+        for y in 397...403 {
+            XCTAssertLessThan(rgb(pixels, width: w, x: 1019, y: y).x, 0.55)
+            XCTAssertEqual(rgb(pixels, width: w, x: 1023, y: y).x, 1, accuracy: 0.01)
+            XCTAssertEqual(rgb(pixels, width: w, x: 1027, y: y).x, 1, accuracy: 0.01)
+        }
+    }
+
     func testHairReconstructionFollowsTheFaceAndRejectsStraightJoints() throws {
         let w = 2016, h = 1512
         let extent = CGRect(x: 0, y: 0, width: w, height: h)
