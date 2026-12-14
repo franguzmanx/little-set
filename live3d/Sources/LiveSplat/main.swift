@@ -2740,14 +2740,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     private var matteGeneration: UInt64?
 
-    // The inbox can drop superseded frames. Keep the selected mask quality
-    // independent of capture cadence, service time and power mode.
     private func replacementMatte(at now: Double, generation: UInt64?) -> VNGeneratePersonSegmentationRequest? {
         guard generation != matteGeneration || now >= nextQualityCheck else { return nil }
         matteGeneration = generation
         nextQualityCheck = now + 1
-        let preference = UserDefaults.standard.string(forKey: "MatteQuality")
-        let quality: VNGeneratePersonSegmentationRequest.QualityLevel = preference == "balanced" ? .balanced : .accurate
+        // Only an explicit balanced preference trades detail for throughput.
+        let balanced = UserDefaults.standard.string(forKey: "MatteQuality") == "balanced"
+        let quality: VNGeneratePersonSegmentationRequest.QualityLevel = balanced ? .balanced : .accurate
         return quality == fineSeg.qualityLevel ? nil : Self.visionRequest(quality)
     }
 
@@ -3424,9 +3423,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         var matte: CVPixelBuffer?
         var requestSeconds = 0.0
         func performMatte(_ request: VNGeneratePersonSegmentationRequest) throws {
-            let before = CACurrentMediaTime()
+            let before = frameMeter != nil || onReplayVision != nil ? CACurrentMediaTime() : nil
             try frameSequence.perform([request], on: pb)
-            requestSeconds += CACurrentMediaTime() - before
+            if let before { requestSeconds += CACurrentMediaTime()-before }
         }
         var depthTask: ForegroundRescue.DepthTask?
         if renderRoom, stage != nil {
