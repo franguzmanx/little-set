@@ -810,7 +810,7 @@ kernel void sampleHairBackdrop(Tex photo [[texture(1)]], Tex lines [[texture(8)]
     // An isolated curl can also have few ridges. Accept it when the
     // ridges that touch the matte have strong coverage on average.
     float coverage = structure / max(filaments, 1.0);
-    float strandGroup = max(smoothstep(12.0, 26.0, ridges), smoothstep(.55, .92, coverage));
+    float strandGroup = max(smoothstep(12.0, 26.0, ridges), smoothstep(.60, .93, coverage));
     float localSupport = mix(1.0, max(dense, fine * strandGroup), head);
     confidence *= strandGroup;
     support.write(float4(localSupport, smoothstep(24.0, 40.0, ridges) * head, 0, 0), p);
@@ -983,6 +983,28 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
             float opaque = smoothstep(.70, .995, line.g) * anchor;
             subject = mix(subject, float4(rgbAt(photo, q), 1), opaque * .22);
         }
+        // A matte flash can fill a stationary gap. Compare the camera
+        // patch too: a moving lock can cross a pixel of the same color.
+        // Save the unfiltered observation so a second frame confirms it.
+        if (subject.a > .35 && previous[index].frame == frame - 1) {
+            float4 camera = float4(previous[index].camera) / 255.0;
+            float4 prior = float4(previous[index].subject) / 255.0;
+            float increase = subject.a - max(camera.a, prior.a);
+            float change = high(abs(observed.rgb - camera.rgb));
+            if (increase > .35 && change < .06) {
+                int2 size = int2(output.get_width(), output.get_height());
+                const int2 taps[] = {int2(-3, 0), int2(3, 0), int2(0, -3), int2(0, 3)};
+                for (int i = 0; i < 4; i++) {
+                    int2 atPixel = clamp(int2(p) + taps[i], int2(0), size - 1);
+                    HairSample old = previous[atPixel.y * size.x + atPixel.x];
+                    if (old.frame != frame - 1) continue;
+                    float3 now = sqrt(saturate(rgbAt(photo, float2(atPixel) + .5)));
+                    change = max(change, high(abs(now - float3(old.camera.rgb) / 255.0)));
+                }
+                float hold = smoothstep(.35, .75, increase) * (1.0 - smoothstep(.022, .06, change));
+                subject = mix(subject, float4(prior.rgb * prior.rgb, prior.a), hold * head);
+            }
+        }
         float4 encoded = float4(sqrt(saturate(subject.rgb)), saturate(subject.a));
         samples[index] = HairSample{frame, uchar4(round(observed * 255.0)), uchar4(round(encoded * 255.0))};
         // Restore small-scale contrast once, outside the history loop.
@@ -1121,32 +1143,45 @@ float4 sampleHairEdge(Tex subject, Tex photo, float2 c, float4 face, float scale
         * (1.0 - smoothstep(1.35, 1.7, offset.y));
     if (head <= 0) return fg;
 
-    float radius = min(2.0, sqrt(1.0 / scale - 1.0) * 2.2);
+    // Span the same patch with fewer bilinear taps. Leave one pixel
+    // for interpolation inside the 16-pixel tile margin.
+    float radius = min(2.5, sqrt(1.0 / scale - 1.0) * 2.6);
     float2 limit = float2(photo.get_width(), photo.get_height()) - .5;
     float center = L(photo, clamp(c, float2(.5), limit));
     HairFit fit = {};
-    for (int j = -5; j <= 5; j++) {
-        for (int i = -5; i <= 5; i++) {
+    for (int j = -6; j <= 6; j++) {
+        for (int i = -6; i <= 6; i++) {
             float2 tap = clamp(c + float2(i, j) * radius, float2(.5), limit);
             // Keep the broad footprint along a strand. Across a high
             // contrast boundary, prefer the side with similar brightness.
             float delta = L(photo, tap) - center;
-            float weight = exp2(-.109 * float(i*i + j*j) - 24.0 * delta * delta);
+            float weight = exp2(-.061 * float(i*i + j*j) - 14.0 * delta * delta);
             addHairSample(fit, subject.sample(border, tap), delta, weight);
         }
     }
     // A transient opaque pixel can still belong to a soft edge.
     // Use the neighborhood coverage to decide when to bypass the fit.
     float coverage = fit.sum.a / fit.mass;
-    float blend = head * (1.0 - smoothstep(.60, .98, coverage));
-    float4 edge = fitHair(fit, .00085, 1.08);
-    // Recover the camera's fine structure when the fit assigns the
-    // same color to both sides of a strand. Limit this to covered pixels.
-    float detail = clamp(fit.moments.x / fit.mass, -.09, .09);
-    detail *= .42 * smoothstep(.025, .5, edge.a);
-    float3 color = saturate(sqrt(edge.rgb) - .46 * detail);
-    edge.rgb = min(color * color, edge.a);
+    float blend = head * (1.0 - smoothstep(.60, .93, coverage));
+    // Outside a lock, the backdrop dominates the fit. Regularize
+    // sparse patches more strongly to suppress stray wall texture.
+    float support = smoothstep(.08, .45, coverage);
+    float4 edge = fitHair(fit, mix(.004, .0014, support), 1.03);
+    // Restore strand contrast relative to local camera brightness.
+    // A dark tip should transmit less of the new room as well.
+    float contrast = fit.moments.x / fit.mass;
+    float shade = clamp(contrast / max(.18, center + contrast), -.26, .48);
+    // Require coverage both in the patch and at the fitted center
+    // so an exposed wall joint gets little or no enhancement.
+    float detail = smoothstep(.02, .32, coverage) * smoothstep(.025, .25, edge.a) * shade;
+    edge.rgb *= 1.0 - detail;
     edge.a += (1.0 - edge.a) * max(0.0, detail);
+    edge.rgb = min(edge.rgb, edge.a);
+    // A dark sample can lie far outside the observed brightness range
+    // in a mostly empty patch. Limit extrapolation there to avoid
+    // copying isolated lines from the old wall into the new room.
+    float ceiling = mix(1.3, 2.0, support) * coverage;
+    edge *= min(1.0, ceiling / max(edge.a, .001));
     return mix(fg, edge, blend);
 }
 

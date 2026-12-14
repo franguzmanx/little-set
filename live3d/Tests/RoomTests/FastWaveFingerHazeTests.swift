@@ -252,16 +252,35 @@ final class FastWaveFingerHazeTests: XCTestCase {
         let face = CGRect(x: 64, y: 60, width: 80, height: 80)
         // Same 3:2 reduction as a 1080p camera feeding a 720p call.
         // The camera stays still while a small patch of wall goes opaque.
-        for flash in [false, true, false] {
+        func render(_ image: CIImage, radius: Int) throws -> Float {
             let mask = try makeImage(width: w, height: h) { x, y in
-                let speck = flash && (149...151).contains(x) && (95...97).contains(y)
+                let speck = radius > 0 && abs(x - 150) <= radius && abs(y - 96) <= radius
                 return gray(gap(x, y) && !speck ? 0 : 1)
             }
-            let pixels = try renderComposite(edge: edge, room: room, person: camera, mask: mask,
+            let pixels = try renderComposite(edge: edge, room: room, person: image, mask: mask,
                                              frame: 0, useMetal: true, metalOutput: output, sensorFace: face)
-            XCTAssertGreaterThan(rgb(pixels, width: 192, x: 100, y: 64).x, 0.85)
             XCTAssertLessThan(rgb(pixels, width: 192, x: 94, y: 64).x, 0.1)
+            return rgb(pixels, width: 192, x: 100, y: 64).x
         }
+        for radius in [0, 1, 0, 4, 0] {
+            XCTAssertGreaterThan(try render(camera, radius: radius), 0.85)
+        }
+        // Repeated evidence must close the gap, even at the same brightness.
+        XCTAssertGreaterThan(try render(camera, radius: 5), 0.85)
+        XCTAssertLessThan(try render(camera, radius: 5), 0.55)
+        // The center keeps the wall color while a lock moves around
+        // it. Waiting for the next frame would flash on a repeated frame.
+        _ = try render(camera, radius: 0)
+        let moving = try makeImage(width: w, height: h) { x, _ in
+            gray(abs(x - 150) <= 1 ? 0.42 : 0.04)
+        }
+        let first = try render(moving, radius: 5)
+        XCTAssertLessThan(first, 0.60)
+        XCTAssertEqual(try render(moving, radius: 5), first, accuracy: 0.05)
+        // A real strand crossing the gap changes the camera immediately.
+        _ = try render(camera, radius: 0)
+        let filled = try makeImage(width: w, height: h) { _, _ in gray(0.04) }
+        XCTAssertLessThan(try render(filled, radius: 5), 0.10)
     }
 
     func testIsolatedDiagonalBesideTheTempleCannotSeedAHairPatch() throws {
