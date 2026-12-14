@@ -16,7 +16,7 @@ final class FastWaveFingerHazeTests: XCTestCase {
         sensorFace: CGRect? = nil
     ) throws -> [Float] {
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.linearSRGB))
-        let extent = person.extent
+        let extent = room.extent
         let w = Int(extent.width), h = Int(extent.height)
         var result = try XCTUnwrap(edge.compose(
             room: room,
@@ -27,7 +27,9 @@ final class FastWaveFingerHazeTests: XCTestCase {
             pose: .zero,
             cameraToMatte: .identity,
             hasOwnership: false,
-            useMetal: useMetal
+            useMetal: useMetal,
+            placement: CGAffineTransform(scaleX: extent.width / person.extent.width,
+                                         y: extent.height / person.extent.height)
         ))
         if useMetal {
             let output = try XCTUnwrap(metalOutput ?? MetalRoomOutput(width: w, height: h))
@@ -235,6 +237,30 @@ final class FastWaveFingerHazeTests: XCTestCase {
         let uncovered = try render(face, stripes, dropped)
         for x in 984...1007 {
             XCTAssertEqual(rgb(uncovered, width: w, x: x, y: 400).x, 1, accuracy: 0.01)
+        }
+    }
+
+    func testDownsamplingRejectsAnOpaqueMatteFlashBesideTheHead() throws {
+        let w = 288, h = 192
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // The wall is visible through a gap between two locks.
+        func gap(_ x: Int, _ y: Int) -> Bool { abs(x - 150) <= 6 && abs(y - 96) <= 7 }
+        let camera = try makeImage(width: w, height: h) { x, y in gray(gap(x, y) ? 0.42 : 0.04) }
+        let room = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 192, height: 128))
+        let output = try XCTUnwrap(MetalRoomOutput(width: 192, height: 128, cameraSize: camera.extent.size))
+        let edge = SubjectEdge()
+        let face = CGRect(x: 64, y: 60, width: 80, height: 80)
+        // Same 3:2 reduction as a 1080p camera feeding a 720p call.
+        // The camera stays still while a small patch of wall goes opaque.
+        for flash in [false, true, false] {
+            let mask = try makeImage(width: w, height: h) { x, y in
+                let speck = flash && (149...151).contains(x) && (95...97).contains(y)
+                return gray(gap(x, y) && !speck ? 0 : 1)
+            }
+            let pixels = try renderComposite(edge: edge, room: room, person: camera, mask: mask,
+                                             frame: 0, useMetal: true, metalOutput: output, sensorFace: face)
+            XCTAssertGreaterThan(rgb(pixels, width: 192, x: 100, y: 64).x, 0.85)
+            XCTAssertLessThan(rgb(pixels, width: 192, x: 94, y: 64).x, 0.1)
         }
     }
 
