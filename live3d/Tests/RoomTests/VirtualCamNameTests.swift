@@ -61,6 +61,27 @@ final class VirtualCamNameTests: XCTestCase {
         XCTAssertTrue(CMSampleBufferGetImageBuffer(cleaned) === pixelBuffer, "zero-copy IOSurface preserved")
     }
 
+    func testNative1080pUpgradeReplacesCamera11With12() {
+        XCTAssertEqual(VirtualCam.replacementAction(existingVersion: "1190", existingShort: "1.1",
+                                                    incomingVersion: "1212", incomingShort: "1.2",
+                                                    devicePresent: true), .replace)
+    }
+
+    func testAppOnlyUpdateKeepsHealthyCamera12() {
+        XCTAssertEqual(VirtualCam.replacementAction(existingVersion: "1212", existingShort: "1.2",
+                                                    incomingVersion: "1213", incomingShort: "1.2",
+                                                    devicePresent: true), .cancel)
+    }
+
+    func testCamera12RecoversMissingDeviceAndHonorsRestart() {
+        XCTAssertEqual(VirtualCam.replacementAction(existingVersion: "1212", existingShort: "1.2",
+                                                    incomingVersion: "1213", incomingShort: "1.2",
+                                                    devicePresent: false), .replace)
+        XCTAssertEqual(VirtualCam.replacementAction(existingVersion: "1212", existingShort: "1.2",
+                                                    incomingVersion: "1213", incomingShort: "1.2",
+                                                    devicePresent: true, forceReplace: true), .replace)
+    }
+
     func testSameExtensionVersionCancelsReplacementToKeepCallCameraAlive() {
         // Healthy update: live in CoreMediaIO and matching short version -> cancel (zero teardown).
         XCTAssertEqual(VirtualCam.replacementAction(existingVersion: "1000", existingShort: "1.0",

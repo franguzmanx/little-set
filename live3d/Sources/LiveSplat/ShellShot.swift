@@ -36,7 +36,7 @@ final class UIShotApp: NSApplication {
 }
 
 /// An off-screen window that draws as if it were the key window. The three `_has…Appearance` names are AppKit-private; only the
-/// capture creates this class (as in experiments/app-ui/shell/Capture.swift), so the live windows never use them.
+/// capture creates this class, so the live windows never use them.
 final class ShotWindow: NSWindow {
     override var isKeyWindow: Bool { true }
     override var isMainWindow: Bool { true }

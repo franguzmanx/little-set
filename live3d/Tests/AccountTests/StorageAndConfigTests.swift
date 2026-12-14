@@ -50,10 +50,11 @@ struct StorageTests {
 struct ShippedConfigTests {
     let config = AccountConfig.littleSet
 
-    @Test("The embedded public key matches experiments/auth/desktop-public-key.txt when present and loads as Ed25519")
+    @Test("The embedded public key matches the desktop key file when present and loads as Ed25519")
     func publicKey() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../experiments/auth/desktop-public-key.txt").standardizedFileURL
+            .appendingPathComponent("../../../experiments")
+            .appendingPathComponent("auth/desktop-public-key.txt").standardizedFileURL
         if FileManager.default.fileExists(atPath: file.path) {
             let onDisk = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
             #expect(config.keys.map(\.publicKey) == [onDisk])
@@ -65,7 +66,7 @@ struct ShippedConfigTests {
         _ = try config.verifier()
     }
 
-    @Test("The connect URL passes the site's own checks (validConnectRequest in web/lib/desktop.ts)")
+    @Test("The connect URL passes the site's own checks (validConnectRequest)")
     func connectURLShape() throws {
         let pkce = PKCE.generate(), state = PKCE.makeState()
         let url = try #require(config.connectURL(state: state, challenge: pkce.challenge))

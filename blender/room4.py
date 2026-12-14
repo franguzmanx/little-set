@@ -172,7 +172,7 @@ def asset(mid, loc, group, rot=0.0, scale=1.0, keep=None, tilt=(0, 0), foot=Fals
     return meshes
 
 # ---------- materials of this room
-# Iteration 8, palette back to the approved photo (web/public/photos/ba-after-2.webp). Only base colours changed; grain, bump and shapes are as before.
+# Iteration 8, palette back to the approved photo. Only base colours changed; grain, bump and shapes are as before.
 # Wall: neutral warm white. It was (0.58, 0.50, 0.46): R/G 1.22 under white light, which read pink. Oak and floor: the scan's grain with a paler
 # colour (pale=). The oak was R/G 1.8 to 1.9 and R/B 5 to 6 under white light (orange); the target is about 1.5 and 2.2.
 wall = scanned("wall4", "painted_plaster_wall", 0.8, tint=_rgb("WALL_C", "0.570,0.582,0.585"), bump=0.9, paint=0.80)
@@ -275,7 +275,7 @@ def lathe(name, profile, loc, m, group, seg=72, k=1.0):
 # The window is in the right wall; the daylight comes from the right.
 # Iteration 7: the room is the approved one of iteration 6. Only the camera and the person stand further from the back wall: 4.50 m instead of
 # 3.30 (WF is the distance from the camera to the back wall; the room grew by that much towards the camera, nothing on the back wall moved).
-# 4.50 comes from the approved reference photo (web/public/photos/ba-after-2.webp) measured against the person, who is the same size in both
+# 4.50 comes from the approved reference photo measured against the person, who is the same size in both
 # pictures when they have the same height: there the sideboard is 1.035 picture heights wide and the lamp shade 0.19. That is 58 % of the
 # width of the 16:9 webcam picture. (An earlier proof matched 73 % of the WIDTH of the 3:2 photo, at 3.75 m: next to the person it read 24 % too big.)
 WF = float(os.environ.get("WF", "4.50"))

@@ -20,9 +20,12 @@ packages:
     revision: 464eb37c55d90d7362a79120fdf8b50d4ae03296
   RelightSplatter:
     path: ../Packages/RelightSplatter
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.21
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
-    from: 2.6.0
+    exactVersion: 2.10.1
 targets:
   LittleSetAccount:
     type: library.static
@@ -43,6 +46,7 @@ targets:
       - { package: MetalSplatter, product: SplatIO }
       - { package: RelightSplatter, product: RelightSplatter }
       - { package: Sparkle, product: Sparkle }
+      - { package: ZIPFoundation, product: ZIPFoundation }
       - { target: Camera, embed: true }
     info:
       path: App/Info.plist

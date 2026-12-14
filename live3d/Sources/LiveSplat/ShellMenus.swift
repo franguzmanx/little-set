@@ -1,4 +1,4 @@
-// The menu bar and the menu bar extra of the product window (ported from the Commands in experiments/app-ui/shell/Room.swift).
+// The menu bar and the menu bar extra of the product window.
 // Standard menus: App, File, Edit, View, Camera, Room, Window, Help. Title-style capitalisation; an ellipsis only where more input
 // follows; a checkmark on the current camera and room; items not ready yet are disabled, not hidden. Shortcuts: ⌘, Settings,
 // BENCH=1 keeps the old development menus (Cameras.swift, Clips.swift).

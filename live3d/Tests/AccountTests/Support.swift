@@ -13,7 +13,7 @@ struct Signer {
     var keyRing: KeyRing { KeyRing(keys: [kid: key.publicKey]) }
     var verifier: EntitlementVerifier { EntitlementVerifier(keyRing: keyRing, issuers: ["https://example.com"], audience: "mac-app") }
 
-    /// A token shaped as web/lib/desktop.ts `grantFor` signs it. `nulls` writes JSON null where the site has no value.
+    /// A token shaped as `grantFor` signs it. `nulls` writes JSON null where the site has no value.
     func token(
         plan: Plan = .pro,
         issuedAt: Date = t0,

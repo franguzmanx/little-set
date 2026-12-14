@@ -1,9 +1,9 @@
 // The room of a set as relightable Gaussian splats, drawn live as the background (flag --splat <room.lroom>, key G).
-// The file comes from experiments/live-room-splat: one colour set per light, so any light mix is a weighted sum in the vertex shader.
+// One colour set per light, so any light mix is a weighted sum in the vertex shader.
 // Only the background SOURCE changes: Stage.compose gives this class the same per-light gains (exposure included) the plates get,
 // and everything after it (white balance, blur, grain, the person, the foreground) is the same code for both sources.
 //
-// Renderer: RelightSplatter, the patched copy of MetalSplatter (MIT) in experiments/live-room-splat/viewer, used from there.
+// Renderer: RelightSplatter, the patched copy of MetalSplatter (MIT) in Packages/RelightSplatter.
 //
 //   LiveSplat <set> <out> roomtest --splat <room.lroom>      test bench, no camera and no person: stills of both sources for the same gains
 import Foundation

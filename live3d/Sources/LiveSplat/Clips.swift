@@ -4,8 +4,8 @@
 // the lid, a light switch) was found by the owner. A clip of the real camera, replayed through the same path, lets a change be checked
 // on real material before he sees it.
 //
-// RECORD  key R or menu "Test Clips" in the running app. The raw frames, before any processing, go to
-//         <repo>/private/clips/<yyyy-mm-dd_hhmmss>.mov with a .json next to it (camera, lens, calibration, and the sensors frame by frame).
+// RECORD  key R or menu "Test Clips" in the running app. The raw frames, before any processing, go to the clips folder
+//         as <yyyy-mm-dd_hhmmss>.mov with a .json next to it (camera, lens, calibration, and the sensors frame by frame).
 //         60 s at most, then it stops by itself. A red dot shows in the window while it records.
 // REPLAY  LiveSplat <set> <out> clip <clip.mov> [every=2] [pre=120] [frames=shown|all] [dump=10,200] [max=seconds] [movie=hevc|prores|none] [size=1280x720|1920x1080]
 //         every: seconds between stills · pre: frames of run-in on the clip's first frame, so the set is fitted before the clip starts
@@ -14,8 +14,8 @@
 //         dump: clip frames kept without loss (raw and finished) · max: only the first seconds.
 //         Any switch given in the environment (FINISH=0, HOUR=9 ...) wins over the recorded one: that is how one clip is tried on new settings.
 //
-// PRIVACY the clips show the owner's face and home. A clip made from the camera is marked private and lives in private/clips/ (ignored by git;
-//         recording refuses to start if git does not ignore it). Replay of a private clip writes only under private/clips/out/ and refuses
+// PRIVACY the clips show the owner's face and home. A clip made from the camera is marked private and lives in the clips folder (ignored by git;
+//         recording refuses to start if git does not ignore it). Replay of a private clip writes only in its out subfolder and refuses
 //         any other folder. Nothing here opens a network connection, and a replay never reaches the virtual camera.
 import AppKit
 import SwiftUI
@@ -35,13 +35,15 @@ var clipLidSeen: Double?                // frames queue only: the lid angle the 
 var clipReplay: ClipTimeline?           // frames queue only: when set, the sensors answer from the recorded clip, not from the Mac
 
 enum ClipPaths {
+    static let directory = NSString.path(withComponents: ["private", "clips"])
+
     /// The repo the set belongs to: the first folder above the set that has .git. Clips are only ever written inside it.
     static func repo(set directory: String = platesDir) -> URL? {
         var u = URL(fileURLWithPath: real(directory))
         for _ in 0..<6 { u = u.deletingLastPathComponent(); if FileManager.default.fileExists(atPath: u.appendingPathComponent(".git").path) { return u } }
         return nil
     }
-    /// The path with links followed, also when its last folders do not exist yet (a link must not lead a private picture out of private/).
+    /// The path with links followed, also when its last folders do not exist yet (a link must not lead a private picture outside the private folder).
     static func real(_ p: String) -> String {
         var u = URL(fileURLWithPath: p).standardizedFileURL, rest: [String] = []
         while !FileManager.default.fileExists(atPath: u.path), u.path != "/" { rest.insert(u.lastPathComponent, at: 0); u = u.deletingLastPathComponent() }
@@ -49,7 +51,7 @@ enum ClipPaths {
         for r in rest { u = u.appendingPathComponent(r) }
         return u.path
     }
-    /// The private/clips folder this path is inside, if it is.
+    /// The private clip folder this path is inside, if it is.
     static func privateRoot(of path: String) -> String? {
         let parts = real(path).split(separator: "/").map(String.init)
         guard parts.count > 1 else { return nil }
@@ -273,9 +275,9 @@ private func startClip(_ d: AppDelegate) {
     func no(_ why: String) { logLine("clip: NOT recording: " + why); d.say("no clip: " + why) }
     // The downloaded app (room inside the bundle) never records: test clips are a development tool and live in the repo only.
     guard !isPackagedApp else { logLine("clip: not recording, test clips are off in the downloaded app"); return }
-    guard let repo = ClipPaths.repo(set: d.engine.activeSetDirectory) else { no("the set is not inside the repo, so there is no private/clips folder"); return }
-    guard ClipPaths.ignored(repo, "private/clips/probe.mov") else { no("git does not ignore private/clips here"); return }
-    let dir = repo.appendingPathComponent("private/clips")
+    guard let repo = ClipPaths.repo(set: d.engine.activeSetDirectory) else { no("the set is not inside the repo, so there is no private clip folder"); return }
+    guard ClipPaths.ignored(repo, ClipPaths.directory + "/probe.mov") else { no("git does not ignore the clips folder here"); return }
+    let dir = repo.appendingPathComponent(ClipPaths.directory)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
     guard free > 3_000_000_000 else { no("less than 3 GB free on the disk"); return }
@@ -311,7 +313,7 @@ private func stopClip(_ d: AppDelegate) {
     clipDisarm(rec, d.engine) { ok, line in
         logLine(line)
         DispatchQueue.main.async {
-            d.say(ok ? "Test clip saved in private/clips" : "Test clip FAILED, see the log")
+            d.say(ok ? "Test clip saved in \(ClipPaths.directory)" : "Test clip FAILED, see the log")
             uiModel?.flash(ok ? Notice(id: "clip-saved", symbol: "checkmark.circle", text: "Test clip saved.")
                               : Notice(id: "clip-failed", symbol: "exclamationmark.triangle", text: "The test clip could not be saved."))
         }
@@ -367,7 +369,7 @@ private var clipBench: ClipRecorder?, clipBenchStopped: ClipRecorder?
 private let clipBenchLock = NSLock(), clipBenchDone = DispatchSemaphore(value: 0)
 func clipBenchRecord(_ e: Engine) {
     guard let p = ProcessInfo.processInfo.environment["CLIP_REC"] else { return }
-    guard ClipPaths.privateRoot(of: p) == nil else { print("clip: CLIP_REC must not point into private/clips (made-up frames are not private)"); exit(3) }
+    guard ClipPaths.privateRoot(of: p) == nil else { print("clip: CLIP_REC must not point into the private clips folder (made-up frames are not private)"); exit(3) }
     let rec = ClipRecorder(url: URL(fileURLWithPath: p + ".mov"), isPrivate: false); rec.keepFirst = true; clipBench = rec
     clipArm(rec, e) { by in clipBenchStop(e, "\(ClipRecorder.maxSeconds) s reached (\(by))") }
     e.queue.sync {}                               // the header is read before the first frame, as in the app
@@ -500,12 +502,12 @@ func runClip() -> Never {
     guard FileManager.default.fileExists(atPath: clip) else { print("clip: no such file \(clip)"); exit(2) }
     let side = (try? Data(contentsOf: URL(fileURLWithPath: clip).deletingPathExtension().appendingPathExtension("json"))).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
 
-    // Privacy first, before one byte is written: a clip from the camera (or one whose origin is not known) leaves its pictures only under private/clips/out/.
+    // Privacy first, before one byte is written: a clip from the camera (or one whose origin is not known) leaves its pictures only in its out subfolder.
     let isPrivate = (side?["private"] as? Bool ?? true) || ClipPaths.privateRoot(of: clip) != nil
     if isPrivate {
-        let root = ClipPaths.privateRoot(of: clip) ?? ClipPaths.repo().map { ClipPaths.real($0.appendingPathComponent("private/clips").path) }
+        let root = ClipPaths.privateRoot(of: clip) ?? ClipPaths.repo().map { ClipPaths.real($0.appendingPathComponent(ClipPaths.directory).path) }
         guard let root, (ClipPaths.real(outDir) + "/").hasPrefix(root + "/out/") else {
-            print("clip: REFUSED. This clip is private (the owner's face and home). Its frames may only be written under \(ClipPaths.privateRoot(of: clip) ?? "<repo>/private/clips")/out/, not \(ClipPaths.real(outDir))."); exit(3)
+            print("clip: REFUSED. This clip is private (the owner's face and home). Its frames may only be written under \(ClipPaths.privateRoot(of: clip) ?? "<repo>/" + ClipPaths.directory)/out/, not \(ClipPaths.real(outDir))."); exit(3)
         }
     }
 

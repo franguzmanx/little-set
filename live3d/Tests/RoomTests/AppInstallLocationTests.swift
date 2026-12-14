@@ -17,7 +17,7 @@ final class AppInstallLocationTests: XCTestCase {
         XCTAssertTrue(AppInstallLocation.needsMoveToApplications(bundleURL: dmg, hasEmbeddedExtension: true, environment: [:]))
         XCTAssertTrue(AppInstallLocation.isTemporaryMountOrTranslocated(dmg))
 
-        let translocated = URL(fileURLWithPath: "/private/var/folders/xx/abc/T/AppTranslocation/1234/d/Little Set.app", isDirectory: true)
+        let translocated = URL(fileURLWithPath: "/var/folders/xx/abc/T/AppTranslocation/1234/d/Little Set.app", isDirectory: true)
         XCTAssertTrue(AppInstallLocation.needsMoveToApplications(bundleURL: translocated, hasEmbeddedExtension: true, environment: [:]))
         XCTAssertTrue(AppInstallLocation.isTemporaryMountOrTranslocated(translocated))
 

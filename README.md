@@ -1,6 +1,6 @@
 # Little Set
 
-![Little Set: a realistic, relightable 3D room behind you on macOS video calls](DOCS/cover.jpg)
+![Sample Studio, the included CC0 room](examples/sample-room/beauty.jpg)
 
 A native macOS virtual camera app that puts a realistic, relightable 3D room behind you on video calls. Video processing runs 100% locally on Apple silicon: your camera feed is never uploaded to Little Set servers (it only goes to the video call app you choose).
 
@@ -74,12 +74,18 @@ macOS requires an Apple Developer signing team to activate a CoreMediaIO Camera 
 
 ## 4. What talks to the network
 
-Your camera feed and 3D rendering never touch a server. In official signed builds (`isOfficialBuild`), only these four features make network requests, and you can inspect every line directly:
+Little Set processes live camera frames, the person mask and the final composite on your Mac. It sends the result to the video call app you choose. Little Set never uploads live camera frames.
 
-1. **Account sign-in & offline license verification** ([`live3d/Sources/Account/AccountService.swift`](live3d/Sources/Account/AccountService.swift)): Only runs when you explicitly sign in or check a purchase against `littleset.com`. Entitlement tokens are verified locally with Ed25519 so purchased Macs work offline.
+**Custom Rooms** uses a remote service when you create or edit a room. It receives the prompt you submit and, if you choose a photo or edit a local room, the selected photo or the room's background image. The app screens images on your Mac before upload. The server screens them again for people before generation. You can request previews, refine them, start or cancel a build, and delete a room from your cloud library. The app checks job progress and downloads room files using signed links.
+
+For eligible accounts, the app can automatically refresh your room balance and sync your cloud library when it opens or becomes active again. It also contacts the service when you buy more rooms. Loading a room from a local folder requires no upload. [Custom Rooms client](live3d/Sources/LiveSplat/RemoteRoomMaker.swift) · [Refresh triggers](live3d/Sources/LiveSplat/AppUI.swift)
+
+Official signed builds also use the network for these features.
+
+1. **Account sign-in & offline license verification** ([`live3d/Sources/Account/AccountService.swift`](live3d/Sources/Account/AccountService.swift)): The app signs you in and refreshes purchase status through `littleset.com`. Entitlement tokens are verified locally with Ed25519 so purchased Macs work offline.
 2. **Anonymous usage counts (opt-out)** ([`live3d/Sources/Account/Usage.swift`](live3d/Sources/Account/Usage.swift), `/api/app-event`): Enabled by default in official signed builds and can be turned off in Settings. Uses a strict allow-list of event names (`app_opened`, `room_changed`, `call_camera_connected`, `app_error`, `app_crash`), random install ID, and never sends video, names, or file paths. Off in source builds and forks.
 3. **Crash summaries & user-initiated feedback** ([`live3d/Sources/LiveSplat/Diagnostics.swift`](live3d/Sources/LiveSplat/Diagnostics.swift), `/api/app-feedback`): Feedback is sent only when you press Send in the official app, with home paths and tokens scrubbed by `UsageReporter.sanitize`. Off in source builds and forks.
-4. **App updates** ([`live3d/Sources/LiveSplat/Updater.swift`](live3d/Sources/LiveSplat/Updater.swift)): Sparkle 2 checks `littleset.com/downloads/appcast.xml` in official signed builds and never installs while a call is active. Off in source builds and forks.
+4. **App updates** ([`live3d/Sources/LiveSplat/Updater.swift`](live3d/Sources/LiveSplat/Updater.swift)): Sparkle 2 checks `littleset.com/appcast.xml` in official signed builds and never installs while a call is active. Off in source builds and forks.
 
 ---
 

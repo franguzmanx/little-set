@@ -1490,7 +1490,9 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
 func startCapture(_ d: AppDelegate) -> Bool {
     let env = ProcessInfo.processInfo.environment
     guard let shot = env["SHOT"] else { return false }
-    let photo = env["SHOT_PHOTO"] ?? URL(fileURLWithPath: platesDir).appendingPathComponent("../../web/public/photos/ba-before-2.webp").standardizedFileURL.path
+    let site = URL(fileURLWithPath: platesDir).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("web")
+    let photo = env["SHOT_PHOTO"] ?? site.appendingPathComponent("public/photos/ba-before-2.webp").path
     guard let src0 = CIImage(contentsOf: URL(fileURLWithPath: photo)) else { print("shot: cannot read \(photo)"); exit(2) }
     if env["NOTICE"] == nil { Notice.forced = "none" }          // no camera is open here: the "no camera" notice would be wrong
     let engine = d.engine

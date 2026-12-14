@@ -5,7 +5,7 @@ build/
 out/
 places/
 vendor/
-private/
+private
 __pycache__/
 .venv/
 *.xcodeproj/

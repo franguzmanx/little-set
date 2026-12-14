@@ -7,7 +7,7 @@ import Vision
 func runPhotometryCheck() throws {
     let dir=URL(fileURLWithPath:args[4],isDirectory:true)
     guard let repo = ClipPaths.repo(),
-          ClipPaths.real(dir.path).hasPrefix(repo.appendingPathComponent("private/clips/out").path + "/")
+          ClipPaths.real(dir.path).hasPrefix(repo.appendingPathComponent(ClipPaths.directory).appendingPathComponent("out").path + "/")
     else { throw CocoaError(.fileWriteNoPermission) }
     if FileManager.default.fileExists(atPath:dir.appendingPathComponent("fixture.json").path) {
         try checkFixture(dir)

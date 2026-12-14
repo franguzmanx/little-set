@@ -1,5 +1,5 @@
 // The real HTTP client against a stub URLProtocol that answers as the deployed routes do
-// (web/app/api/desktop/token/route.ts and entitlement/route.ts). No request leaves the process.
+// (desktop token and entitlement routes). No request leaves the process.
 import Testing
 import Foundation
 @testable import LittleSetAccount

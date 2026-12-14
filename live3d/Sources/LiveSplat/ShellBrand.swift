@@ -1,15 +1,21 @@
-// The brand inside the app: the glyph (brand/logo/final/svg/glyph-black.svg, drawn from its one path, so no file has to ship
-// with the binary), the app icon, and the standard About panel. One weight, one colour; the menu bar glyph is a template image,
-// so macOS tints it like every other menu bar extra.
 import AppKit
 import SwiftUI
 
 enum Brand {
-    /// glyph-black.svg, viewBox 0 0 512 512: a rounded screen with a person in front of it.
-    static let glyphPath = "M166 117H346C395.71 117 436 157.29 436 207V305C436 351.67 400.48 390.04 355 394.56V372.32C355 367.59 354.6 362.95 353.83 358.44C379.94 354.65 400 332.17 400 305V207C400 177.18 375.82 153 346 153H166C136.18 153 112 177.18 112 207V305C112 332.17 132.06 354.65 158.17 358.44C157.4 362.95 157 367.59 157 372.32V394.56C111.52 390.04 76 351.67 76 305V207C76 157.29 116.29 117 166 117ZM238.72 308.6H273.28C308.47 308.6 337 337.13 337 372.32V394.99C337 395 337 395 336.99 395H175.01C175 395 175 395 175 394.99V372.32C175 337.13 203.53 308.6 238.72 308.6ZM256 188.6C285.82 188.6 310 212.78 310 242.6C310 272.42 285.82 296.6 256 296.6C226.18 296.6 202 272.42 202 242.6C202 212.78 226.18 188.6 256 188.6Z"
-
-    /// The glyph as a path in SVG coordinates (y down). Absolute M, L, H, V, C, Z only: what the brand file uses.
+    // A simple video camera for source builds. Distributors can supply a single
+    // SVG path in the app resources without changing the drawing code.
+    private static let fallback = "M48 128H320V384H48ZM352 208L464 144V368L352 304Z"
     static let glyph: CGPath = {
+        if let url = Bundle.main.url(forResource: "MenuGlyph", withExtension: "path"),
+           let data = try? String(contentsOf: url, encoding: .utf8) {
+            let path = parseGlyph(data.trimmingCharacters(in: .whitespacesAndNewlines))
+            if !path.boundingBoxOfPath.isEmpty { return path }
+        }
+        return parseGlyph(fallback)
+    }()
+
+    /// SVG coordinates (y down), absolute M, L, H, V, C and Z commands.
+    private static func parseGlyph(_ glyphPath: String) -> CGPath {
         let p = CGMutablePath()
         var nums: [CGFloat] = [], cmd: Character = " ", cur = CGPoint.zero, num = ""
         func flushNumber() { if let v = Double(num) { nums.append(CGFloat(v)) }; num = "" }
@@ -36,7 +42,7 @@ enum Brand {
         }
         flushNumber(); run()
         return p
-    }()
+    }
 
     /// The menu bar extra: the glyph, about as tall as a system symbol, as a template image.
     static func menuBarImage() -> NSImage {
@@ -54,13 +60,10 @@ enum Brand {
         return img
     }
 
-    /// The app icon. The installed app has it in its bundle (tools/install-live.py copies LittleSet.icns); a development build
-    /// and the off-screen shots read the same picture from the brand folder of the repo.
-    static let appIcon: NSImage? = {
-        if Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") != nil { return NSApp.applicationIconImage }
-        if let repo = ClipPaths.repo(), let img = NSImage(contentsOf: repo.appendingPathComponent("brand/logo/final/png/app-icon-256.png")) { return img }
-        return nil
-    }()
+    static var appIcon: NSImage? {
+        guard Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") != nil else { return nil }
+        return NSApp.applicationIconImage
+    }
 
     /// "Version 0.1 (412)", or "Development build" for a build the installer has not stamped.
     static var versionLine: String {

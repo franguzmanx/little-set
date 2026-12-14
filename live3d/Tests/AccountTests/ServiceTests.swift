@@ -1,4 +1,4 @@
-// The account service with a fake browser and a fake website. Ported from experiments/auth/proto; the free-minutes
+// The account service with a fake browser and a fake website. The free-minutes
 // tests are left out because the app does not count minutes yet.
 import Testing
 import Foundation

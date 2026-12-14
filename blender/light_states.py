@@ -1,5 +1,5 @@
 """light_states.py - the light states of a set, each one ONLY a mix of its separate passes: a level and a colour temperature per pass.
-Usage: brand/logo/.venv/bin/python -I blender/light_states.py <set dir> [--write] [--list]
+Usage: python3 -I blender/light_states.py <set dir> [--write] [--list]
   --write   put the recipes into <set dir>/set.json as "states" (name -> pass -> {"level", "kelvin"}) and save beauty.png (the default state)
   --list    print the recipes as a table
 
@@ -13,7 +13,7 @@ Where the kelvins come from: the direct sun's is computed from its elevation (bl
 ozone at the Kasten-Young air mass, then McCamy's CCT; the table is in that file). The others are textbook values written from memory on
 2026-11-23, not looked up again: overcast sky 6500 K (CIE D65); light from a clear blue sky without the sun 9000 to 15000 K; dusk after sunset
 9000 to 12000 K; a warm white household lamp 2700 to 3000 K.
-Needs OpenEXR, numpy and Pillow (the venv in brand/logo has them).
+Needs OpenEXR, numpy and Pillow.
 """
 import sys, os, json
 import numpy as np
