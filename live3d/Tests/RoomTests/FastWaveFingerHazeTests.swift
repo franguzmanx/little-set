@@ -219,6 +219,23 @@ final class FastWaveFingerHazeTests: XCTestCase {
         for x in 984...1007 {
             XCTAssertEqual(rgb(clean, width: w, x: x, y: 400).x, 1, accuracy: 0.01)
         }
+
+        // A slight exposure change during a matte dropout should not
+        // erase a moving curl or leave pigment at its old position.
+        _ = try render(nil, photo, mask)
+        _ = try render(face, photo, mask)
+        let brighter = try makeImage(width: w, height: h) { x, y in
+            let original = sample(x - 2, y, mask: false)
+            return gray(original.x * 1.17)
+        }
+        let adjusted = try render(face, brighter, dropped)
+        XCTAssertEqual(rgb(adjusted, width: w, x: 1001, y: 400).x,
+                       rgb(hair, width: w, x: 999, y: 400).x, accuracy: 0.12)
+        XCTAssertEqual(rgb(adjusted, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
+        let uncovered = try render(face, stripes, dropped)
+        for x in 984...1007 {
+            XCTAssertEqual(rgb(uncovered, width: w, x: x, y: 400).x, 1, accuracy: 0.01)
+        }
     }
 
     func testIsolatedDiagonalBesideTheTempleCannotSeedAHairPatch() throws {

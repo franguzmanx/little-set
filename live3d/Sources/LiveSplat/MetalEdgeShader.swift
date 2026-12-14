@@ -503,7 +503,7 @@ float4 roomPixel(Tex base, Tex old, Tex grain, float2 q, constant float4 *u) {
 }
 struct HairSample {
     uint frame;
-    uchar4 camera;
+    uchar4 camera; // Square-root RGB and coverage before temporal filtering.
     uchar4 subject;
 };
 
@@ -874,17 +874,44 @@ float4 resolveHair(float4 subject, Tex photo, Tex lines, float2 q, float2 line, 
     return mix(subject, float4(pigment, coverage), confidence);
 }
 
+// Fit premultiplied foreground and opacity to camera brightness, with
+// the current camera sample at delta zero. A plain average would mix a
+// dark strand with its lighter neighbors on every pass through history.
+struct HairFit {
+    float4 sum;
+    float4 product;
+    float2 moments;
+    float mass;
+};
+
+void addHairSample(thread HairFit &fit, float4 value, float delta, float weight) {
+    fit.sum += weight * value;
+    fit.product += weight * delta * value;
+    fit.moments += weight * float2(delta, delta * delta);
+    fit.mass += weight;
+}
+
+float4 fitHair(HairFit fit, float noise, float gain) {
+    float mass = max(fit.mass, .001);
+    float4 mean = fit.sum / mass;
+    float2 moments = fit.moments / mass;
+    float4 covariance = fit.product / mass - mean * moments.x;
+    float variance = max(0.0, moments.y - moments.x * moments.x);
+    float4 value = saturate(mean - covariance * (gain * moments.x / (noise + variance)));
+    value.rgb = min(value.rgb, value.a);
+    return value;
+}
+
 // Match observed strands before compositing the new room. Marginalize over
 // small displacements: a single winning sample can jump between two curls.
 void writeEdge(texture2d<float, access::write> output, device HairSample *samples,
                device const HairSample *previous,
                uint frame, uint2 p, float4 subject, Tex photo, float2 line, float4 face,
-               float support, float backdropConfidence) {
+               float support, float backdropConfidence, float textureSupport) {
     float2 q = float2(p) + .5;
     float2 offset = (q - face.xy) / max(face.zw, float2(1));
     if (face.z > 0 && abs(offset.x) < 1.35 && offset.y > -.65 && offset.y < 1.7) {
         uint index = p.y * output.get_width() + p.x;
-        float4 observed = float4(sqrt(saturate(rgbAt(photo, q))), saturate(line.r));
         float head = smoothstep(-.46, -.21, offset.y) * (1.0 - smoothstep(1.0, 1.35, abs(offset.x)))
             * (1.0 - smoothstep(1.35, 1.7, offset.y));
         // Trust an optical solve at a missing tip or beside the cheek.
@@ -900,6 +927,8 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
             subject += float4(.012, .012, .012, 1) * gain;
             subject *= anchor;
         }
+        // Do not let coverage inherited from history count as a fresh detection.
+        float4 observed = float4(sqrt(saturate(rgbAt(photo, q))), saturate(subject.a));
         // Save opaque and empty neighbors too, so the next frame can
         // match either side of a moving contour across a matte dropout.
         if ((line.g > 0 || line.r > .001 || subject.a > 0) && (line.g < .995 || anchor < 1.0)) {
@@ -908,39 +937,49 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
             // Fade the color tolerance continuously. A tiny amount of
             // coverage should behave like a missing matte sample.
             float strict = 1.0 - smoothstep(0.0, .035, subject.a);
-            float4 estimate = 0;
-            float mass = 0;
+            float tolerance = clamp(.11 * high(observed.rgb), .028, .065);
+            HairFit fit = {};
             for (int y = -radius; y <= radius; y++) {
                 for (int x = -radius; x <= radius; x++) {
-                    int2 atPixel = int2(p) + int2(x, y);
+                    // Keep consecutive taps near the strand. Space the
+                    // outer taps farther apart for faster movement.
+                    int2 shift = int2(x, y);
+                    int2 displacement = 2 * shift - clamp(shift, int2(-3), int2(3));
+                    int2 atPixel = int2(p) + displacement;
                     if (any(atPixel < 0) || any(atPixel >= size)) continue;
                     HairSample old = previous[atPixel.y * size.x + atPixel.x];
                     if (old.frame != frame - 1) continue;
-                    float4 delta = observed - float4(old.camera) / 255.0;
+                    float4 camera = float4(old.camera) / 255.0;
+                    float3 delta = observed.rgb - camera.rgb;
                     float distance = float(x*x + y*y) / float(radius * radius);
-                    float weight = exp2(-245.0 * dot(delta.rgb, delta.rgb)
-                                        -25.0 * delta.a * delta.a - 2.6 * distance);
-                    // Without current coverage a similar but newly exposed
-                    // background pattern must not inherit an old strand.
-                    weight *= 1.0 - strict * smoothstep(.018, .032, high(abs(delta.rgb)));
+                    float weight = exp2(-112.0 * dot(delta, delta) - 1.8 * distance);
+                    // Accept exposure drift on the first missing frame.
+                    // Subsequent dropouts require a closer camera match.
+                    float limit = mix(.015, tolerance, smoothstep(.0, .08, camera.a));
+                    weight *= 1.0 - strict * smoothstep(.5 * limit, limit, high(abs(delta)));
                     float4 prior = float4(old.subject) / 255.0;
-                    estimate += weight * float4(prior.rgb * prior.rgb, prior.a);
-                    mass += weight;
+                    float brightness = dot(delta, float3(.25, .5, .25));
+                    addHairSample(fit, float4(prior.rgb * prior.rgb, prior.a), brightness, weight);
                 }
             }
-            float confidence = smoothstep(.001, .15, mass);
-            float4 prior = estimate / max(mass, .001);
+            float confidence = smoothstep(.001, .11, fit.mass);
+            float4 prior = fitHair(fit, .00012, 1.0);
             float detail = smoothstep(.01, .07, line.r);
             float recovery = smoothstep(.01, .25, subject.a - prior.a) * detail;
-            float keep = confidence * mix(.985, .92, recovery);
+            float keep = confidence * mix(.986, .95, recovery);
             // Keep a visible strand through a dropout. Release history
             // when the camera clears or an isolated spur loses support.
-            float visible = max(smoothstep(0.0, .012, line.r), smoothstep(0.0, .08, line.g));
-            float supported = mix(.86 * (1.0 - smoothstep(.25, .8, line.g)), 1.0, anchor);
+            float visible = max(smoothstep(0.0, .006, line.r), smoothstep(0.0, .04, line.g));
+            float supported = mix(.94 * (1.0 - smoothstep(.25, .8, line.g)), 1.0, anchor);
             keep *= mix(1.0, visible * supported, smoothstep(0.0, .08, prior.a - subject.a));
+            // An isolated background line may still match its own color
+            // after the head moves away. Require neighboring texture to
+            // carry unsupported strands across a prolonged dropout.
+            float evidence = max(textureSupport, smoothstep(.0, .12, subject.a));
+            keep *= mix(.88, 1.0, evidence);
             subject = mix(subject, prior, keep);
             float opaque = smoothstep(.70, .995, line.g) * anchor;
-            subject = mix(subject, float4(rgbAt(photo, q), 1), opaque * .34);
+            subject = mix(subject, float4(rgbAt(photo, q), 1), opaque * .22);
         }
         float4 encoded = float4(sqrt(saturate(subject.rgb)), saturate(subject.a));
         samples[index] = HairSample{frame, uchar4(round(observed * 255.0)), uchar4(round(encoded * 255.0))};
@@ -954,7 +993,7 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
         subject.rgb *= ratio * ratio;
         // Recover opacity only on narrow ridges still visible in the
         // filtered subject. Never feed the extra absorption into history.
-        float boost = head * smoothstep(.025, .24, subject.a) * min(.16, max(narrow, 0.0) * 1.35);
+        float boost = head * smoothstep(.02, .19, subject.a) * min(.25, max(narrow, 0.0) * 1.9);
         subject.a += (1.0 - subject.a) * boost;
     }
     output.write(subject, p);
@@ -984,7 +1023,8 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     // A gap between locks should not cut a moving strand into pieces.
     float2 cell = q / 8.0;
     float4 backdrop = hairBackdrop.sample(border, cell);
-    float support = hairSupport.sample(border, cell).r;
+    float2 localSupport = hairSupport.sample(border, cell).rg;
+    float support = localSupport.r;
     if (support < 1.0) {
         // Let a curl borrow support from neighboring textured patches.
         // An isolated object against a flat wall lacks that context.
@@ -1036,7 +1076,8 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float4 hair = float4(0);
         if (backdrop.a > .001)
             hair = resolveHair(hair, photo, lines, q, here, backdrop);
-        writeEdge(output, samples, previous, frame, p, hair * (1.0 - seam), photo, here, face, support, backdrop.a);
+        writeEdge(output, samples, previous, frame, p, hair * (1.0 - seam), photo, here, face,
+                  support, backdrop.a, localSupport.g);
         return;
     }
     float v = 0;
@@ -1063,9 +1104,38 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     if (nativeA < .995 && backdrop.a > .001)
         subject = resolveHair(subject, photo, lines, q, here, backdrop);
     seam *= smoothstep(.001, .12, backdrop.a);
-    writeEdge(output, samples, previous, frame, p, subject * (1.0 - seam), photo, here, face, support, backdrop.a);
+    writeEdge(output, samples, previous, frame, p, subject * (1.0 - seam), photo, here, face,
+              support, backdrop.a, localSupport.g);
 }
+
+// When reducing the sensor image, integrate the fractional edge before
+// compositing. Use the camera to preserve subpixel detail without pulling
+// the room into the subject. The edge dispatch includes a full guard tile.
+float4 sampleHairEdge(Tex subject, Tex photo, float2 c, float4 face, float scale) {
+    float4 fg = subject.sample(border, c);
+    if (face.z <= 0 || scale >= 1.0 || fg.a >= 1.0) return fg;
+    float2 offset = (c - face.xy) / max(face.zw, float2(1));
+    float head = smoothstep(-.46, -.21, offset.y) * (1.0 - smoothstep(1.0, 1.35, abs(offset.x)))
+        * (1.0 - smoothstep(1.35, 1.7, offset.y));
+    float blend = head * (1.0 - smoothstep(.8, 1.0, fg.a));
+    if (blend <= 0) return fg;
+
+    float radius = min(2.0, sqrt(1.0 / scale - 1.0) * 2.2);
+    float2 limit = float2(photo.get_width(), photo.get_height()) - .5;
+    float center = L(photo, clamp(c, float2(.5), limit));
+    HairFit fit = {};
+    for (int j = -2; j <= 2; j++) {
+        for (int i = -2; i <= 2; i++) {
+            float2 tap = clamp(c + float2(i, j) * radius, float2(.5), limit);
+            float weight = exp2(-.45 * float(i*i + j*j));
+            addHairSample(fit, subject.sample(border, tap), L(photo, tap) - center, weight);
+        }
+    }
+    return mix(fg, fitHair(fit, .001, 1.12), blend);
+}
+
 kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
+                         constant float4 &face [[buffer(14)]],
                          Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
                          device const uint *tileFlags [[buffer(13)]], constant uint4 &placeDims [[buffer(6)]],
                          constant float4 *params [[buffer(9)]], constant float4 &placement [[buffer(10)]],
@@ -1078,7 +1148,7 @@ kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Te
     uint tf = tileFlags[tile.y * placeDims.x + tile.x];
     float3 rgb;
     if (tf & 4u) {
-        float4 fg = subject.sample(border, c);
+        float4 fg = sampleHairEdge(subject, photo, c, face, abs(placement.x));
         rgb = fg.a >= 1.0f ? fg.rgb : (fg.rgb + (1.0f - fg.a) * roomPixel(room, prior, grain, q, params).rgb);
     } else if (tf & 2u) {
         rgb = photo.sample(border, c).rgb;
