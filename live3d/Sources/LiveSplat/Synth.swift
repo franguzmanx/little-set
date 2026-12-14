@@ -369,6 +369,35 @@ func runStageTest() -> Never {
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
     let ext = CGRect(x: 0, y: 0, width: W, height: H), srgb = CGColorSpace(name: CGColorSpace.sRGB)!
     guard let st = Stage(dir: platesDir) else { print("stagetest: \(platesDir) is not a set"); exit(2) }
+    if args[4] == "pan-held-room" {
+        st.zoom = ManualZoom(1.25)
+        st.finish = false
+        st.sway = false
+        // A bright marker on black isolates the projected room from the camera and matte.
+        let plate = st.bg[0].extent
+        let patch = CIImage(color: .white).cropped(to: plate.insetBy(dx: plate.width * 0.46, dy: plate.height * 0.46))
+        let wall = CIImage(color: .black).cropped(to: plate)
+        st.bg = Array(repeating: wall, count: st.bg.count)
+        st.bg[0] = patch.composited(over: wall)
+        let empty = CIImage(color: .black).cropped(to: ext)
+        func measureFrame() {
+            let pixels = grid(st.compose(frame: empty, mask: empty, people: empty))
+            let bright = (0..<(GW * GH)).filter { pixels[4 * $0] > 0.2 }
+            guard !bright.isEmpty else { print("Missing room marker"); exit(2) }
+            let x = Double(bright.reduce(0) { $0 + $1 % GW }) / Double(bright.count * GW)
+            let y = Double(bright.reduce(0) { $0 + $1 / GW }) / Double(bright.count * GH)
+            print("marker", st.heldFrames, x, y)
+        }
+        for _ in 0..<30 {
+            _ = st.compose(frame: empty, mask: empty, people: empty)
+            if st.heldFrames > 0 { break }
+        }
+        measureFrame()
+        st.zoom.pan(right: 0.12, down: 0.08)
+        measureFrame()
+        measureFrame()
+        exit(0)
+    }
     if args[4] == "exposure-zoom" {
         let black = CIImage(color: .black).cropped(to: ext)
         st.tilt = 0; st.tiltNow = 0; st.sway = false

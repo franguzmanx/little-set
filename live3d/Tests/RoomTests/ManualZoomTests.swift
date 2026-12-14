@@ -81,6 +81,34 @@ final class ManualZoomTests: XCTestCase {
         XCTAssertEqual(plain.transform(width: 1280), .identity)
     }
 
+    func testPanMovesTheHeldRoomOnTheNextFrameAndThenHoldsAgain() throws {
+        let sample = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("examples/sample-room")
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: out) }
+
+        // Run the compositor in its executable so main.swift initializes the image kernels.
+        let process = Process(), result = Pipe()
+        process.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("LiveSplat")
+        process.arguments = ["--headless", sample.path, out.path, "stagetest", "pan-held-room"]
+        process.standardOutput = result
+        try process.run()
+        let output = String(decoding: result.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, output)
+        let frames = output.split(separator: "\n").filter { $0.hasPrefix("marker ") }.map {
+            $0.split(separator: " ").dropFirst().compactMap { Double($0) }
+        }
+        guard frames.count == 3, frames.allSatisfy({ $0.count == 3 }) else { return XCTFail(output) }
+        let before = frames[0], after = frames[1], stationary = frames[2]
+        XCTAssertGreaterThan(before[0], 0)
+        XCTAssertEqual(after[0], before[0])
+        XCTAssertEqual(after[1] - before[1], 0.12, accuracy: 0.02)
+        XCTAssertEqual(after[2] - before[2], 0.08, accuracy: 0.03) // Bitmap rows run down.
+        XCTAssertEqual(stationary[0], after[0] + 1)
+        XCTAssertEqual(stationary.dropFirst(), after.dropFirst())
+    }
+
     func testCropWithAFaceNeverShowsOutsideThePicture() {
         let output = CGRect(x: 0, y: 0, width: 1280, height: 720)
         for eyes in [CGPoint(x: 0.02, y: 0.02), CGPoint(x: 0.98, y: 0.95), CGPoint(x: 0.5, y: 0.3)] {

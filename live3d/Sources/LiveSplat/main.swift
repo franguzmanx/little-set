@@ -1918,7 +1918,8 @@ final class Stage {
         }
         let big = bg[0].extent
         let sensorPose = roomSensorTransform
-        let roomTransform = sensorPose.concatenating(zoom.transform(width: W))
+        let crop = zoom.transform(width: W)
+        let roomTransform = sensorPose.concatenating(crop)
         let t = personTransform
         let fr = frame.cropped(to: ext).clampedToExtent()
         let source = nativeCamera.map { CIImage(cvPixelBuffer: $0) } ?? frame
@@ -1932,6 +1933,7 @@ final class Stage {
         let still = tiltNow == tiltWas && rollNow == rollWas && zip(w, target).allSatisfy { $0 == $1 } && (live == nil || roomTiltNow == roomWas) && sx.still
         func makeRoomKey(_ softness: Double) -> String {
             still ? (w.map { String(format: "%.3f", $0) } + [String(format: "%.2f %.1f %.2f", tiltNow, viewHalf, rollNow), mirror ? "m" : "n", dayKey + sx.key + String(format: "%.3f", exteriorDaylight), String(format: "%.2f %.2f %.2f %.2f", softness, lens.detail, outputDetail, plateCleanup)]
+                       + ["zoom \(crop.a) \(crop.tx) \(crop.ty)"]
                        + (live == nil ? [] : [String(format: "splat %.2f", roomTiltNow)])).joined(separator: ",") : ""
         }
         var key = makeRoomKey(effectiveLensSoftness)
