@@ -432,7 +432,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     init(configuration: Configuration) {
         self.configuration = configuration
         let cfg = configuration.sessionConfiguration
-        cfg.timeoutIntervalForRequest = 90
+        cfg.timeoutIntervalForRequest = 120
         cfg.urlCredentialStorage = nil
         cfg.waitsForConnectivity = false
         cfg.httpCookieStorage = nil

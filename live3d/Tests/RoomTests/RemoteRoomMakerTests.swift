@@ -1124,7 +1124,9 @@ final class RemoteRoomMakerTests: XCTestCase {
             XCTFail("Person in local Refine source")
         } catch { XCTAssertEqual(error as? RoomMakerError, .personInPhoto("")) }
         XCTAssertTrue(MockRoomURLProtocol.requests.allSatisfy { $0.method == "GET" && $0.body == nil })
-        _ = try await makeMaker().createEditPreview(sourceRoomURL: room, prompt: "Daylight")
+        let maker = makeMaker()
+        XCTAssertEqual(maker.configuration.sessionConfiguration.timeoutIntervalForRequest, 120)
+        _ = try await maker.createEditPreview(sourceRoomURL: room, prompt: "Daylight")
         XCTAssertEqual(try Data(contentsOf: room.appending(path: "beauty.jpg")), original)
     }
 
