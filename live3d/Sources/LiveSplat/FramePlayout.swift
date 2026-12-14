@@ -4,7 +4,7 @@ import QuartzCore
 
 final class FramePlayout {
     let queue = DispatchQueue(label: "video playout", qos: .userInteractive)
-    private static let period = 1.0 / 30 // format published by the camera extension
+    private static let period = 1.0 / 30 // maximum presentation rate, independent of exposure
     private let slew = period / 20
     private let safety = 0.0005 // leave time to retime and enqueue before the surface expires
     private let deliver: (CMSampleBuffer, Bool, Bool) -> Bool
@@ -31,6 +31,7 @@ final class FramePlayout {
     // inference stalls out of the estimate of the sensor's own frame period.
     private var lastInput: Double?, inputGaps = [Double](), inputPeriod = period
     private var sensorCredit = 0.0, gapCredit = 0.0
+    private var lastFreshHost: CMTime?
     private var lastDelivery: Double?, intervals = [Double](), delays = [Double]()
     private var lastShownPTS: Double?, repeatRun = 0, longestRun = 0, repeatThenJump = 0
     private var repeats = 0, missed = 0, refused = 0
@@ -176,6 +177,7 @@ final class FramePlayout {
         sensorCredit = 0
         gapCredit = 0
         lastShownPTS = nil; repeatRun = 0; longestRun = 0; repeatThenJump = 0
+        lastFreshHost = nil
         lastDelivery = nil
         intervals.removeAll(keepingCapacity:true)
         delays.removeAll(keepingCapacity:true)
@@ -242,14 +244,21 @@ final class FramePlayout {
         lock.unlock()
 
         let host = CMClockGetTime(CMClockGetHostTimeClock())
-        var timing = CMSampleTimingInfo(duration:CMTime(value:1,timescale:30),
+        // The preview may hold a frame across ticks. Send each capture only once
+        // to the camera, even when an exposure or accurate matte takes longer.
+        var duration = CMTime(value: 1, timescale: 30)
+        if fresh {
+            if let lastFreshHost { duration = host - lastFreshHost }
+            lastFreshHost = host
+        }
+        var timing = CMSampleTimingInfo(duration:duration,
             presentationTimeStamp:host, decodeTimeStamp:.invalid)
         var output: CMSampleBuffer?
         guard CMSampleBufferCreateCopyWithNewTiming(allocator:nil,sampleBuffer:frame.sample,
             sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleBufferOut:&output) == noErr, let output else { return }
-        let accepted = deliver(output, preview, reader)
+        let accepted = deliver(output, preview, reader && fresh)
         guard metered else { return }
-        if reader && !accepted { refused += 1 }
+        if reader && fresh && !accepted { refused += 1 }
         let sent = CACurrentMediaTime()
         if fresh {
             if matched, repeatRun > 0, let lastShownPTS, frame.pts-lastShownPTS > 1.5*period { repeatThenJump += 1 }

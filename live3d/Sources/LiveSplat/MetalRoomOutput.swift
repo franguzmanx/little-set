@@ -74,7 +74,12 @@ final class MetalRoomOutput {
     private var memory: (CVPixelBuffer, CVMetalTexture, MTLTexture)?
     private let historyPool: BufPool
     private let inputs: [MTLTexture]
-    private let subject, lines, hairBackdrop: MTLTexture
+    private let subject, lines: MTLTexture
+    private let hairSupport: MTLTexture
+    private var hairBackdrop, previousHairBackdrop: MTLTexture
+    private var hairSamples, previousHairSamples: MTLBuffer
+    private var hairFrame: UInt32 = 0
+    private var hairHistoryValid = false
     private var seeds: [MTLTexture] = []
     private var seedSize = SIMD2<Int>.zero
     private let counts: [MTLBuffer]
@@ -134,12 +139,20 @@ final class MetalRoomOutput {
               let graded = texture(.rgba16Float, width, height),
               let ridge = texture(.rg16Float, sensorWidth, sensorHeight),
               let backdrop = texture(.rgba16Float, (sensorWidth + 7) / 8, (sensorHeight + 7) / 8),
+              let support = texture(.rg16Float, backdrop.width, backdrop.height),
+              let previousBackdrop = texture(.rgba16Float, backdrop.width, backdrop.height),
+              let samples = gpu.makeBuffer(length: sensorWidth * sensorHeight * 12, options: .storageModePrivate),
+              let previousSamples = gpu.makeBuffer(length: samples.length, options: .storageModePrivate),
               let subject = texture(.rgba16Float, sensorWidth, sensorHeight) else { return nil }
         shadowField = field
         receiverDepth = depth
         gradedRoom = graded
         lines = ridge
+        hairSupport = support
         hairBackdrop = backdrop
+        previousHairBackdrop = previousBackdrop
+        hairSamples = samples
+        previousHairSamples = previousSamples
         self.subject = subject
         let n = ((sensorWidth + 15) / 16) * ((sensorHeight + 15) / 16)
         counts = (0..<3).compactMap { _ in gpu.makeBuffer(length: 12, options: .storageModePrivate) }
@@ -247,7 +260,10 @@ final class MetalRoomOutput {
         let wantSeedH = max(1, Int((cameraSize.height * CGFloat(inFrame.seedScale.y)).rounded()))
         guard ensureSeeds(width: wantSeedW, height: wantSeedH) else { return false }
 
-        if memoryOwner != inFrame.record?.owner || memoryGeneration != inFrame.record?.generation { memory = nil }
+        if memoryOwner != inFrame.record?.owner || memoryGeneration != inFrame.record?.generation {
+            memory = nil
+            hairHistoryValid = false
+        }
         memoryOwner = inFrame.record?.owner
         memoryGeneration = inFrame.record?.generation
         let previousWall = memory
@@ -395,12 +411,22 @@ final class MetalRoomOutput {
         var affine = SIMD4(Float(placement.a), Float(placement.d), Float(placement.tx), Float(placement.ty))
         e.setBytes(&affine, length: MemoryLayout.size(ofValue: affine), index: 10)
 
+        // Skip a stamp when history breaks. The mark pass clears every
+        // stamp at startup and on wrap, including pixels outside edge tiles.
+        hairFrame = max(2, hairFrame &+ (hairHistoryValid ? 1 : 2))
+        e.setBuffer(hairSamples, offset: 0, index: 15)
+        e.setBuffer(previousHairSamples, offset: 0, index: 17)
+        e.setBytes(&hairFrame, length: MemoryLayout<UInt32>.size, index: 16)
+
         // 1. Classify tiles from alpha only (zero photo read, zero subject write!).
         kernel("mark")
         e.dispatchThreadgroups(grid, threadsPerThreadgroup: block)
-        e.memoryBarrier(resources: [flags])
+        e.memoryBarrier(resources: [flags, hairSamples, previousHairSamples])
 
-        // 2. Build sparse tile lists and tileFlags (covered, near<=2, near<=8, pure-interior).
+        // 2. Build sparse tile lists and tileFlags (covered, edge, near<=8, pure-interior).
+        let face = inFrame.sensorFace ?? .zero
+        var head = SIMD4<Float>(Float(face.midX), Float(face.midY), Float(face.width), Float(face.height))
+        e.setBytes(&head, length: MemoryLayout.size(ofValue: head), index: 14)
         e.setBuffer(counts[0], offset: 0, index: 0)
         e.setBuffer(tiles[0], offset: 0, index: 1)
         e.setBuffer(counts[1], offset: 0, index: 4)
@@ -438,10 +464,9 @@ final class MetalRoomOutput {
         }
         work("ridge", 1, block)
         e.memoryBarrier(resources: [lines])
-        let face = inFrame.sensorFace ?? .zero
-        var head = SIMD4<Float>(Float(face.midX), Float(face.midY), Float(face.width), Float(face.height))
-        e.setBytes(&head, length: MemoryLayout.size(ofValue: head), index: 14)
+        e.setTexture(hairHistoryValid ? previousHairBackdrop : clearTex, index: 9)
         e.setTexture(hairBackdrop, index: 13)
+        e.setTexture(hairSupport, index: 16)
         kernel("sampleHairBackdrop")
         e.dispatchThreads(MTLSize(width: hairBackdrop.width, height: hairBackdrop.height, depth: 1),
                           threadsPerThreadgroup: halfBlock)
@@ -460,7 +485,7 @@ final class MetalRoomOutput {
             }
             e.setBuffer(tiles[1], offset: 0, index: 5)
         }
-        e.memoryBarrier(resources: [seeds[0], seeds[1], hairBackdrop])
+        e.memoryBarrier(resources: [seeds[0], seeds[1], hairBackdrop, hairSupport])
         work("edges", 0, block)
 
         if let freshWall {
@@ -494,6 +519,9 @@ final class MetalRoomOutput {
         }
         cb.commit()
         committed = true
+        swap(&hairBackdrop, &previousHairBackdrop)
+        swap(&hairSamples, &previousHairSamples)
+        hairHistoryValid = face.width > 0
         if let updated, let record = inFrame.record {
             // A hand can need this particular observation before our completion
             // callback reaches the frames queue. Resolve only on that transition.

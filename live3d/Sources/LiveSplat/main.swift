@@ -79,7 +79,8 @@ let mode = args.count > 3 ? args[3] : nil
 let benchModes: Set<String> = ["clip", "synth", "stagetest", "photometry-check", "cameras", "lighttest", "roomtest"]
 // The live look the installer launches with (tools/install-live.py: CAM_BLOOM=0 CAM_VEIL=0) is the default of the live app, so a
 // double click gives the same picture. A value set in the environment still wins. The test benches keep their own switches.
-if mode.map({ !benchModes.contains($0) }) ?? true { setenv("CAM_BLOOM", "0", 0); setenv("CAM_VEIL", "0", 0) }
+let liveOutput = mode.map { !benchModes.contains($0) } ?? true
+if liveOutput { setenv("CAM_BLOOM", "0", 0); setenv("CAM_VEIL", "0", 0) }
 if let mode, benchModes.contains(mode) || flags.contains("--headless") {
     let application = NSApplication.shared
     application.setActivationPolicy(.prohibited)
@@ -96,7 +97,7 @@ if let mode, benchModes.contains(mode) || flags.contains("--headless") {
     fputs("Missing headless check.\n", stderr)
     exit(2)
 }
-guard let replaySize = ReplaySize.resolve(args) else {
+guard let replaySize = ReplaySize.resolve(args, live: liveOutput) else {
     fputs("clip: choose one size=1280x720 or size=1920x1080\n", stderr)
     exit(2)
 }
@@ -2760,14 +2761,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var matteGeneration: UInt64?
 
     private func replacementMatte(at now: Double, generation: UInt64?) -> VNGeneratePersonSegmentationRequest? {
-        guard matteGeneration != generation || now >= nextQualityCheck else { return nil }
+        guard generation != matteGeneration || now >= nextQualityCheck else { return nil }
         matteGeneration = generation
         nextQualityCheck = now + 1
-        // Only an explicit preference can reduce mask quality.
+        // Only an explicit balanced preference trades detail for throughput.
         let balanced = UserDefaults.standard.string(forKey: "MatteQuality") == "balanced"
         let quality: VNGeneratePersonSegmentationRequest.QualityLevel = balanced ? .balanced : .accurate
-        guard quality != fineSeg.qualityLevel else { return nil }
-        return Self.visionRequest(quality)
+        return quality == fineSeg.qualityLevel ? nil : Self.visionRequest(quality)
     }
 
     var steady = true, lastMatte: CIImage?, lastSmall: CIImage?
@@ -2839,12 +2839,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     private let pendingLock = NSCondition()
     private var pending = 0
-    lazy var segmentation: VNGeneratePersonSegmentationRequest = {
-        let r = VNGeneratePersonSegmentationRequest()
-        r.qualityLevel = .balanced
-        r.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        return r
-    }()
+    private lazy var segmentation = Engine.visionRequest(.accurate)
     var plates: [Plate] = []
     var plateIndex = 0
     var onControlsChange: (() -> Void)?
@@ -3264,7 +3259,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             logLine("ERROR no camera"); return
         }
         session.addInput(input)
-        configureCaptureQuality()
+        selectCapturePreset()
         cameraID = cam.uniqueID; cameraName = cam.localizedName; setLens(cam)
         let out = AVCaptureVideoDataOutput()
         out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
@@ -3448,9 +3443,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         var matte: CVPixelBuffer?
         var requestSeconds = 0.0
         func performMatte(_ request: VNGeneratePersonSegmentationRequest) throws {
-            let before = CACurrentMediaTime()
+            let before = frameMeter != nil || onReplayVision != nil ? CACurrentMediaTime() : nil
             try frameSequence.perform([request], on: pb)
-            requestSeconds += CACurrentMediaTime() - before
+            if let before { requestSeconds += CACurrentMediaTime() - before }
         }
         var depthTask: ForegroundRescue.DepthTask?
         if renderRoom, stage != nil {

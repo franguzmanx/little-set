@@ -110,7 +110,7 @@ final class VirtualCamNameTests: XCTestCase {
 
     func testNV12SinkSampleProducesRec709VideoRangeWithoutDisplayImmediately() throws {
         var pb: CVPixelBuffer?
-        XCTAssertEqual(CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pb), kCVReturnSuccess)
+        XCTAssertEqual(CVPixelBufferCreate(nil, 1920, 1080, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pb), kCVReturnSuccess)
         let pixelBuffer = try XCTUnwrap(pb)
         var fmt: CMVideoFormatDescription?
         XCTAssertEqual(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &fmt), noErr)
@@ -125,11 +125,20 @@ final class VirtualCamNameTests: XCTestCase {
         var nv12Fmt: CMVideoFormatDescription?
         let out = try XCTUnwrap(VirtualCam.makeNV12Sample(from: sample, transfer: &transfer, pool: &pool, poolSize: &size, format: &nv12Fmt))
         let outPB = try XCTUnwrap(CMSampleBufferGetImageBuffer(out))
+        XCTAssertEqual(CVPixelBufferGetWidth(outPB), 1920)
+        XCTAssertEqual(CVPixelBufferGetHeight(outPB), 1080)
         XCTAssertEqual(CVPixelBufferGetPixelFormatType(outPB), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let outFmt = try XCTUnwrap(CMSampleBufferGetFormatDescription(out))
         XCTAssertEqual(CMFormatDescriptionGetMediaSubType(outFmt), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let tf = CVBufferCopyAttachment(outPB, kCVImageBufferTransferFunctionKey, nil) as? String
         XCTAssertEqual(tf, kCVImageBufferTransferFunction_ITU_R_709_2 as String)
+
+        let legacy = try XCTUnwrap(VirtualCam.makeNV12Sample(from: out, transfer: &transfer, pool: &pool,
+            poolSize: &size, format: &nv12Fmt, target: CMVideoDimensions(width: 1280, height: 720)))
+        let scaled = try XCTUnwrap(legacy.imageBuffer)
+        XCTAssertEqual(CVPixelBufferGetWidth(scaled), 1280)
+        XCTAssertEqual(CVPixelBufferGetHeight(scaled), 720)
+        XCTAssertEqual(legacy.presentationTimeStamp, sample.presentationTimeStamp)
     }
 
     func testStaleCallAppsDetectsAppsLaunchedBeforeCameraActivationAndClearsAfterRelaunch() {

@@ -1,13 +1,13 @@
-// The "Little Set" camera other apps see. It has two streams: the one apps read, and a sink the Little Set app writes its finished
-// frames into. Both advertise 1280x720 420v (NV12, ITU-R BT.709) matching MacBook Pro Camera so Mac Catalyst apps (WhatsApp),
-// WebRTC browsers (Chrome/Gather/Meet), Discord, Zoom, and FaceTime ingest frames natively without color-conversion failures.
+// The app writes full HD to the sink. Readers negotiate one shared source
+// format. Both use video-range NV12 with Rec. 709 colorimetry.
 import Foundation
 import CoreMediaIO
 import CoreText
 import CoreGraphics
 import VideoToolbox
 
-let camW: Int32 = 1280, camH: Int32 = 720, camFPS: Int32 = 30
+private let fastest = CMTime(value: 1, timescale: 30)
+private let slowest = CMTime(value: 1, timescale: 15)
 /// The name call apps show. The app finds the camera by it: keep it equal to `VirtualCam.deviceName` (live3d, checked by RoomTests).
 let cameraName = "Little Set"
 
@@ -28,26 +28,37 @@ private func attachRec709(_ pb: CVPixelBuffer) {
 final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
     private(set) var device: CMIOExtensionDevice!
     private var source: StreamSource!, sink: StreamSource!
-    private var readers = 0, sinkOn = false, lastFrame: UInt64 = 0
+    private var readers = 0, lastFrame: UInt64 = 0
     private var timer: DispatchSourceTimer?
     private let q = DispatchQueue(label: "camera.frames", qos: .userInteractive)
-    private var format: CMFormatDescription!
+    private var format: CMFormatDescription { source.formats[source.index].formatDescription }
+    private var camW: Int32 { CMVideoFormatDescriptionGetDimensions(format).width }
+    private var camH: Int32 { CMVideoFormatDescriptionGetDimensions(format).height }
     private var card: CVPixelBuffer?
     private var transfer: VTPixelTransferSession?
     private var nv12Pool: CVPixelBufferPool?
+    private var nextPTS: Double?
+    private var sinkGeneration = 0
+
+    private static func streamFormat(_ width: Int32, _ height: Int32) -> CMIOExtensionStreamFormat {
+        var description: CMVideoFormatDescription?
+        let status = CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault,
+            codecType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            width: width, height: height, extensions: rec709FormatExtensions(),
+            formatDescriptionOut: &description)
+        guard status == noErr, let description else { preconditionFailure("Invalid camera format") }
+        return CMIOExtensionStreamFormat(formatDescription: description, maxFrameDuration: slowest,
+                                         minFrameDuration: fastest, validFrameDurations: nil)
+    }
 
     init(localizedName: String) {
         super.init()
         device = CMIOExtensionDevice(localizedName: localizedName, deviceID: UUID(uuidString: "6B1D9E0A-52C1-4A7E-9C11-2D0A5F3B7E01")!, legacyDeviceID: nil, source: self)
-        CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault,
-                                       codecType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                                       width: camW, height: camH,
-                                       extensions: rec709FormatExtensions(),
-                                       formatDescriptionOut: &format)
-        let dur = CMTime(value: 1, timescale: camFPS)
-        let sf = CMIOExtensionStreamFormat(formatDescription: format, maxFrameDuration: dur, minFrameDuration: dur, validFrameDurations: nil)
-        source = StreamSource(name: cameraName, id: UUID(uuidString: "6B1D9E0A-52C1-4A7E-9C11-2D0A5F3B7E02")!, format: sf, direction: .source, device: device)
-        sink = StreamSource(name: cameraName + " in", id: UUID(uuidString: "6B1D9E0A-52C1-4A7E-9C11-2D0A5F3B7E03")!, format: sf, direction: .sink, device: device)
+        let fullHD = Self.streamFormat(1920, 1080)
+        source = StreamSource(name: cameraName, id: UUID(uuidString: "6B1D9E0A-52C1-4A7E-9C11-2D0A5F3B7E02")!,
+                              formats: [fullHD, Self.streamFormat(1280, 720)], direction: .source, device: device)
+        sink = StreamSource(name: cameraName + " in", id: UUID(uuidString: "6B1D9E0A-52C1-4A7E-9C11-2D0A5F3B7E03")!,
+                            formats: [fullHD], direction: .sink, device: device)
         try? device.addStream(source.stream); try? device.addStream(sink.stream)
         VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &transfer)
         if let transfer {
@@ -55,6 +66,11 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
             VTSessionSetProperty(transfer, key: kVTPixelTransferPropertyKey_DestinationTransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
             VTSessionSetProperty(transfer, key: kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         }
+        prepareOutput()
+    }
+
+    private func prepareOutput() {
+        nv12Pool = nil
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferWidthKey as String: Int(camW),
@@ -63,6 +79,33 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
         ]
         CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &nv12Pool)
         card = makeCard()
+    }
+
+    // The property callbacks and sink completion handler can be on different
+    // queues. Serialize negotiation with both paths that send a source sample.
+    func settings(for stream: StreamSource) -> (Int, CMTime) {
+        q.sync { (stream.index, stream.duration) }
+    }
+
+    func configure(_ stream: StreamSource, properties: CMIOExtensionStreamProperties) throws {
+        try q.sync {
+            let index = properties.activeFormatIndex ?? stream.index
+            let duration = properties.frameDuration ?? stream.duration
+            guard stream.formats.indices.contains(index), duration.isNumeric,
+                  duration >= fastest, duration <= slowest else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(paramErr),
+                              userInfo: [NSLocalizedDescriptionKey: "Unsupported camera format or frame duration"])
+            }
+            let resize = index != stream.index
+            guard resize || duration != stream.duration else { return }
+            stream.index = index
+            stream.duration = duration
+            if stream === source {
+                nextPTS = nil
+                if resize { prepareOutput() }
+                timer?.schedule(deadline: .now(), repeating: duration.seconds, leeway: .milliseconds(2))
+            }
+        }
     }
 
     // Custom CMIO property. Only the source stream has call clients. The app's own sink is separate.
@@ -75,7 +118,7 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
         let p = CMIOExtensionDeviceProperties(dictionary: [:])
         if properties.contains(.deviceTransportType) { p.transportType = 0x76697274 }      // 'virt'
         if properties.contains(.deviceModel) { p.model = cameraName }
-        if properties.contains(readerProperty) { p.setPropertyState(readerState, forProperty: readerProperty) }
+        if properties.contains(readerProperty) { p.setPropertyState(q.sync { readerState }, forProperty: readerProperty) }
         return p
     }
     func setDeviceProperties(_ deviceProperties: CMIOExtensionDeviceProperties) throws {}
@@ -126,16 +169,16 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
             ctx.textPosition = CGPoint(x: (CGFloat(camW) - b.width) / 2, y: CGFloat(camH) / 2 - 14); CTLineDraw(line, ctx)
         }
         CVPixelBufferUnlockBaseAddress(pb, [])
-        return toNV12(pb) ?? pb
+        return toNV12(pb)
     }
 
-    private func makeOutputSample(from sbuf: CMSampleBuffer) -> CMSampleBuffer {
-        guard let img = CMSampleBufferGetImageBuffer(sbuf) else { return sbuf }
+    func makeOutputSample(from sbuf: CMSampleBuffer) -> CMSampleBuffer? {
+        guard let img = CMSampleBufferGetImageBuffer(sbuf) else { return nil }
         if CVPixelBufferGetPixelFormatType(img) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
            CVPixelBufferGetWidth(img) == Int(camW), CVPixelBufferGetHeight(img) == Int(camH) {
             return sbuf
         }
-        guard let nv12 = toNV12(img) else { return sbuf }
+        guard let nv12 = toNV12(img) else { return nil }
         var timing = CMSampleTimingInfo(
             duration: CMSampleBufferGetDuration(sbuf),
             presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sbuf),
@@ -147,7 +190,7 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
                                               sampleTiming: &timing, sampleBufferOut: &out) == noErr, let out {
             return out
         }
-        return sbuf
+        return nil
     }
 
     // An app started or stopped reading the camera.
@@ -155,11 +198,12 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
         readers += 1
         if readers == 1 { device.notifyPropertiesChanged([readerProperty: readerState]) }
         guard timer == nil else { return }
+        nextPTS = nil
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: q)
-        t.schedule(deadline: .now(), repeating: 1.0 / Double(camFPS), leeway: .milliseconds(2))
+        t.schedule(deadline: .now(), repeating: source.duration.seconds, leeway: .milliseconds(2))
         t.setEventHandler { [weak self] in
             guard let s = self, let card = s.card, s.now() - s.lastFrame > 500_000_000 else { return }      // the app sent nothing for half a second: show the card
-            var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: camFPS), presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+            var timing = CMSampleTimingInfo(duration: s.source.duration, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
             var sb: CMSampleBuffer?
             CMSampleBufferCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: card, dataReady: true, makeDataReadyCallback: nil, refcon: nil,
                                                formatDescription: s.format, sampleTiming: &timing, sampleBufferOut: &sb)
@@ -173,44 +217,84 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
     }
 
     // The Little Set app started or stopped sending frames.
-    func startSink(_ client: CMIOExtensionClient) { sinkOn = true; consume(client) }
-    func stopSink() { sinkOn = false }
-    private func consume(_ client: CMIOExtensionClient) {
-        guard sinkOn else { return }
+    func startSink(_ client: CMIOExtensionClient) {
+        sinkGeneration &+= 1
+        consume(client, generation: sinkGeneration)
+    }
+
+    func stopSink() { sinkGeneration &+= 1 }
+
+    // A slower requested rate decimates by timestamp. Keep the target clock
+    // anchored across jitter and skip missed slots without duplicating frames.
+    private func shouldSend(_ pts: Double) -> Bool {
+        guard pts.isFinite, pts >= 0 else { return false }
+        guard source.duration > fastest else { return true }
+        let step = source.duration.seconds
+        let due = nextPTS ?? pts
+        let elapsed = pts + 0.001 - due
+        guard elapsed >= 0 else { return false }
+        // Keep fractional phase when the requested rate is not a divisor
+        // of the producer rate (for example, 24 fps from a 30 fps source).
+        nextPTS = due + (floor(elapsed / step) + 1) * step
+        return true
+    }
+
+    private func consume(_ client: CMIOExtensionClient, generation: Int) {
         sink.stream.consumeSampleBuffer(from: client) { [weak self] sbuf, seq, _, _, _ in
-            guard let s = self else { return }
-            if let sbuf {
-                let t = s.now(); s.lastFrame = t
-                if s.readers > 0 {
-                    let out = s.makeOutputSample(from: sbuf)
-                    s.source.stream.send(out, discontinuity: [], hostTimeInNanoseconds: UInt64(out.presentationTimeStamp.seconds * 1e9))
+            guard let self else { return }
+            self.q.async {
+                guard generation == self.sinkGeneration else { return }
+                if let sbuf {
+                    let t = self.now()
+                    let pts = sbuf.presentationTimeStamp.seconds
+                    if self.readers > 0, self.shouldSend(pts), let out = self.makeOutputSample(from: sbuf) {
+                        self.lastFrame = t
+                        self.source.stream.send(out, discontinuity: [], hostTimeInNanoseconds: UInt64(pts * 1e9))
+                    }
+                    self.sink.stream.notifyScheduledOutputChanged(CMIOExtensionScheduledOutput(sequenceNumber: seq, hostTimeInNanoseconds: t))
                 }
-                s.sink.stream.notifyScheduledOutputChanged(CMIOExtensionScheduledOutput(sequenceNumber: seq, hostTimeInNanoseconds: t))
+                self.consume(client, generation: generation)
             }
-            s.consume(client)
+        }
+    }
+
+    func setStreaming(sink: Bool, running: Bool, client: CMIOExtensionClient?) {
+        q.sync {
+            if sink {
+                if running, let client { startSink(client) }
+                else { stopSink() }
+            } else if running {
+                startReading()
+            } else {
+                stopReading()
+            }
         }
     }
 }
 
 final class StreamSource: NSObject, CMIOExtensionStreamSource {
     private(set) var stream: CMIOExtensionStream!
-    private let device: CMIOExtensionDevice, format: CMIOExtensionStreamFormat, isSink: Bool
+    private let device: CMIOExtensionDevice, isSink: Bool
+    let formats: [CMIOExtensionStreamFormat]
+    fileprivate var index = 0
+    fileprivate var duration = fastest
     private var client: CMIOExtensionClient?
 
-    init(name: String, id: UUID, format: CMIOExtensionStreamFormat, direction: CMIOExtensionStream.Direction, device: CMIOExtensionDevice) {
-        self.device = device; self.format = format; isSink = direction == .sink
+    init(name: String, id: UUID, formats: [CMIOExtensionStreamFormat], direction: CMIOExtensionStream.Direction, device: CMIOExtensionDevice) {
+        self.device = device; self.formats = formats; isSink = direction == .sink
         super.init()
         stream = CMIOExtensionStream(localizedName: name, streamID: id, direction: direction, clockType: .hostTime, source: self)
     }
-    var formats: [CMIOExtensionStreamFormat] { [format] }
     var availableProperties: Set<CMIOExtensionProperty> {
         isSink ? [.streamActiveFormatIndex, .streamFrameDuration, .streamSinkBufferQueueSize, .streamSinkBuffersRequiredForStartup, .streamSinkBufferUnderrunCount, .streamSinkEndOfData]
                : [.streamActiveFormatIndex, .streamFrameDuration]
     }
     func streamProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionStreamProperties {
         let p = CMIOExtensionStreamProperties(dictionary: [:])
-        if properties.contains(.streamActiveFormatIndex) { p.activeFormatIndex = 0 }
-        if properties.contains(.streamFrameDuration) { p.frameDuration = CMTime(value: 1, timescale: camFPS) }
+        guard let owner = device.source as? DeviceSource else { return p }
+        let (active, interval) = owner.settings(for: self)
+        if properties.contains(.streamActiveFormatIndex) { p.activeFormatIndex = active }
+        if properties.contains(.streamFrameDuration) { p.frameDuration = interval }
         if isSink {
             if properties.contains(.streamSinkBufferQueueSize) { p.sinkBufferQueueSize = 1 }
             if properties.contains(.streamSinkBuffersRequiredForStartup) { p.sinkBuffersRequiredForStartup = 1 }
@@ -219,15 +303,17 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         }
         return p
     }
-    func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {}
+    func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {
+        try (device.source as? DeviceSource)?.configure(self, properties: streamProperties)
+    }
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool { self.client = client; return true }
     func startStream() throws {
         guard let d = device.source as? DeviceSource else { return }
-        if isSink { if let c = client { d.startSink(c) } } else { d.startReading() }
+        d.setStreaming(sink: isSink, running: true, client: client)
     }
     func stopStream() throws {
         guard let d = device.source as? DeviceSource else { return }
-        if isSink { d.stopSink() } else { d.stopReading() }
+        d.setStreaming(sink: isSink, running: false, client: nil)
     }
 }
 

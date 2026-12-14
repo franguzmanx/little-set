@@ -4,6 +4,11 @@ import XCTest
 final class ReplaySizeTests: XCTestCase {
     private let clip = ["LiveSplat", "room", "out", "clip", "input.mov"]
 
+    func testLiveOutputUsesFullHDWithOrWithoutRoomArguments() {
+        XCTAssertEqual(ReplaySize.resolve(["app"], live: true), .fullHD)
+        XCTAssertEqual(ReplaySize.resolve(["app", "room", "out"], live: true), .fullHD)
+    }
+
     func testOnlyExplicitFileReplayChangesSize() {
         XCTAssertEqual(ReplaySize.resolve([]), .hd)
         XCTAssertEqual(ReplaySize.resolve(clip), .hd)

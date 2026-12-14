@@ -24,18 +24,20 @@ extension Engine {
         return input.device
     }
 
+    // Keep the sensor detail through edge reconstruction. Let the camera
+    // choose its exposure duration, including in low light.
+    func selectCapturePreset() {
+        for preset in [AVCaptureSession.Preset.hd1920x1080, .hd1280x720, .high] where session.canSetSessionPreset(preset) {
+            session.sessionPreset = preset
+            break
+        }
+        logLine("camera preset: \(session.sessionPreset.rawValue)")
+    }
+
     /// The camera to start with: the remembered one if it is there, else the Mac's own, else any.
     func preferredCamera() -> AVCaptureDevice? {
         let all = Engine.cameras(), want = UserDefaults.standard.string(forKey: Engine.cameraKey)
         return all.first { $0.uniqueID == want } ?? all.first { $0.deviceType == .builtInWideAngleCamera } ?? all.first
-    }
-
-    // Let the camera trade frame rate for exposure in low light.
-    func configureCaptureQuality() {
-        let presets: [AVCaptureSession.Preset] = [.hd1920x1080, .hd1280x720, .high]
-        if let preset = presets.first(where: { session.canSetSessionPreset($0) }) {
-            session.sessionPreset = preset
-        }
     }
 
     /// Switch to this camera. Call on the frames queue. remember: false when the app falls back by itself (the choice is kept for later).
@@ -45,13 +47,17 @@ extension Engine {
         cameraInbox.setActive(false)
         session.beginConfiguration()
         let old = session.inputs
+        let oldPreset = session.sessionPreset
         for i in old { session.removeInput(i) }
+        // A 720p-only camera may refuse the outgoing camera's 1080p preset.
+        if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
         guard session.canAddInput(input) else {
             for i in old where session.canAddInput(i) { session.addInput(i) }
+            if session.canSetSessionPreset(oldPreset) { session.sessionPreset = oldPreset }
             session.commitConfiguration(); cameraInbox.setActive(session.isRunning); logLine("camera: \(cam.localizedName) refused"); return false
         }
         session.addInput(input)
-        configureCaptureQuality()
+        selectCapturePreset()
         session.commitConfiguration()
         SystemEffects.shared.follow()      // another camera: Center Stage support and the effects to watch change
         playout.reset()
@@ -148,7 +154,7 @@ final class CameraMenu: NSObject, NSMenuDelegate {
 /// `LiveSplat <set> <out> cameras`: list what the app can read, without opening any camera.
 func runCameraList() -> Never {
     let all = Engine.cameras()
-    print(all.isEmpty ? "no cameras" : all.map { "\(Engine.kind($0)): \($0.deviceType.rawValue) · 720p \($0.supportsSessionPreset(.hd1280x720))" }.joined(separator:"\n"))
+    print(all.isEmpty ? "no cameras" : all.map { "\(Engine.kind($0)): \($0.deviceType.rawValue) · 1080p \($0.supportsSessionPreset(.hd1920x1080)) · 720p \($0.supportsSessionPreset(.hd1280x720))" }.joined(separator:"\n"))
     print("remembered choice: \(UserDefaults.standard.string(forKey: Engine.cameraKey) == nil ? "none" : "yes")")
     exit(0)
 }

@@ -22,6 +22,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
     }
     private var queue: CMSimpleQueue?, device: CMIOObjectID = 0, stream: CMIOStreamID = 0, tries = 0
     private var sinkWantsNV12 = false
+    private var sinkSize: CMVideoDimensions?
     private var nv12Transfer: VTPixelTransferSession?
     private var nv12Pool: CVPixelBufferPool?
     private var nv12PoolSize = SIMD2<Int>.zero
@@ -256,7 +257,14 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         let cmioPresent = isDeviceRegistered
         let avPresent = cmioPresent ? true : isDeviceVisibleInAVFoundation
         let present = cmioPresent || avPresent
-        let forced = stateLock.withLock { forceReplace }
+        // The extension keeps its short version across app updates. A one-time
+        // explicit migration can replace an idle legacy sink with the HD pair.
+        let migrate = CommandLine.arguments.contains("--upgrade-camera-1080p")
+        if migrate && present && !canUpgradeLegacySink() {
+            logLine("camera: skipping migration, idle 720p sink unavailable")
+            return .cancel
+        }
+        let forced = stateLock.withLock { forceReplace } || migrate
         let action = Self.replacementAction(existingVersion: existing.bundleVersion, existingShort: existing.bundleShortVersion,
                                             incomingVersion: ext.bundleVersion, incomingShort: ext.bundleShortVersion,
                                             devicePresent: present, forceReplace: forced)
@@ -459,6 +467,26 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         }
     }
 
+    private func readersActive(on id: CMIOObjectID) -> Bool? {
+        var readers = CMIOObjectPropertyAddress(mSelector: 0x72647273,
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal), mElement: 0)
+        var count: UInt32 = 0
+        var result: Unmanaged<CFString>?
+        guard CMIOObjectGetPropertyData(id, &readers, 0, nil, UInt32(MemoryLayout.size(ofValue: result)),
+                                        &count, &result) == noErr,
+              let value = result?.takeRetainedValue() as String?, ["0", "1"].contains(value) else { return nil }
+        return value == "1"
+    }
+
+    private func canUpgradeLegacySink() -> Bool {
+        guard let id = ids(CMIOObjectID(kCMIOObjectSystemObject), kCMIOHardwarePropertyDevices)?
+                .first(where: { name($0) == Self.deviceName }),
+              let streams = ids(id, kCMIODevicePropertyStreams), streams.count == 2,
+              let format = streamFormat(streams[1]) else { return false }
+        let size = CMVideoFormatDescriptionGetDimensions(format)
+        return size.width == 1280 && size.height == 720 && readersActive(on: id) == false
+    }
+
     /// Device changes wake a hidden producer. An external client can start the source while our sink is stopped.
     func watchReaders(on work: DispatchQueue, changed: @escaping (Bool?) -> Void) {
         let system = CMIOObjectID(kCMIOObjectSystemObject)
@@ -487,11 +515,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             changed(value)
         }
         func read(_ id: CMIOObjectID) {
-            var count: UInt32 = 0
-            var result: Unmanaged<CFString>?
-            guard CMIOObjectGetPropertyData(id, &readers, 0, nil, UInt32(MemoryLayout.size(ofValue: result)), &count, &result) == noErr,
-                  let value = result?.takeRetainedValue() as String?, ["0", "1"].contains(value) else { publish(nil); return }
-            publish(value == "1")
+            publish(readersActive(on: id))
         }
         @discardableResult
         func bind() -> Bool {
@@ -558,16 +582,17 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         return copy
     }
 
-    /// Convert a BGRA sample buffer into a hardware-transferred 420v (NV12, Rec.709)
-    /// CMSampleBuffer matching MacBook Pro Camera so Mac Catalyst apps (WhatsApp),
-    /// Discord, Chrome/Gather, Zoom, and FaceTime ingest frames natively.
+    /// Convert directly into the installed sink, including a legacy 720p
+    /// extension that is still running while an upgrade is pending.
     static func makeNV12Sample(from sb: CMSampleBuffer, transfer: inout VTPixelTransferSession?,
                                pool: inout CVPixelBufferPool?, poolSize: inout SIMD2<Int>,
-                               format: inout CMVideoFormatDescription?) -> CMSampleBuffer? {
+                               format: inout CMVideoFormatDescription?, target: CMVideoDimensions? = nil) -> CMSampleBuffer? {
         guard let src = CMSampleBufferGetImageBuffer(sb) else { return nil }
-        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
+        let w = target.map { Int($0.width) } ?? CVPixelBufferGetWidth(src)
+        let h = target.map { Int($0.height) } ?? CVPixelBufferGetHeight(src)
         guard w > 0, h > 0 else { return nil }
-        if CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+        if CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+           CVPixelBufferGetWidth(src) == w, CVPixelBufferGetHeight(src) == h {
             return sampleForSink(sb)
         }
         if transfer == nil {
@@ -620,7 +645,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         return out
     }
 
-    private func streamMediaSubType(_ streamID: CMIOStreamID) -> FourCharCode? {
+    private func streamFormat(_ streamID: CMIOStreamID) -> CMFormatDescription? {
         var addr = CMIOObjectPropertyAddress(
             mSelector: CMIOObjectPropertySelector(kCMIOStreamPropertyFormatDescription),
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
@@ -631,7 +656,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         guard CMIOObjectGetPropertyData(streamID, &addr, 0, nil,
                                         UInt32(MemoryLayout<Unmanaged<CMFormatDescription>?>.size),
                                         &used, &fmt) == noErr, let fmt else { return nil }
-        return CMFormatDescriptionGetMediaSubType(fmt.takeRetainedValue())
+        return fmt.takeRetainedValue()
     }
 
     /// Find our camera and open its inward stream (the second one). Called now and then until it works.
@@ -641,14 +666,16 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             var q: Unmanaged<CMSimpleQueue>?
             guard CMIOStreamCopyBufferQueue(st[1], { _, _, _ in }, nil, &q) == 0, let q else { continue }
             guard CMIODeviceStartStream(d, st[1]) == 0 else { continue }
-            let subType = streamMediaSubType(st[1])
-            sinkWantsNV12 = (subType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            let sinkFormat = streamFormat(st[1])
+            sinkSize = sinkFormat.map { CMVideoFormatDescriptionGetDimensions($0) }
+            sinkWantsNV12 = sinkFormat.map { CMFormatDescriptionGetMediaSubType($0) } == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             device = d; stream = st[1]; queue = q.takeRetainedValue(); devicePresent = true; state = "enviando"
             if !UserDefaults.standard.bool(forKey: Self.usedInCallKey) {
                 UserDefaults.standard.set(true, forKey: Self.usedInCallKey)
                 notifyStateChange()
             }
             usage.recordOncePerLaunch("call_camera_on")
+            if let sinkSize { logLine("camera sink: \(sinkSize.width)x\(sinkSize.height)") }
             logLine("camera: connected, sending frames to '\(VirtualCam.deviceName)' (format=\(sinkWantsNV12 ? "420v" : "BGRA"))")
             return
         }
@@ -663,7 +690,9 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         }
         guard let q = queue, CMSimpleQueueGetCount(q) < CMSimpleQueueGetCapacity(q) else { return false }
         let prepared: CMSampleBuffer
-        if sinkWantsNV12, let nv12 = Self.makeNV12Sample(from: sb, transfer: &nv12Transfer, pool: &nv12Pool, poolSize: &nv12PoolSize, format: &nv12Format) {
+        if sinkWantsNV12 {
+            guard let nv12 = Self.makeNV12Sample(from: sb, transfer: &nv12Transfer, pool: &nv12Pool,
+                                                 poolSize: &nv12PoolSize, format: &nv12Format, target: sinkSize) else { return false }
             prepared = nv12
         } else {
             prepared = Self.sampleForSink(sb)

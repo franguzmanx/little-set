@@ -58,8 +58,7 @@ struct CameraExposure {
     }
 
     // Limit direction is unspecified. The simultaneous deficit distinguishes dim from bright.
-    // Provisional until measured with the 30 fps capture policy. Average and target
-    // are both in the camera's meter units. AEFaceAverage has no known face target.
+    // Average and target are in camera meter units. AEFaceAverage has no known face target.
     var meterDark: Bool? {
         guard let limit = values["AELimitsReached"], limit >= 0, limit.rounded() == limit,
               let average = values["AEAverage"], average >= 0,

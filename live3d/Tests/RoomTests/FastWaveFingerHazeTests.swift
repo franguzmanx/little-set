@@ -16,7 +16,7 @@ final class FastWaveFingerHazeTests: XCTestCase {
         sensorFace: CGRect? = nil
     ) throws -> [Float] {
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.linearSRGB))
-        let extent = person.extent
+        let extent = room.extent
         let w = Int(extent.width), h = Int(extent.height)
         var result = try XCTUnwrap(edge.compose(
             room: room,
@@ -27,7 +27,9 @@ final class FastWaveFingerHazeTests: XCTestCase {
             pose: .zero,
             cameraToMatte: .identity,
             hasOwnership: false,
-            useMetal: useMetal
+            useMetal: useMetal,
+            placement: CGAffineTransform(scaleX: extent.width / person.extent.width,
+                                         y: extent.height / person.extent.height)
         ))
         if useMetal {
             let output = try XCTUnwrap(metalOutput ?? MetalRoomOutput(width: w, height: h))
@@ -110,6 +112,37 @@ final class FastWaveFingerHazeTests: XCTestCase {
         XCTAssertEqual(level(125), 0.5, accuracy: 0.01)
     }
 
+    func testPartialMatteCanAnchorACurlWithoutAnOpaqueCore() throws {
+        let w = 2016, h = 1512
+        let extent = CGRect(x: 0, y: 0, width: w, height: h)
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // Several curved strands have weak coverage. Vision drops their
+        // outermost tips. A nearby straight joint has the same contrast.
+        func sample(_ x: Int, _ y: Int, matte: Bool) -> SIMD4<Float> {
+            let dy = y - 400
+            if abs(dy) <= 31 {
+                let distance = 1020 - dy * dy / 24 - x
+                if (0...34).contains(distance) && distance % 8 < 3 {
+                    return gray(matte ? (x >= 1018 ? 0 : 0.13) : 0.16)
+                }
+                if x == 1027 { return gray(matte ? 0.13 : 0.16) }
+            }
+            return gray(matte ? 0 : 0.60)
+        }
+        let photo = try makeImage(width: w, height: h) { sample($0, $1, matte: false) }
+        let mask = try makeImage(width: w, height: h) { sample($0, $1, matte: true) }
+        let pixels = try renderComposite(
+            edge: SubjectEdge(), room: CIImage(color: .white).cropped(to: extent),
+            person: photo, mask: mask, frame: 0, useMetal: true,
+            sensorFace: CGRect(x: 640, y: 820, width: 340, height: 340)
+        )
+        for y in 397...403 {
+            XCTAssertLessThan(rgb(pixels, width: w, x: 1019, y: y).x, 0.55)
+            XCTAssertEqual(rgb(pixels, width: w, x: 1023, y: y).x, 1, accuracy: 0.01)
+            XCTAssertEqual(rgb(pixels, width: w, x: 1027, y: y).x, 1, accuracy: 0.01)
+        }
+    }
+
     func testHairReconstructionFollowsTheFaceAndRejectsStraightJoints() throws {
         let w = 2016, h = 1512
         let extent = CGRect(x: 0, y: 0, width: w, height: h)
@@ -133,13 +166,25 @@ final class FastWaveFingerHazeTests: XCTestCase {
         let mask = try makeImage(width: w, height: h) { sample($0, $1, mask: true) }
         let room = CIImage(color: .white).cropped(to: extent)
         let renderer = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
-        func render(_ face: CGRect?) throws -> [Float] {
-            try renderComposite(edge: SubjectEdge(), room: room, person: photo, mask: mask,
+        let edge = SubjectEdge()
+        // Exercise consecutive Metal submissions with background recording disabled.
+        func render(_ face: CGRect?, _ image: CIImage, _ matte: CIImage) throws -> [Float] {
+            try renderComposite(edge: edge, room: room, person: image, mask: matte,
                                 frame: 0, useMetal: true, metalOutput: renderer, sensorFace: face)
         }
         // CIImage bitmap rows run down from the top. Vision uses bottom-up sensor coordinates.
-        let hair = try render(CGRect(x: 640, y: 820, width: 340, height: 340))
-        let baseline = try render(nil)
+        let face = CGRect(x: 640, y: 820, width: 340, height: 340)
+        let hair = try render(face, photo, mask)
+        // The matte drops the whole curl for a frame, then the curl actually
+        // moves away. Only the first change should preserve the tip.
+        let dropped = try makeImage(width: w, height: h) { x, _ in gray(x < 980 ? 1 : 0) }
+        let bare = try makeImage(width: w, height: h) { x, _ in gray(x < 980 ? 0.04 : 0.60) }
+        let dropout = try render(face, photo, dropped)
+        let moved = try render(face, bare, dropped)
+        let baseline = try render(nil, photo, mask)
+        XCTAssertEqual(rgb(dropout, width: w, x: 999, y: 400).x,
+                       rgb(hair, width: w, x: 999, y: 400).x, accuracy: 0.09)
+        XCTAssertEqual(rgb(moved, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
         XCTAssertLessThan(rgb(hair, width: w, x: 999, y: 400).x, 0.8)
         XCTAssertEqual(rgb(baseline, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
         XCTAssertEqual(rgb(hair, width: w, x: 1004, y: 400).x, 1, accuracy: 0.01)
@@ -148,6 +193,154 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
         let lower = (4 * w * 950)..<(4 * w * 1050)
         XCTAssertTrue(hair[lower].elementsEqual(baseline[lower]))
+
+        // Move the curl two sensor pixels during a dropout. Then switch
+        // rooms: the stored strand must transmit the new background.
+        _ = try render(face, photo, mask)
+        let shifted = try makeImage(width: w, height: h) { x, y in
+            sample(x - 2, y, mask: false)
+        }
+        let translated = try render(face, shifted, dropped)
+        XCTAssertEqual(rgb(translated, width: w, x: 1001, y: 400).x,
+                       rgb(hair, width: w, x: 999, y: 400).x, accuracy: 0.12)
+        XCTAssertEqual(rgb(translated, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
+        let dark = try renderComposite(edge: edge, room: CIImage(color: .black).cropped(to: extent),
+                                       person: shifted, mask: dropped, frame: 2, useMetal: true,
+                                       metalOutput: renderer, sensorFace: face)
+        XCTAssertLessThan(rgb(dark, width: w, x: 1001, y: 400).x, 0.06)
+        XCTAssertEqual(rgb(dark, width: w, x: 999, y: 400).x, 0, accuracy: 0.01)
+
+        // A patterned object just beyond a smooth silhouette is not a
+        // curl. Its narrow dark stripes have no support inside the matte.
+        let stripes = try makeImage(width: w, height: h) { x, y in
+            if x < 980 { return gray(0.04) }
+            let stripe = (x + y / 2) % 9 < 3
+            return gray((984...1007).contains(x) && abs(y - 400) < 22 && stripe ? 0.08 : 0.60)
+        }
+        let clean = try render(face, stripes, dropped)
+        for x in 984...1007 {
+            XCTAssertEqual(rgb(clean, width: w, x: x, y: 400).x, 1, accuracy: 0.01)
+        }
+
+        // A slight exposure change during a matte dropout should not
+        // erase a moving curl or leave pigment at its old position.
+        _ = try render(nil, photo, mask)
+        _ = try render(face, photo, mask)
+        let brighter = try makeImage(width: w, height: h) { x, y in
+            let original = sample(x - 2, y, mask: false)
+            return gray(original.x * 1.17)
+        }
+        let adjusted = try render(face, brighter, dropped)
+        XCTAssertEqual(rgb(adjusted, width: w, x: 1001, y: 400).x,
+                       rgb(hair, width: w, x: 999, y: 400).x, accuracy: 0.12)
+        XCTAssertEqual(rgb(adjusted, width: w, x: 999, y: 400).x, 1, accuracy: 0.01)
+        let uncovered = try render(face, stripes, dropped)
+        for x in 984...1007 {
+            XCTAssertEqual(rgb(uncovered, width: w, x: x, y: 400).x, 1, accuracy: 0.01)
+        }
+    }
+
+    func testDownsamplingRejectsAnOpaqueMatteFlashBesideTheHead() throws {
+        let w = 288, h = 192
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // The wall is visible through a gap between two locks.
+        func gap(_ x: Int, _ y: Int) -> Bool { abs(x - 150) <= 6 && abs(y - 96) <= 7 }
+        let camera = try makeImage(width: w, height: h) { x, y in gray(gap(x, y) ? 0.42 : 0.04) }
+        let room = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 192, height: 128))
+        let output = try XCTUnwrap(MetalRoomOutput(width: 192, height: 128, cameraSize: camera.extent.size))
+        let edge = SubjectEdge()
+        let face = CGRect(x: 64, y: 60, width: 80, height: 80)
+        // Same 3:2 reduction as a 1080p camera feeding a 720p call.
+        // The camera stays still while a small patch of wall goes opaque.
+        func render(_ image: CIImage, radius: Int) throws -> Float {
+            let mask = try makeImage(width: w, height: h) { x, y in
+                let speck = radius > 0 && abs(x - 150) <= radius && abs(y - 96) <= radius
+                return gray(gap(x, y) && !speck ? 0 : 1)
+            }
+            let pixels = try renderComposite(edge: edge, room: room, person: image, mask: mask,
+                                             frame: 0, useMetal: true, metalOutput: output, sensorFace: face)
+            XCTAssertLessThan(rgb(pixels, width: 192, x: 94, y: 64).x, 0.1)
+            return rgb(pixels, width: 192, x: 100, y: 64).x
+        }
+        for radius in [0, 1, 0, 4, 0] {
+            XCTAssertGreaterThan(try render(camera, radius: radius), 0.85)
+        }
+        // Repeated evidence must close the gap, even at the same brightness.
+        XCTAssertGreaterThan(try render(camera, radius: 5), 0.85)
+        XCTAssertLessThan(try render(camera, radius: 5), 0.55)
+        // The center keeps the wall color while a lock moves around
+        // it. Waiting for the next frame would flash on a repeated frame.
+        _ = try render(camera, radius: 0)
+        let moving = try makeImage(width: w, height: h) { x, _ in
+            gray(abs(x - 150) <= 1 ? 0.42 : 0.04)
+        }
+        let first = try render(moving, radius: 5)
+        XCTAssertLessThan(first, 0.60)
+        XCTAssertEqual(try render(moving, radius: 5), first, accuracy: 0.05)
+        // A real strand crossing the gap changes the camera immediately.
+        _ = try render(camera, radius: 0)
+        let filled = try makeImage(width: w, height: h) { _, _ in gray(0.04) }
+        XCTAssertLessThan(try render(filled, radius: 5), 0.10)
+    }
+
+    func testIsolatedDiagonalBesideTheTempleCannotSeedAHairPatch() throws {
+        let w = 2016, h = 1512
+        let face = CGRect(x: 640, y: 820, width: 340, height: 340)
+        let room = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
+        // The silhouette grazes a dark window frame. A small amount of
+        // matte on the frame must not restore its full optical contrast.
+        func sample(_ x: Int, _ y: Int, matte: Bool) -> SIMD4<Float> {
+            let level: Float
+            if x < 980 {
+                level = matte ? 1 : 0.04
+            } else if abs(x + y - 1380) <= 2 {
+                level = matte ? 0.08 : 0.14
+            } else {
+                level = matte ? 0 : 0.60
+            }
+            return SIMD4(SIMD3(repeating: level), 1)
+        }
+        let photo = try makeImage(width: w, height: h) { sample($0, $1, matte: false) }
+        let mask = try makeImage(width: w, height: h) { sample($0, $1, matte: true) }
+        let pixels = try renderComposite(edge: SubjectEdge(), room: room, person: photo,
+                                         mask: mask, frame: 0, useMetal: true, sensorFace: face)
+        for x in 1004...1012 {
+            XCTAssertGreaterThan(rgb(pixels, width: w, x: x, y: 1380 - x).x, 0.9)
+        }
+        XCTAssertLessThan(rgb(pixels, width: w, x: 975, y: 405).x, 0.1)
+    }
+
+    func testHairHistoryReleasesAnUnsupportedWallFeature() throws {
+        let w = 2016, h = 1512
+        let extent = CGRect(x: 0, y: 0, width: w, height: h)
+        let room = CIImage(color: .white).cropped(to: extent)
+        let face = CGRect(x: 640, y: 820, width: 340, height: 340)
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // A narrow dark object is initially covered by the silhouette.
+        // Once exposed, only a thin, high-confidence spur connects it to the head.
+        let camera = try makeImage(width: w, height: h) { x, y in
+            let object = (1015...1021).contains(x) && (370...430).contains(y)
+            return gray(x < 980 || object ? 0.04 : 0.6)
+        }
+        let covered = try makeImage(width: w, height: h) { x, _ in gray(x < 1030 ? 1 : 0) }
+        let spur = try makeImage(width: w, height: h) { x, y in
+            let object = (1015...1021).contains(x) && (370...430).contains(y)
+            let bridge = x <= 1021 && (398...402).contains(y)
+            return gray(x < 980 || object || bridge ? 1 : 0)
+        }
+        let output = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
+        let edge = SubjectEdge()
+        // Disable wall recording to isolate the history advanced by each Metal submission.
+        func render(_ mask: CIImage) throws -> [Float] {
+            try renderComposite(edge: edge, room: room, person: camera, mask: mask,
+                                frame: 0, useMetal: true, metalOutput: output, sensorFace: face)
+        }
+        let first = try render(covered)
+        XCTAssertLessThan(rgb(first, width: w, x: 1018, y: 400).x, 0.1)
+        _ = try render(spur)
+        let released = try render(spur)
+        XCTAssertGreaterThan(rgb(released, width: w, x: 1018, y: 400).x, 0.8)
+        XCTAssertLessThan(rgb(released, width: w, x: 975, y: 400).x, 0.1)
     }
 
     func testMetalKeepsFlatFingerEdgesWithinCameraAndRoomExposure() throws {
