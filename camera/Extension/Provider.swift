@@ -231,8 +231,11 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
         guard source.duration > fastest else { return true }
         let step = source.duration.seconds
         let due = nextPTS ?? pts
-        guard pts + 0.001 >= due else { return false }
-        nextPTS = max(due + step, pts + step / 2)
+        let elapsed = pts + 0.001 - due
+        guard elapsed >= 0 else { return false }
+        // Keep fractional phase when the requested rate is not a divisor
+        // of the producer rate (for example, 24 fps from a 30 fps source).
+        nextPTS = due + (floor(elapsed / step) + 1) * step
         return true
     }
 
