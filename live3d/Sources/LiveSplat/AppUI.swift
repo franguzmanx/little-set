@@ -86,9 +86,13 @@ extension Engine: RoomSwitching {}
     var proposedName = ""
     @ObservationIgnored weak var viewer: NSWindow?
     @ObservationIgnored var requestCamera: (() -> Void)?
-    @ObservationIgnored var foldedFrame: NSRect?
-    @ObservationIgnored var expandedFrame: NSRect?
-    private(set) var ui: RoomsUIState
+    @ObservationIgnored var shelfGrowth: CGFloat = 0
+    @ObservationIgnored var shelfShift: CGFloat = 0
+    private(set) var ui: RoomsUIState {
+        didSet {
+            if ui.stripOpen != oldValue.stripOpen { resizeViewer(expanded: ui.stripOpen) }
+        }
+    }
     /// The room the engine shows now. Hover never changes it; only a kept choice does.
     private(set) var shownRoomID: String
     /// The room change's focus pull is under way (RoomsUI.swift FocusPull).
@@ -1149,17 +1153,21 @@ struct PictureDrag: View {
 
     var body: some View {
         GeometryReader { box in
-            Color.clear.contentShape(.rect)
-                .pointerStyle(model.zoom > 1 ? .grabIdle : .default)
-                .onTapGesture { model.closeStrip() }
-                .gesture(DragGesture(minimumDistance: 2)
-                    .onChanged { drag in
-                        move(drag.translation, in: box.size, ended: false)
-                    }
-                    .onEnded { drag in
-                        move(drag.translation, in: box.size, ended: true)
-                        last = .zero
-                    })
+            Button { model.closeStrip() } label: {
+                Color.clear.contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .accessibilityHidden(true)
+            .pointerStyle(model.zoom > 1 ? .grabIdle : .default)
+            .highPriorityGesture(DragGesture(minimumDistance: 2)
+                .onChanged { drag in
+                    move(drag.translation, in: box.size, ended: false)
+                }
+                .onEnded { drag in
+                    move(drag.translation, in: box.size, ended: true)
+                    last = .zero
+                }, isEnabled: model.zoom > 1)
         }
     }
 
@@ -1247,24 +1255,6 @@ struct RecordingPill: View {
     }
 }
 
-/// Watches the pointer over the picture for AppUIModel.pointerMoved. Takes no clicks: they go to the views as before.
-final class PointerWatch: NSView {
-    weak var model: AppUIModel?
-    override func hitTest(_ p: NSPoint) -> NSView? { nil }
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for t in trackingAreas { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
-    }
-    override func mouseMoved(with e: NSEvent) { report(e) }
-    override func mouseEntered(with e: NSEvent) { report(e) }
-    override func mouseExited(with e: NSEvent) { model?.pointerLeft() }
-    private func report(_ e: NSEvent) {
-        let p = convert(e.locationInWindow, from: nil)
-        model?.pointerMoved(overControls: p.y < 84 || p.y > bounds.height - 96)
-    }
-}
-
 /// Sleek Liquid Glass badge shown next to `···` when Sparkle finds a verified newer version.
 struct UpdateAvailablePill: View {
     @State private var hovered = false
@@ -1298,11 +1288,35 @@ struct UpdateAvailablePill: View {
     }
 }
 
+/// A brief occlusion during a window transition should not restart capture
+/// and discard exposure and matte history. Closing or minimizing stops immediately.
+final class PreviewVisibility {
+    private var pendingHide: DispatchWorkItem?
+    private var visible: Bool?
+    private let apply: (Bool) -> Void
+
+    init(apply: @escaping (Bool) -> Void) { self.apply = apply }
+
+    func update(_ show: Bool, immediate: Bool = false) {
+        pendingHide?.cancel()
+        pendingHide = nil
+        guard visible != show else { return }
+        if show || immediate || visible == nil {
+            visible = show
+            apply(show)
+        } else {
+            let hide = DispatchWorkItem { [weak self] in self?.update(false, immediate: true) }
+            pendingHide = hide
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: hide)
+        }
+    }
+}
+
 var uiModel: AppUIModel?
 private var shellMenus: ShellMenus?
 
 /// Turn the bench window into the product window. bench: the development views (status line, old notice, calibration map), taken out.
-func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, bench: [NSView]) {
+func installProductUI(_ d: AppDelegate, directory: String, picture: PreviewSurfaceView, bench: [NSView]) {
     for v in bench { v.removeFromSuperview() }
     d.engine.map = nil; d.engine.hud = nil
     let w = d.window!
@@ -1314,24 +1328,8 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
     uiModel = model
     model.cameraAccess = AVCaptureDevice.authorizationStatus(for: .video)
     if model.cameraAccess == .notDetermined { model.togglePill() }
-    // Mirror the local preview layer when enabled; the virtual camera stream stays un-mirrored for call apps.
-    func applyPreviewMirror(_ mirrored: Bool) {
-        guard let display = d.engine.layer else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        display.transform = mirrored ? CATransform3DMakeScale(-1, 1, 1) : CATransform3DIdentity
-        CATransaction.commit()
-    }
-    applyPreviewMirror(model.mirrorPreview)
-    model.onMirrorPreviewChange = applyPreviewMirror
     if !isPackagedApp { model.recordClip = { [weak d] in if let d { toggleClipRecording(d) } } }      // the downloaded app has no test clips
-    let watch = PointerWatch(frame: picture.bounds); watch.autoresizingMask = [.width, .height]; watch.model = model
-    picture.addSubview(watch)
-    w.contentView = nil
-    let host = NSHostingController(rootView: Viewer { CameraSurface(picture: picture) }.environment(model))
-    host.sizingOptions = []
-    w.contentViewController = host
-    configureViewer(w, model: model, width: 960)
+    installViewer(w, model: model, picture: picture)
     w.center()
     model.showControlsNow()
     d.engine.onNotice = { [weak model] n in model?.show(n) }
@@ -1346,15 +1344,21 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: NSView, benc
     }
     shellMenus = ShellMenus(model: model, delegate: d)
     if let window = d.window {
-        func visibility(_ visible: Bool) {
+        let visibility = PreviewVisibility { visible in
             d.engine.queue.async { d.engine.previewVisible = visible; d.engine.updateCaptureDemand() }
         }
         let nc = NotificationCenter.default
-        nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { _ in
-            visibility(window.occlusionState.contains(.visible) && !window.isMiniaturized)
+        for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didDeminiaturizeNotification] {
+            nc.addObserver(forName: name, object: window, queue: .main) { _ in
+                visibility.update(window.occlusionState.contains(.visible) && !window.isMiniaturized)
+            }
         }
-        nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in visibility(false) }
-        visibility(window.occlusionState.contains(.visible))
+        for name in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification] {
+            nc.addObserver(forName: name, object: window, queue: .main) { _ in
+                visibility.update(false, immediate: true)
+            }
+        }
+        visibility.update(window.occlusionState.contains(.visible))
         // Back from the browser or System Settings: read the camera extension again, and pick up a purchase made in the browser
         // (signed in and not bought yet only, at most once a minute).
         nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak model] _ in

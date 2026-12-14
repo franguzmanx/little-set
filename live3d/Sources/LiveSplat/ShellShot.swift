@@ -458,18 +458,14 @@ private struct VideoLayerPicture: NSViewRepresentable {
     let picture: NSImage
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(); view.wantsLayer = true
-        let display = AVSampleBufferDisplayLayer()
-        display.videoGravity = .resizeAspectFill
-        display.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        view.layer?.addSublayer(display)
-        if let cg = picture.cgImage(forProposedRect: nil, context: nil, hints: nil), let sample = Self.sample(cg) { display.enqueue(sample) }
+        let view = PreviewSurfaceView(frame: .zero)
+        if let cg = picture.cgImage(forProposedRect: nil, context: nil, hints: nil), let sample = Self.sample(cg) {
+            view.videoLayer.sampleBufferRenderer.enqueuePreview(sample)
+        }
         return view
     }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        view.layer?.sublayers?.first?.frame = view.bounds
-    }
+    func updateNSView(_ view: NSView, context: Context) {}
 
     private static func sample(_ cg: CGImage) -> CMSampleBuffer? {
         var buffer: CVPixelBuffer?

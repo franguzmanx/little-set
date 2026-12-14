@@ -2,6 +2,17 @@
 import AVFoundation
 import QuartzCore
 
+extension AVSampleBufferVideoRenderer {
+    /// Playout already paced this image. Keep timing and attachments private to the call stream.
+    func enqueuePreview(_ buffer: CMSampleBuffer) {
+        if status == .failed || requiresFlushToResumeDecoding { flush() }
+        guard isReadyForMoreMediaData, let sample = try? CMSampleBuffer(copying: buffer),
+              !sample.sampleAttachments.isEmpty else { return }
+        sample.sampleAttachments[0][.displayImmediately] = true
+        enqueue(sample)
+    }
+}
+
 final class FramePlayout {
     let queue = DispatchQueue(label: "video playout", qos: .userInteractive)
     private static let period = 1.0 / 30 // maximum presentation rate, independent of exposure
@@ -243,22 +254,21 @@ final class FramePlayout {
         scheduleLocked(feasibleDeadline(boundedPhase(next)))
         lock.unlock()
 
-        let host = CMClockGetTime(CMClockGetHostTimeClock())
-        // The preview may hold a frame across ticks. Send each capture only once
-        // to the camera, even when an exposure or accurate matte takes longer.
-        var duration = CMTime(value: 1, timescale: 30)
+        // Both consumers hold the last image. Re-enqueuing it on an empty tick
+        // would replace the same surface with a new timestamp.
         if fresh {
-            if let lastFreshHost { duration = host - lastFreshHost }
+            let host = CMClockGetTime(CMClockGetHostTimeClock())
+            let duration = lastFreshHost.map { host - $0 } ?? CMTime(value: 1, timescale: 30)
             lastFreshHost = host
+            var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: host, decodeTimeStamp: .invalid)
+            var output: CMSampleBuffer?
+            guard CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: frame.sample,
+                sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &output) == noErr,
+                let output else { return }
+            let accepted = deliver(output, preview, reader)
+            if reader && metered && !accepted { refused += 1 }
         }
-        var timing = CMSampleTimingInfo(duration:duration,
-            presentationTimeStamp:host, decodeTimeStamp:.invalid)
-        var output: CMSampleBuffer?
-        guard CMSampleBufferCreateCopyWithNewTiming(allocator:nil,sampleBuffer:frame.sample,
-            sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleBufferOut:&output) == noErr, let output else { return }
-        let accepted = deliver(output, preview, reader && fresh)
         guard metered else { return }
-        if reader && fresh && !accepted { refused += 1 }
         let sent = CACurrentMediaTime()
         if fresh {
             if matched, repeatRun > 0, let lastShownPTS, frame.pts-lastShownPTS > 1.5*period { repeatThenJump += 1 }

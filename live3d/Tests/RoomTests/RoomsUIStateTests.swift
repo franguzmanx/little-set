@@ -242,15 +242,17 @@ final class RoomsUIStateTests: XCTestCase {
         XCTAssertEqual(store.previewRoomCreditsRemaining, 0)
     }
 
-    func testExpandedWindowPreservesTopAndFitsScreen() {
+    func testExpandedWindowUsesSpaceAboveWhenNearBottom() {
         let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let frame = CGRect(x: 20, y: 70, width: 960, height: 540)
         let expanded = ViewerLayout.expanded(frame, visible: screen)
-        XCTAssertEqual(expanded.maxY, frame.maxY)
+        XCTAssertEqual(expanded.maxY, 716)
         XCTAssertEqual(expanded.minY, screen.minY)
         let video = ViewerLayout.picture(in: expanded.size, expanded: true)
-        XCTAssertEqual(video.height, 434)
-        XCTAssertEqual(video.width / video.height, 16.0 / 9, accuracy: 0.001)
+        XCTAssertEqual(video, frame.size)
+        let pinned = CGRect(x: 20, y: 300, width: 960, height: 540)
+        XCTAssertEqual(ViewerLayout.expanded(pinned, visible: screen).maxY, pinned.maxY)
+        XCTAssertEqual(ViewerLayout.expanded(screen, visible: screen), screen)
     }
 
     // MARK: Strings

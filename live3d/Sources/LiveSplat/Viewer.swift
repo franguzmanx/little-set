@@ -7,58 +7,105 @@ enum ViewerLayout {
 
     static func picture(in size: CGSize, expanded: Bool) -> CGSize {
         let available = max(0, size.height - (expanded ? shelfHeight : 0))
-        let width = min(size.width, available * 16 / 9)
-        return CGSize(width: width, height: width * 9 / 16)
+        return CGSize(width: size.width, height: available)
     }
 
     static func expanded(_ frame: NSRect, visible: NSRect) -> NSRect {
-        let growth = min(shelfHeight, max(0, frame.minY - visible.minY))
+        let growth = min(shelfHeight, max(0, visible.height - frame.height))
         var result = frame
-        result.origin.y -= growth
         result.size.height += growth
+        result.origin.y = max(visible.minY, frame.minY - growth)
         return result
     }
 }
 
+/// AppKit owns the view frame. Only the video layer is mirrored, around its center.
+final class PreviewSurfaceView: NSView {
+    let videoLayer = AVSampleBufferDisplayLayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        videoLayer.videoGravity = .resizeAspectFill
+        layer?.addSublayer(videoLayer)
+        layoutVideo()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        layoutVideo()
+    }
+
+    func setMirrored(_ mirrored: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.transform = mirrored ? CATransform3DMakeScale(-1, 1, 1) : CATransform3DIdentity
+        CATransaction.commit()
+    }
+
+    private func layoutVideo() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.bounds = CGRect(origin: .zero, size: bounds.size)
+        videoLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        CATransaction.commit()
+    }
+}
+
 struct CameraSurface: NSViewRepresentable {
-    let picture: NSView
-    func makeNSView(context: Context) -> NSView { picture }
-    func updateNSView(_ view: NSView, context: Context) {}
+    let picture: PreviewSurfaceView
+    func makeNSView(context: Context) -> PreviewSurfaceView { picture }
+    func updateNSView(_ view: PreviewSurfaceView, context: Context) {}
+}
+
+func installViewer(_ window: NSWindow, model: AppUIModel, picture: PreviewSurfaceView) {
+    picture.setMirrored(model.mirrorPreview)
+    model.onMirrorPreviewChange = { [weak picture] in picture?.setMirrored($0) }
+    window.contentView = nil
+    let host = NSHostingController(rootView: Viewer { CameraSurface(picture: picture) }.environment(model))
+    host.sizingOptions = []
+    window.contentViewController = host
+    configureViewer(window, model: model, width: 960)
 }
 
 func configureViewer(_ window: NSWindow, model: AppUIModel, width: CGFloat) {
     window.toolbarStyle = .unified
-    window.contentAspectRatio = .zero
     window.contentMinSize = NSSize(width: 608, height: 342)
-    let height = width * 9 / 16 + (model.ui.stripOpen ? ViewerLayout.shelfHeight : 0)
+    let folded = width * 9 / 16
+    let height = folded + (model.ui.stripOpen ? ViewerLayout.shelfHeight : 0)
     let limit = UIShot.active ? height : (window.screen?.visibleFrame.height ?? height)
     window.setContentSize(NSSize(width: width, height: min(height, limit)))
     model.viewer = window
+    model.shelfGrowth = model.ui.stripOpen ? max(0, window.frame.height - folded) : 0
 }
 
 extension AppUIModel {
+    /// Resize at the input event, before SwiftUI measures the next layout.
+    /// Undo only the height we added, even if the user resized the open window.
     func resizeViewer(expanded: Bool) {
-        guard let window = viewer, !window.styleMask.contains(.fullScreen) else { return }
+        guard let window = viewer else { return }
+        guard !window.styleMask.contains(.fullScreen) else {
+            shelfGrowth = 0
+            shelfShift = 0
+            return
+        }
         let frame = window.frame
+        let visible = UIShot.active ? frame.insetBy(dx: -200, dy: -200) : window.screen?.visibleFrame ?? frame
         if expanded {
-            let bounds = UIShot.active ? frame.insetBy(dx: -200, dy: -200) : window.screen?.visibleFrame ?? frame
-            foldedFrame = frame
-            window.setFrame(ViewerLayout.expanded(frame, visible: bounds), display: true)
-            expandedFrame = window.frame
+            let target = ViewerLayout.expanded(frame, visible: visible)
+            window.setFrame(target, display: false)
+            shelfGrowth = window.frame.height - frame.height
+            shelfShift = window.frame.maxY - frame.maxY
         } else {
-            defer { expandedFrame = nil; foldedFrame = nil }
-            if let foldedFrame, let expandedFrame {
-                guard frame.size == expandedFrame.size else { return }
-                var restored = frame
-                restored.size.height = foldedFrame.height
-                restored.origin.y = frame.maxY - restored.height
-                window.setFrame(restored, display: true)
-            } else {
-                // The first launch can start with the shelf already open.
-                let height = max(window.contentMinSize.height, frame.width * 9 / 16)
-                guard height < frame.height else { return }
-                window.setFrame(NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height), display: true)
-            }
+            var target = frame
+            target.size.height = max(window.contentMinSize.height, frame.height - shelfGrowth)
+            target.origin.y = max(visible.minY, frame.maxY - shelfShift - target.height)
+            shelfGrowth = 0
+            shelfShift = 0
+            window.setFrame(target, display: false)
         }
     }
 
@@ -82,7 +129,7 @@ struct Viewer<Picture: View>: View {
             let size = ViewerLayout.picture(in: space.size, expanded: model.ui.stripOpen)
             VStack(spacing: 0) {
                 ZStack {
-                    picture()
+                    picture().allowsHitTesting(false)
                     if model.cameraAccess != .authorized, let room = model.room {
                         EmptyRoom(room: room)
                     }
@@ -93,9 +140,15 @@ struct Viewer<Picture: View>: View {
                 .clipped()
                 .overlay(alignment: .bottom) { bottom(size: size) }
                 .overlay(alignment: .top) { notices }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(.black)
                 if model.ui.stripOpen { RoomShelf(width: space.size.width) }
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let point):
+                    model.pointerMoved(overControls: point.y < 110 || point.y > size.height - 84)
+                case .ended:
+                    model.pointerLeft()
+                }
             }
         }
         .ignoresSafeArea()
@@ -116,13 +169,12 @@ struct Viewer<Picture: View>: View {
                 }
             }
         }
-        .task(id: AppAccount.shared.claims?.sub) {
-            guard !UIShot.active else { return }
+        .task(id: model.readOnly ? nil : AppAccount.shared.claims?.sub) {
+            guard !model.readOnly, !UIShot.active else { return }
             model.remoteRoomsRemaining = nil
             model.remotePacks = []
             if AppAccount.shared.mayUseCallCamera { await model.refreshRemoteRooms() }
         }
-        .onChange(of: model.ui.stripOpen) { _, expanded in model.resizeViewer(expanded: expanded) }
         .sheet(isPresented: $model.showsCallsSheet) { CallsSheet() }
         .sheet(isPresented: Binding(get: { model.composer != nil || model.remotePreview != nil || model.showBuyRooms ||
             model.creationNotice != nil }, set: { if !$0 { _ = model.escapeKey() } })) {
@@ -188,7 +240,7 @@ private struct EmptyRoom: View {
     @State private var image: NSImage?
     var body: some View {
         Color.black.overlay {
-            if let image { Image(nsImage: image).resizable().scaledToFit() }
+            if let image { Image(nsImage: image).resizable().scaledToFill() }
         }
         .task(id: room.id) { image = RoomCatalog.picture(for: room, thumbnail: false) }
     }
@@ -216,6 +268,8 @@ private struct RoomControl: View {
                     Image(systemName: "chevron.up").font(.caption.bold()).foregroundStyle(.secondary)
                 }
                 .font(.headline)
+                .frame(maxHeight: .infinity)
+                .contentShape(.rect)
             }
             .help(L10n.t("ui.show_rooms"))
             arrow(1)
@@ -230,7 +284,7 @@ private struct RoomControl: View {
         Button { model.stepRoom(delta) } label: {
             Label(L10n.t(delta < 0 ? "ui.previous_room" : "ui.next_room"),
                   systemImage: delta < 0 ? "chevron.left" : "chevron.right")
-                .labelStyle(.iconOnly).frame(width: 40, height: compact ? 32 : 44).contentShape(.rect)
+                .labelStyle(.iconOnly).frame(width: 40, height: compact ? 32 : 48).contentShape(.rect)
         }
         .disabled(model.filteredRooms.isEmpty || (model.filteredRooms.count == 1 && model.filteredRooms.first?.id == model.roomID))
     }
@@ -280,6 +334,7 @@ struct RoomShelf: View {
                         }
                     }.padding(.horizontal, 20).padding(.vertical, 5)
                 }
+                .frame(minHeight: 112) // Keep the header in place on an empty tab.
                 .scrollIndicators(.hidden)
                 .overlay {
                     if rooms.isEmpty { Text(L10n.t("ui.your_rooms_empty")).foregroundStyle(.secondary) }
@@ -296,7 +351,7 @@ struct RoomShelf: View {
                 }
             }
         }
-        .frame(height: ViewerLayout.shelfHeight)
+        .frame(width: width, height: ViewerLayout.shelfHeight)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 }
@@ -335,6 +390,7 @@ private struct RoomTile: View {
                 Text(room.displayTitle).font(.callout).fontWeight(current ? .semibold : .regular)
                     .lineLimit(1).frame(width: width)
             }
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(room.displayTitle)

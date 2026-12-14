@@ -2879,7 +2879,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var wrap: CGFloat = 0       // light wrap strength; W toggles it (off by default: it haloes)
     var lens = 0                // 0 webcam · 1 phone portrait · 2 85mm
     let lensNames = ["webcam", "retrato", "85mm"]
-    weak var layer: AVSampleBufferDisplayLayer?
+    var previewRenderer: AVSampleBufferVideoRenderer?
     weak var hud: NSTextField?
     var onNotice: ((Notice?) -> Void)?
     var noticeHold = NoticeHold(), faceNotice: String?
@@ -3079,22 +3079,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let frameMeter = UserDefaults.standard.bool(forKey: "LogFrameCost") ? LiveFrameMeter() : nil
 
     var clockedOutput = false
-    private func enqueuePreview(_ buffer: CMSampleBuffer) {
-        guard let layer else { return }
-        var copy: CMSampleBuffer?
-        guard CMSampleBufferCreateCopy(allocator: nil, sampleBuffer: buffer, sampleBufferOut: &copy) == noErr, let sample = copy else {
-            layer.enqueue(buffer)
-            return
-        }
-        if let atts = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true), CFArrayGetCount(atts) > 0 {
-            let d = unsafeBitCast(CFArrayGetValueAtIndex(atts, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(d, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        }
-        layer.enqueue(sample)
-    }
     lazy var playout = FramePlayout(metered: frameMeter != nil) { [weak self] buffer, preview, reader in
         guard let self else { return false }
-        if preview { self.enqueuePreview(buffer) }
+        if preview { self.previewRenderer?.enqueuePreview(buffer) }
         return !reader || !self.vcam.unlocked || self.vcam.send(buffer)      // the call camera needs a purchase; the preview never does
     }
 
@@ -3183,7 +3170,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             playout.offer(buf, nextFit: wasRenderingRoom ? stage?.nextLensTime ?? .infinity : .infinity,
                           fitCost: stage?.lastLensCost ?? 0)
         }
-        else { enqueuePreview(buf) }
+        else { previewRenderer?.enqueuePreview(buf) }
         frameMeter?.presented(pts: timing.presentationTimeStamp.seconds)
     }
 
@@ -3506,7 +3493,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if let arrival {
                 if let conditions {
                     self.frameMeter?.conditions.report(conditions, device: self.selectedCamera,
-                                                       preview: self.previewVisible && self.layer != nil, readers: self.virtualReaders)
+                                                       preview: self.previewVisible && self.previewRenderer != nil, readers: self.virtualReaders)
                 }
                 self.frameMeter?.begin(pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds,
                                        arrival: arrival, visionStart: tIn, visionEnd: tSeg, dequeue: tP, request: requestSeconds)
@@ -4061,13 +4048,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 540), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "Live match · 1-9 set · K luz · flechas cámara · M órbita · - = ángulo · I O entrar/salir · , . girar · D 3D/plano · L lente · espacio original · A ajuste · Q salir"
-        window.contentAspectRatio = NSSize(width: 16, height: 9)
-        let view = NSView(frame: window.contentLayoutRect); view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.black.cgColor
-        let display = AVSampleBufferDisplayLayer()
-        display.videoGravity = .resizeAspectFill; display.frame = view.bounds
-        display.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        view.layer?.addSublayer(display)
+        if !productUI { window.contentAspectRatio = NSSize(width: 16, height: 9) }
+        let view = PreviewSurfaceView(frame: window.contentLayoutRect)
         let hud = NSTextField(labelWithString: "iniciando…")
         hud.font = .monospacedSystemFont(ofSize: 11, weight: .medium); hud.textColor = .white
         hud.backgroundColor = NSColor.black.withAlphaComponent(0.55); hud.drawsBackground = true
@@ -4079,7 +4061,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let map = MapView(frame: NSRect(x: 12, y: 12, width: 210, height: 210)); map.isHidden = true; view.addSubview(map); engine.map = map
         window.contentView = view; window.center(); window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        engine.layer = display; engine.hud = hud
+        engine.previewRenderer = view.videoLayer.sampleBufferRenderer; engine.hud = hud
         // Resume an existing installation, but let the user initiate first-time setup.
         let access = AVCaptureDevice.authorizationStatus(for: .video)
         func resumeCallCamera(_ camera: VirtualCam) {
