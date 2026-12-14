@@ -802,10 +802,17 @@ kernel void sampleHairBackdrop(Tex photo [[texture(1)]], Tex lines [[texture(8)]
     }
     // A moving head can have only soft coverage. Fine curls can have
     // almost no coverage but many distinct ridges in the camera image.
-    float broad = smoothstep(34.0, 56.0, soft) * (1.0 - smoothstep(4.0, 12.0, curls));
-    float dense = max(smoothstep(16.0, 43.0, core), broad);
+    float broad = smoothstep(40.0, 64.0, soft) * (1.0 - smoothstep(4.0, 12.0, curls));
+    float dense = max(smoothstep(21.0, 46.0, core), broad);
     float fine = max(smoothstep(11.0, 22.0, curls), smoothstep(19.0, 32.0, texture));
-    float localSupport = mix(1.0, max(dense, fine), head);
+    // Count camera ridges independently of the matte. A single
+    // window joint can look like a strong strand against a bright wall.
+    // An isolated curl can also have few ridges. Accept it when the
+    // ridges that touch the matte have strong coverage on average.
+    float coverage = structure / max(filaments, 1.0);
+    float strandGroup = max(smoothstep(12.0, 26.0, ridges), smoothstep(.55, .92, coverage));
+    float localSupport = mix(1.0, max(dense, fine * strandGroup), head);
+    confidence *= strandGroup;
     support.write(float4(localSupport, smoothstep(24.0, 40.0, ridges) * head, 0, 0), p);
     backdrop.write(float4(color, 1.0) * confidence, p);
 }
@@ -897,7 +904,10 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
         // match either side of a moving contour across a matte dropout.
         if ((line.g > 0 || line.r > .001 || subject.a > 0) && (line.g < .995 || anchor < 1.0)) {
             int2 size = int2(output.get_width(), output.get_height());
-            int radius = clamp(int(round(size.x / 480.0)), 2, 5);
+            int radius = clamp(int(round(size.x / 320.0)), 3, 7);
+            // Fade the color tolerance continuously. A tiny amount of
+            // coverage should behave like a missing matte sample.
+            float strict = 1.0 - smoothstep(0.0, .035, subject.a);
             float4 estimate = 0;
             float mass = 0;
             for (int y = -radius; y <= radius; y++) {
@@ -908,31 +918,29 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
                     if (old.frame != frame - 1) continue;
                     float4 delta = observed - float4(old.camera) / 255.0;
                     float distance = float(x*x + y*y) / float(radius * radius);
-                    float weight = exp2(-360.0 * dot(delta.rgb, delta.rgb)
-                                        -38.0 * delta.a * delta.a - 2.5 * distance);
+                    float weight = exp2(-245.0 * dot(delta.rgb, delta.rgb)
+                                        -25.0 * delta.a * delta.a - 2.6 * distance);
                     // Without current coverage a similar but newly exposed
                     // background pattern must not inherit an old strand.
-                    if (subject.a == 0)
-                        weight *= 1.0 - smoothstep(.012, .032, high(abs(delta.rgb)));
+                    weight *= 1.0 - strict * smoothstep(.018, .032, high(abs(delta.rgb)));
                     float4 prior = float4(old.subject) / 255.0;
                     estimate += weight * float4(prior.rgb * prior.rgb, prior.a);
                     mass += weight;
                 }
             }
-            float confidence = smoothstep(.001, .18, mass);
+            float confidence = smoothstep(.001, .15, mass);
             float4 prior = estimate / max(mass, .001);
             float detail = smoothstep(.01, .07, line.r);
             float recovery = smoothstep(.01, .25, subject.a - prior.a) * detail;
-            float keep = confidence * mix(.98, .87, recovery);
+            float keep = confidence * mix(.985, .92, recovery);
             // Keep a visible strand through a dropout. Release history
             // when the camera clears or an isolated spur loses support.
-            if (prior.a > subject.a) {
-                keep *= max(smoothstep(.001, .018, line.r), smoothstep(0.0, .15, line.g));
-                keep *= 1.0 - smoothstep(.25, .8, line.g) * (1.0 - anchor);
-            }
+            float visible = max(smoothstep(0.0, .012, line.r), smoothstep(0.0, .08, line.g));
+            float supported = mix(.86 * (1.0 - smoothstep(.25, .8, line.g)), 1.0, anchor);
+            keep *= mix(1.0, visible * supported, smoothstep(0.0, .08, prior.a - subject.a));
             subject = mix(subject, prior, keep);
             float opaque = smoothstep(.70, .995, line.g) * anchor;
-            subject = mix(subject, float4(rgbAt(photo, q), 1), opaque * .5);
+            subject = mix(subject, float4(rgbAt(photo, q), 1), opaque * .34);
         }
         float4 encoded = float4(sqrt(saturate(subject.rgb)), saturate(subject.a));
         samples[index] = HairSample{frame, uchar4(round(observed * 255.0)), uchar4(round(encoded * 255.0))};
@@ -944,6 +952,10 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
         float y = sqrt(max(0.0, dot(subject.rgb, float3(.2126, .7152, .0722))));
         float ratio = 1.0 - relief * min(.05, .63 * max(narrow, 0.0)) / max(.05, y);
         subject.rgb *= ratio * ratio;
+        // Recover opacity only on narrow ridges still visible in the
+        // filtered subject. Never feed the extra absorption into history.
+        float boost = head * smoothstep(.025, .24, subject.a) * min(.16, max(narrow, 0.0) * 1.35);
+        subject.a += (1.0 - subject.a) * boost;
     }
     output.write(subject, p);
 }

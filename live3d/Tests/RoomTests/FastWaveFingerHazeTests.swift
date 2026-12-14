@@ -221,6 +221,33 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
     }
 
+    func testIsolatedDiagonalBesideTheTempleCannotSeedAHairPatch() throws {
+        let w = 2016, h = 1512
+        let face = CGRect(x: 640, y: 820, width: 340, height: 340)
+        let room = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
+        // The silhouette grazes a dark window frame. A small amount of
+        // matte on the frame must not restore its full optical contrast.
+        func sample(_ x: Int, _ y: Int, matte: Bool) -> SIMD4<Float> {
+            let level: Float
+            if x < 980 {
+                level = matte ? 1 : 0.04
+            } else if abs(x + y - 1380) <= 2 {
+                level = matte ? 0.08 : 0.14
+            } else {
+                level = matte ? 0 : 0.60
+            }
+            return SIMD4(SIMD3(repeating: level), 1)
+        }
+        let photo = try makeImage(width: w, height: h) { sample($0, $1, matte: false) }
+        let mask = try makeImage(width: w, height: h) { sample($0, $1, matte: true) }
+        let pixels = try renderComposite(edge: SubjectEdge(), room: room, person: photo,
+                                         mask: mask, frame: 0, useMetal: true, sensorFace: face)
+        for x in 1004...1012 {
+            XCTAssertGreaterThan(rgb(pixels, width: w, x: x, y: 1380 - x).x, 0.9)
+        }
+        XCTAssertLessThan(rgb(pixels, width: w, x: 975, y: 405).x, 0.1)
+    }
+
     func testHairHistoryReleasesAnUnsupportedWallFeature() throws {
         let w = 2016, h = 1512
         let extent = CGRect(x: 0, y: 0, width: w, height: h)
