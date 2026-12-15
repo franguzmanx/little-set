@@ -1,7 +1,7 @@
 // Rescues over-ear headphones (headband + ear cups) and held foreground objects
 // (phones, mugs, newspapers, books, water bottles, microphones) that Vision's person-only
 // segmentation drops or leaves translucent. Combines Apple Vision foreground-instance
-// masks with ANE near-field monocular disparity (Depth Anything V2 Small, Apache-2.0)
+// masks with CPU+GPU near-field monocular disparity (Depth Anything V2 Small, Apache-2.0)
 // and geodesic depth connectivity so held objects stay solid while chairs, pillows,
 // desks, and distant walls stay strictly at 0.
 import Foundation
@@ -14,11 +14,97 @@ final class ForegroundRescue {
     static let maskHeight = 512
     static let depthWorkWidth = 256
     static let depthWorkHeight = 256
+    private static let zeroMask256 = [UInt8](repeating: 0, count: depthWorkWidth * depthWorkHeight)
+
+    struct XIndexTableCache {
+        private var sourceWidth = 0
+        private var outputWidth = 0
+        private var indices: [Int] = []
+
+        mutating func table(sourceWidth sw: Int, outputWidth ow: Int) -> [Int] {
+            if sourceWidth == sw && outputWidth == ow && indices.count == ow {
+                return indices
+            }
+            let built = ForegroundRescue.nearestXIndices(sourceWidth: sw, outputWidth: ow)
+            sourceWidth = sw
+            outputWidth = ow
+            indices = built
+            return built
+        }
+    }
+
+    struct ComposeScratch {
+        var out: [UInt8] = []
+        var personD: [Float] = []
+        var personXHist: [Int] = []
+        var faceD: [Float] = []
+        var bgD: [Float] = []
+        var allD: [Float] = []
+        var nearCand: [Bool] = []
+        var geoNear: [Bool] = []
+        var viaBottom: [Bool] = []
+        var upper: [Int] = []
+        var lower: [Int] = []
+        var rowLeft: [Int] = []
+        var rowRight: [Int] = []
+        var headCell: [Bool] = []
+        var gridTmp: [Bool] = []
+        var nearHead: [Bool] = []
+        var headDeficit: [Bool] = []
+        var faceHoleRescued: [Bool] = []
+        var bodyRescued: [Bool] = []
+        var headRescued: [Bool] = []
+        var morphTmp: [Bool] = []
+        var morphOut: [Bool] = []
+        var morphOut2: [Bool] = []
+        var filterVisited: [Bool] = []
+        var filterOut: [Bool] = []
+        var filterStack: [Int] = []
+        var filterComp: [Int] = []
+        var visitedCore: [Bool] = []
+        var rDist: [Int16] = []
+        var rTip: [Int16] = []
+        var decision: [UInt8] = []
+        var cStack: [Int] = []
+        var compPixels: [Int] = []
+        var rQueue: [Int] = []
+        var grown: [Int] = []
+        var depthSample: [Float] = []
+        var extVisited: [Bool] = []
+        var extAnchored: [Bool] = []
+        var extStack: [Int] = []
+        var extComp: [Int] = []
+        var distFromSolid: [Int16] = []
+        var dQueue: [Int] = []
+        var outVisited: [Bool] = []
+        var farSeeds: [Int] = []
+        var keepExt: [Bool] = []
+        var bQueue: [Int] = []
+        var seamOverlap: [Bool] = []
+        var rawOut: [UInt8] = []
+    }
+
+    private final class WorkerScratch {
+        var labels512: [UInt8] = []
+        var alphaSlot = 0
+        var alpha256: [[UInt8]] = [[], []]
+        var labels256: [[UInt8]] = [[], []]
+        var person512: [UInt8] = []
+        var fgAlpha512: [UInt8] = []
+        var alphaXCache = XIndexTableCache()
+        var labelsXCache = XIndexTableCache()
+        var personXCache = XIndexTableCache()
+    }
 
     private let queue = DispatchQueue(label: "foreground-rescue", qos: .userInitiated)
     private let depthQueue = DispatchQueue(label: "foreground-rescue.depth", qos: .userInitiated)
     private let depth = NearFieldDepth()
     private let lock = NSLock()
+    private let composeLock = NSLock()
+    private var composePersonXCache = XIndexTableCache()
+    private var composePerson256: [UInt8] = []
+    private var composeScratch = ComposeScratch()
+    private let workerScratch = WorkerScratch()
     private var busy = false
     private var generation = 0
     private var latestBuffer: CVPixelBuffer?
@@ -197,21 +283,25 @@ final class ForegroundRescue {
                a.count == w * h, l.count == w * h, (now - latestFgTime) <= Self.maxAge {
                 return (a, l)
             }
-            return ([UInt8](repeating: 0, count: w * h), [UInt8](repeating: 0, count: w * h))
+            return (Self.zeroMask256, Self.zeroMask256)
         }
-        let person256 = Self.downsamplePersonMask(personMask, width: w, height: h)
-        let rescueBytes = Self.composeDepthAnchoredRescueMask(
-            fgAlpha: fgAlpha,
-            labels: fgLabels,
-            personMask: person256,
-            depth: depthMap,
-            width: w, height: h,
-            faceBox: faceBox
-        )
-        guard rescueBytes.contains(where: { $0 >= 16 }),
-              let pb = makePixelBuffer(from: rescueBytes, width: w, height: h, use256: true) else {
-            return nil
+        let pb: CVPixelBuffer? = composeLock.withLock {
+            Self.downsamplePersonMask(personMask, width: w, height: h,
+                                      xTableCache: &composePersonXCache,
+                                      into: &composePerson256)
+            Self.composeDepthAnchoredRescueMask(
+                fgAlpha: fgAlpha,
+                labels: fgLabels,
+                personMask: composePerson256,
+                depth: depthMap,
+                width: w, height: h,
+                faceBox: faceBox,
+                scratch: &composeScratch
+            )
+            guard composeScratch.out.contains(where: { $0 >= 16 }) else { return nil }
+            return makePixelBuffer(from: composeScratch.out, width: w, height: h, use256: true)
         }
+        guard let pb else { return nil }
         let ver: UInt64 = lock.withLock {
             latestVersion &+= 1
             if latestVersion == 0 { latestVersion = 1 }
@@ -228,15 +318,21 @@ final class ForegroundRescue {
         let instPB = obs.instanceMask
         let iw = CVPixelBufferGetWidth(instPB), ih = CVPixelBufferGetHeight(instPB)
         guard iw > 0, ih > 0 else { return nil }
-        let labels512 = Self.readUInt8Plane(instPB, width: iw, height: ih)
-        let rejectedIDs = Self.rejectedInstanceIDs(labels: labels512, width: iw, height: ih,
+        Self.readUInt8Plane(instPB, width: iw, height: ih, into: &workerScratch.labels512)
+        let rejectedIDs = Self.rejectedInstanceIDs(labels: workerScratch.labels512, width: iw, height: ih,
                                                    rejectedFaces: rejectedFaces)
         let kept = obs.allInstances.subtracting(IndexSet(rejectedIDs))
         guard !kept.isEmpty, let softPB = try? obs.generateMask(forInstances: kept) else { return nil }
         let w = Self.depthWorkWidth, h = Self.depthWorkHeight
-        let alpha256 = Self.readAlphaAsUInt8(softPB, width: w, height: h)
-        let labels256 = Self.downsampleUInt8(labels512, srcW: iw, srcH: ih, dstW: w, dstH: h)
-        return (alpha256, labels256)
+        let slot = workerScratch.alphaSlot
+        workerScratch.alphaSlot = 1 - slot
+        Self.readAlphaAsUInt8(softPB, width: w, height: h,
+                              xTableCache: &workerScratch.alphaXCache,
+                              into: &workerScratch.alpha256[slot])
+        Self.downsampleUInt8(workerScratch.labels512, srcW: iw, srcH: ih, dstW: w, dstH: h,
+                             xTableCache: &workerScratch.labelsXCache,
+                             into: &workerScratch.labels256[slot])
+        return (workerScratch.alpha256[slot], workerScratch.labels256[slot])
     }
 
     private func runLegacyVision(camera: CVPixelBuffer, personMask: CVPixelBuffer,
@@ -249,20 +345,24 @@ final class ForegroundRescue {
         let instPB = obs.instanceMask
         guard CVPixelBufferGetWidth(instPB) == iw, CVPixelBufferGetHeight(instPB) == ih else { return nil }
 
-        let person512 = Self.downsamplePersonMask(personMask, width: iw, height: ih)
-        let labels = Self.readUInt8Plane(instPB, width: iw, height: ih)
-        let selection = Self.selectInstances(labels: labels, personMask: person512,
+        Self.downsamplePersonMask(personMask, width: iw, height: ih,
+                                  xTableCache: &workerScratch.personXCache,
+                                  into: &workerScratch.person512)
+        Self.readUInt8Plane(instPB, width: iw, height: ih, into: &workerScratch.labels512)
+        let selection = Self.selectInstances(labels: workerScratch.labels512, personMask: workerScratch.person512,
                                              width: iw, height: ih,
                                              faceBox: faceBox, rejectedFaces: rejectedFaces)
         guard !selection.allKept.isEmpty else { return nil }
 
         let keptIndexSet = IndexSet(selection.allKept)
         guard let softPB = try? obs.generateMask(forInstances: keptIndexSet) else { return nil }
-        let fgAlpha = Self.readAlphaAsUInt8(softPB, width: iw, height: ih)
+        Self.readAlphaAsUInt8(softPB, width: iw, height: ih,
+                              xTableCache: &workerScratch.alphaXCache,
+                              into: &workerScratch.fgAlpha512)
 
-        let rescueBytes = Self.composeRescueMask(fgAlpha: fgAlpha,
-                                                 labels: labels,
-                                                 personMask: person512,
+        let rescueBytes = Self.composeRescueMask(fgAlpha: workerScratch.fgAlpha512,
+                                                 labels: workerScratch.labels512,
+                                                 personMask: workerScratch.person512,
                                                  width: iw, height: ih,
                                                  faceBox: faceBox,
                                                  attachedInstances: selection.attachedObjects)
@@ -270,16 +370,84 @@ final class ForegroundRescue {
         return makePixelBuffer(from: rescueBytes, width: iw, height: ih, use256: false)
     }
 
-    private static func downsampleUInt8(_ src: [UInt8], srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> [UInt8] {
-        var out = [UInt8](repeating: 0, count: dstW * dstH)
-        for y in 0..<dstH {
-            let sy = min(srcH - 1, (y * srcH) / dstH)
-            let sRow = sy * srcW, dRow = y * dstW
-            for x in 0..<dstW {
-                out[dRow + x] = src[sRow + min(srcW - 1, (x * srcW) / dstW)]
+    static func nearestXIndices(sourceWidth: Int, outputWidth: Int) -> [Int] {
+        guard sourceWidth > 0, outputWidth > 0 else { return [] }
+        var table = [Int](repeating: 0, count: outputWidth)
+        for x in 0..<outputWidth {
+            table[x] = min(sourceWidth - 1, (x * sourceWidth) / outputWidth)
+        }
+        return table
+    }
+
+    /// Compute exact 25th and 75th percentile indices (`sorted[n / 4]` and
+    /// `sorted[min(n - 1, (n * 3) / 4)]`) from a counting histogram in O(bins).
+    static func histogramQuartiles(histogram: [Int], totalCount n: Int) -> (q25: Int, q75: Int)? {
+        guard n > 0 else { return nil }
+        let target25 = n / 4
+        let target75 = min(n - 1, (n * 3) / 4)
+        var cumulative = 0
+        var q25 = 0
+        var found25 = false
+        var q75 = 0
+        for bin in 0..<histogram.count {
+            let c = histogram[bin]
+            if c == 0 { continue }
+            cumulative += c
+            if !found25 && cumulative > target25 {
+                q25 = bin
+                found25 = true
+            }
+            if cumulative > target75 {
+                q75 = bin
+                break
             }
         }
-        return out
+        return (q25, q75)
+    }
+
+    @inline(__always)
+    private static func resetBuffer<T>(_ buf: inout [T], count: Int, value: T) {
+        if buf.count == count {
+            buf.withUnsafeMutableBufferPointer { ptr in
+                ptr.update(repeating: value)
+            }
+        } else {
+            buf = [T](repeating: value, count: count)
+        }
+    }
+
+    @inline(__always)
+    private static func ensureCount<T>(_ buf: inout [T], count: Int, defaultValue: T) {
+        if buf.count != count {
+            buf = [T](repeating: defaultValue, count: count)
+        }
+    }
+
+    static func downsampleUInt8(_ src: [UInt8], srcW: Int, srcH: Int, dstW: Int, dstH: Int,
+                                xTableCache: inout XIndexTableCache, into out: inout [UInt8]) {
+        guard srcW > 0, srcH > 0, dstW > 0, dstH > 0, src.count == srcW * srcH else {
+            resetBuffer(&out, count: max(0, dstW * dstH), value: 0)
+            return
+        }
+        ensureCount(&out, count: dstW * dstH, defaultValue: 0)
+        let xTable = xTableCache.table(sourceWidth: srcW, outputWidth: dstW)
+        out.withUnsafeMutableBufferPointer { dstBuf in
+            guard let dstBase = dstBuf.baseAddress else { return }
+            src.withUnsafeBufferPointer { srcBuf in
+                guard let srcBase = srcBuf.baseAddress else { return }
+                xTable.withUnsafeBufferPointer { xBuf in
+                    guard let xBase = xBuf.baseAddress else { return }
+                    for y in 0..<dstH {
+                        let sy = min(srcH - 1, (y * srcH) / dstH)
+                        let sRow = srcBase.advanced(by: sy * srcW)
+                        let dRow = dstBase.advanced(by: y * dstW)
+                        for x in 0..<dstW {
+                            dRow[x] = sRow[xBase[x]]
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static func rejectedInstanceIDs(labels: [UInt8], width: Int, height: Int,
@@ -690,11 +858,25 @@ final class ForegroundRescue {
         fgAlpha: [UInt8], labels: [UInt8], personMask: [UInt8], depth: [Float],
         width: Int, height: Int, faceBox: CGRect?, attachedInstances: Set<Int> = []
     ) -> [UInt8] {
-        let count = width * height
-        var out = [UInt8](repeating: 0, count: count)
-        guard fgAlpha.count == count, labels.count == count,
-              personMask.count == count, depth.count == count,
-              width > 0, height > 0 else { return out }
+        var scratch = ComposeScratch()
+        composeDepthAnchoredRescueMask(
+            fgAlpha: fgAlpha, labels: labels, personMask: personMask, depth: depth,
+            width: width, height: height, faceBox: faceBox, attachedInstances: attachedInstances,
+            scratch: &scratch
+        )
+        return scratch.out
+    }
+
+    static func composeDepthAnchoredRescueMask(
+        fgAlpha: [UInt8], labels: [UInt8], personMask: [UInt8], depth: [Float],
+        width: Int, height: Int, faceBox: CGRect?, attachedInstances: Set<Int> = [],
+        scratch: inout ComposeScratch
+    ) {
+        let count = max(0, width * height)
+        Self.resetBuffer(&scratch.out, count: count, value: 0)
+        guard width > 0, height > 0,
+              fgAlpha.count == count, labels.count == count,
+              personMask.count == count, depth.count == count else { return }
 
         let hasFace = faceBox != nil && faceBox!.width > 0 && faceBox!.height > 0
         let fx0 = hasFace ? max(0, Int(floor(faceBox!.minX * CGFloat(width)))) : 0
@@ -705,16 +887,15 @@ final class ForegroundRescue {
         let fh = max(1, fy1 - fy0)
 
         // 1. Measure presenter vs background disparity statistics (higher disparity = closer).
-        var personD = [Float]()
-        personD.reserveCapacity(count / 8)
-        var personX = [Int]()
-        personX.reserveCapacity(count / 8)
-        var faceD = [Float]()
-        faceD.reserveCapacity(1024)
-        var bgD = [Float]()
-        bgD.reserveCapacity(count / 16)
-        var allD = [Float]()
-        allD.reserveCapacity(count / 16)
+        scratch.personD.removeAll(keepingCapacity: true)
+        if scratch.personD.capacity < count / 8 { scratch.personD.reserveCapacity(count / 8) }
+        Self.resetBuffer(&scratch.personXHist, count: width, value: 0)
+        scratch.faceD.removeAll(keepingCapacity: true)
+        if scratch.faceD.capacity < 1024 { scratch.faceD.reserveCapacity(1024) }
+        scratch.bgD.removeAll(keepingCapacity: true)
+        if scratch.bgD.capacity < count / 16 { scratch.bgD.reserveCapacity(count / 16) }
+        scratch.allD.removeAll(keepingCapacity: true)
+        if scratch.allD.capacity < count / 16 { scratch.allD.reserveCapacity(count / 16) }
 
         for y in stride(from: 0, to: height, by: 2) {
             let row = y * width
@@ -724,45 +905,50 @@ final class ForegroundRescue {
                 let p = personMask[i]
                 let d = depth[i]
                 if p >= 220 {
-                    personD.append(d)
-                    personX.append(x)
-                    if inFaceY && x >= fx0 && x <= fx1 { faceD.append(d) }
+                    scratch.personD.append(d)
+                    scratch.personXHist[x] += 1
+                    if inFaceY && x >= fx0 && x <= fx1 { scratch.faceD.append(d) }
                 } else if p <= 10 && fgAlpha[i] <= 20 && (x & 3) == 0 && (y & 3) == 0 {
-                    bgD.append(d)
+                    scratch.bgD.append(d)
                 }
-                if (x & 3) == 0 && (y & 3) == 0 { allD.append(d) }
+                if (x & 3) == 0 && (y & 3) == 0 { scratch.allD.append(d) }
             }
         }
-        guard personD.count >= 32 else { return out }
-        personD.sort()
-        personX.sort()
-        let pX25 = personX[personX.count / 4]
-        let pX75 = personX[min(personX.count - 1, (personX.count * 3) / 4)]
+        let personCount = scratch.personD.count
+        guard personCount >= 32,
+              let quartiles = Self.histogramQuartiles(histogram: scratch.personXHist, totalCount: personCount) else {
+            return
+        }
+        scratch.personD.sort()
+        let pX25 = quartiles.q25
+        let pX75 = quartiles.q75
         let pXSpan = max(1, pX75 - pX25)
         let chestLeft = max(0, pX25 - (pXSpan * 3) / 8)
         let chestRight = min(width - 1, pX75 + (pXSpan * 3) / 8)
-        let dP25 = personD[personD.count / 4]
-        let dP50 = personD[personD.count / 2]
-        let dP85 = personD[min(personD.count - 1, (personD.count * 85) / 100)]
+        let dP25 = scratch.personD[personCount / 4]
+        let dP50 = scratch.personD[personCount / 2]
+        let dP85 = scratch.personD[min(personCount - 1, (personCount * 85) / 100)]
 
         let dFace: Float
-        if faceD.count >= 16 {
-            faceD.sort()
-            dFace = faceD[faceD.count / 2]
+        if scratch.faceD.count >= 16 {
+            scratch.faceD.sort()
+            dFace = scratch.faceD[scratch.faceD.count / 2]
         } else {
             dFace = dP50
         }
-        if !allD.isEmpty { allD.sort() }
+        if !scratch.allD.isEmpty { scratch.allD.sort() }
         let dBg: Float
-        if bgD.count >= 16 {
-            bgD.sort()
-            dBg = bgD[bgD.count / 2]
-        } else if !allD.isEmpty {
-            dBg = allD[allD.count / 10]
+        if scratch.bgD.count >= 16 {
+            scratch.bgD.sort()
+            dBg = scratch.bgD[scratch.bgD.count / 2]
+        } else if !scratch.allD.isEmpty {
+            dBg = scratch.allD[scratch.allD.count / 10]
         } else {
             dBg = 0
         }
-        let dMax: Float = !allD.isEmpty ? allD[min(allD.count - 1, (allD.count * 99) / 100)] : dP85
+        let dMax: Float = !scratch.allD.isEmpty
+            ? scratch.allD[min(scratch.allD.count - 1, (scratch.allD.count * 99) / 100)]
+            : dP85
 
         let span = max(Float(0.06), max(dFace, dP50) - dBg)
         let dNearFloor = max(min(dFace, dP25) - 0.04 * span, dBg + 0.42 * span)
@@ -775,12 +961,10 @@ final class ForegroundRescue {
         //    - Path A: Vision foreground instance solid AND at/in front of presenter depth floor.
         //    - Path B1: Strictly closer than presenter's torso/face plane (catches objects with 0-lag
         //      even when Vision foreground-instance drops out or lags by 1-2 frames).
-        var nearCand = [Bool](repeating: false, count: count)
+        Self.ensureCount(&scratch.nearCand, count: count, defaultValue: false)
         for i in 0..<count {
             let d = depth[i]
-            if (fgAlpha[i] >= 145 && d >= dNearFloor) || d >= dStrongFront {
-                nearCand[i] = true
-            }
+            scratch.nearCand[i] = (fgAlpha[i] >= 145 && d >= dNearFloor) || d >= dStrongFront
         }
 
         // 3. Geodesic depth connectivity from solid presenter seeds (`personMask >= 240`).
@@ -789,17 +973,23 @@ final class ForegroundRescue {
         // Exhaust paths above the bottom 1/32 before expanding through that band.
         // A tabletop can join a distant chair to an elbow, even before erosion.
         let bottomStart = (height - max(1, height / 32)) * width
-        var geoNear = [Bool](repeating: false, count: count)
-        var viaBottom = [Bool](repeating: false, count: count)
-        var upper = [Int]()
-        var lower = [Int]()
-        func enqueue(_ i: Int, throughBottom: Bool) {
-            geoNear[i] = true
-            if throughBottom || i >= bottomStart {
-                viaBottom[i] = true
-                lower.append(i)
-            } else {
-                upper.append(i)
+        Self.resetBuffer(&scratch.geoNear, count: count, value: false)
+        Self.resetBuffer(&scratch.viaBottom, count: count, value: false)
+        scratch.upper.removeAll(keepingCapacity: true)
+        scratch.lower.removeAll(keepingCapacity: true)
+
+        @inline(__always)
+        func tryEnqueueGeo(_ n: Int, d0: Float, throughBottom: Bool) {
+            if !scratch.geoNear[n] && scratch.nearCand[n] && personMask[n] < 246 {
+                if depth[n] >= d0 - maxDrop {
+                    scratch.geoNear[n] = true
+                    if throughBottom || n >= bottomStart {
+                        scratch.viaBottom[n] = true
+                        scratch.lower.append(n)
+                    } else {
+                        scratch.upper.append(n)
+                    }
+                }
             }
         }
 
@@ -809,43 +999,29 @@ final class ForegroundRescue {
                 let i = row + x
                 guard personMask[i] >= 240 else { continue }
                 let d0 = depth[i]
-                let n0 = x > 0 ? i - 1 : -1
-                let n1 = x + 1 < width ? i + 1 : -1
-                let n2 = y > 0 ? i - width : -1
-                let n3 = y + 1 < height ? i + width : -1
-                for n in [n0, n1, n2, n3] where n >= 0 {
-                    if !geoNear[n] && nearCand[n] && personMask[n] < 246 {
-                        if depth[n] >= d0 - maxDrop {
-                            enqueue(n, throughBottom: false)
-                        }
-                    }
-                }
+                if x > 0 { tryEnqueueGeo(i - 1, d0: d0, throughBottom: false) }
+                if x + 1 < width { tryEnqueueGeo(i + 1, d0: d0, throughBottom: false) }
+                if y > 0 { tryEnqueueGeo(i - width, d0: d0, throughBottom: false) }
+                if y + 1 < height { tryEnqueueGeo(i + width, d0: d0, throughBottom: false) }
             }
         }
 
-        let anyBody = !upper.isEmpty || !lower.isEmpty
-        while let idx = upper.popLast() ?? lower.popLast() {
+        let anyBody = !scratch.upper.isEmpty || !scratch.lower.isEmpty
+        while let idx = scratch.upper.popLast() ?? scratch.lower.popLast() {
             let x = idx % width, y = idx / width
             let d0 = depth[idx]
-            let n0 = x > 0 ? idx - 1 : -1
-            let n1 = x + 1 < width ? idx + 1 : -1
-            let n2 = y > 0 ? idx - width : -1
-            let n3 = y + 1 < height ? idx + width : -1
-            for n in [n0, n1, n2, n3] where n >= 0 {
-                if !geoNear[n] && nearCand[n] && personMask[n] < 246 {
-                    let dn = depth[n]
-                    if dn >= d0 - maxDrop {
-                        enqueue(n, throughBottom: viaBottom[idx])
-                    }
-                }
-            }
+            let isViaBottom = scratch.viaBottom[idx]
+            if x > 0 { tryEnqueueGeo(idx - 1, d0: d0, throughBottom: isViaBottom) }
+            if x + 1 < width { tryEnqueueGeo(idx + 1, d0: d0, throughBottom: isViaBottom) }
+            if y > 0 { tryEnqueueGeo(idx - width, d0: d0, throughBottom: isViaBottom) }
+            if y + 1 < height { tryEnqueueGeo(idx + width, d0: d0, throughBottom: isViaBottom) }
         }
 
         // 4. Head accessory halo (over-ear headphones) gated by depth + enclosed face holes.
-        var rowLeft = [Int](repeating: width, count: height)
-        var rowRight = [Int](repeating: -1, count: height)
+        Self.resetBuffer(&scratch.rowLeft, count: height, value: width)
+        Self.resetBuffer(&scratch.rowRight, count: height, value: -1)
         let gw = 64, gh = 64
-        var headCell = [Bool](repeating: false, count: gw * gh)
+        Self.resetBuffer(&scratch.headCell, count: gw * gh, value: false)
         let haloX0 = hasFace ? max(0, fx0 - Int(0.48 * Double(fw))) : 0
         let haloX1 = hasFace ? min(width - 1, fx1 + Int(0.48 * Double(fw))) : -1
         let haloY0 = hasFace ? max(0, fy0 - Int(0.50 * Double(fh))) : 0
@@ -857,18 +1033,19 @@ final class ForegroundRescue {
             let inHeadY = hasFace && y >= haloY0 && y <= haloY1
             for x in 0..<width {
                 if personMask[row + x] >= 140 {
-                    if x < rowLeft[y] { rowLeft[y] = x }
-                    if x > rowRight[y] { rowRight[y] = x }
+                    if x < scratch.rowLeft[y] { scratch.rowLeft[y] = x }
+                    if x > scratch.rowRight[y] { scratch.rowRight[y] = x }
                     if inHeadY && x >= haloX0 && x <= haloX1 {
-                        headCell[gy * gw + (x * gw / width)] = true
+                        scratch.headCell[gy * gw + (x * gw / width)] = true
                     }
                 }
             }
         }
         let headRadiusCells = hasFace ? max(3, min(12, Int(ceil(0.55 * Double(fw) / 8.0)))) : 5
-        let nearHead = dilateGrid(headCell, gw: gw, gh: gh, radius: headRadiusCells)
+        Self.dilateGrid(scratch.headCell, gw: gw, gh: gh, radius: headRadiusCells,
+                        tmp: &scratch.gridTmp, out: &scratch.nearHead)
 
-        var headDeficit = [Bool](repeating: false, count: count)
+        Self.resetBuffer(&scratch.headDeficit, count: count, value: false)
         var anyHead = false
         let headDepthFloor = dFace - 0.12 * span
         if hasFace {
@@ -878,15 +1055,15 @@ final class ForegroundRescue {
                 for x in haloX0...haloX1 {
                     let i = row + x
                     guard fgAlpha[i] >= 170, personMask[i] < 175, depth[i] >= headDepthFloor else { continue }
-                    if nearHead[gy * gw + (x * gw / width)] {
-                        headDeficit[i] = true
+                    if scratch.nearHead[gy * gw + (x * gw / width)] {
+                        scratch.headDeficit[i] = true
                         anyHead = true
                     }
                 }
             }
         }
 
-        var faceHoleRescued = [Bool](repeating: false, count: count)
+        Self.resetBuffer(&scratch.faceHoleRescued, count: count, value: false)
         var anyFaceHole = false
         let holeY0 = hasFace ? max(1, fy0) : max(1, height / 10)
         let holeY1 = hasFace ? min(height - 2, fy1) : min(height - 2, Int(0.60 * Double(height)))
@@ -894,7 +1071,7 @@ final class ForegroundRescue {
         if holeY0 <= holeY1 {
             for y in holeY0...holeY1 {
                 let row = y * width
-                let rl = rowLeft[y], rr = rowRight[y]
+                let rl = scratch.rowLeft[y], rr = scratch.rowRight[y]
                 let x0 = hasFace ? max(1, fx0) : max(1, rl + 2)
                 let x1 = hasFace ? min(width - 2, fx1) : min(width - 2, rr - 2)
                 guard x0 <= x1 else { continue }
@@ -910,7 +1087,7 @@ final class ForegroundRescue {
                         if hasL && hasR && hasU && hasD { break }
                     }
                     if hasL && hasR && hasU && hasD {
-                        faceHoleRescued[i] = true
+                        scratch.faceHoleRescued[i] = true
                         anyFaceHole = true
                     }
                 }
@@ -918,14 +1095,14 @@ final class ForegroundRescue {
         }
 
         let dExtremeFront = max(max(dFace, dP50) + 1.25 * span, max(dFace, dP50) + 0.22)
-        guard anyHead || anyBody || anyFaceHole || dMax >= dExtremeFront else { return out }
+        guard anyHead || anyBody || anyFaceHole || dMax >= dExtremeFront else { return }
 
         // 5. Rule 4 thick-core morphological opening + bounded geodesic reconstruction.
         //    Any 1-5 px hand/hair/finger rim or spread-finger gap vanishes under rErode=6
         //    leaving 0 seeds and strictly 0 rescue pixels. Real held objects keep a solid core
         //    and reconstruct cleanly to their corners, handles, and bottom-edge extent.
-        var bodyRescued = [Bool](repeating: false, count: count)
-        var headRescued = [Bool](repeating: false, count: count)
+        Self.resetBuffer(&scratch.bodyRescued, count: count, value: false)
+        Self.resetBuffer(&scratch.headRescued, count: count, value: false)
         var anyBodyRescued = false
         var anyHeadRescued = false
 
@@ -933,11 +1110,16 @@ final class ForegroundRescue {
             let rErode = max(2, 2 * scale)
             let rDilate = max(1, rErode - 1)
             let maxHeadCompArea = hasFace ? Int(0.55 * Double(fw * fh)) : Int.max
-            let core = filterComponents(erodeBinary(headDeficit, w: width, h: height, radius: rErode),
-                                        w: width, h: height, minArea: 28 * scale * scale, maxArea: maxHeadCompArea)
-            let grown = dilateBinary(core, w: width, h: height, radius: rDilate)
-            for i in 0..<count where grown[i] && headDeficit[i] {
-                headRescued[i] = true
+            Self.erodeBinary(scratch.headDeficit, w: width, h: height, radius: rErode,
+                             tmp: &scratch.morphTmp, out: &scratch.morphOut)
+            Self.filterComponents(scratch.morphOut, w: width, h: height,
+                                  minArea: 28 * scale * scale, maxArea: maxHeadCompArea,
+                                  visited: &scratch.filterVisited, out: &scratch.filterOut,
+                                  stack: &scratch.filterStack, comp: &scratch.filterComp)
+            Self.dilateBinary(scratch.filterOut, w: width, h: height, radius: rDilate,
+                              tmp: &scratch.morphTmp, out: &scratch.morphOut2)
+            for i in 0..<count where scratch.morphOut2[i] && scratch.headDeficit[i] {
+                scratch.headRescued[i] = true
                 anyHeadRescued = true
             }
         }
@@ -946,121 +1128,133 @@ final class ForegroundRescue {
             // rErode = 2*scale (4 px at 512x512, 2 px at 256x256): kills <= 8 px finger/hair rims
             // (0 px changed on spread fingers & hair) while preserving thin clear bottles & lowered phones.
             let rErode = max(2, 2 * scale)
-            let eroded = erodeBinary(geoNear, w: width, h: height, radius: rErode, clampBottom: true)
-            let rawCore = filterComponents(eroded, w: width, h: height, minArea: 22 * scale * scale)
+            Self.erodeBinary(scratch.geoNear, w: width, h: height, radius: rErode, clampBottom: true,
+                             tmp: &scratch.morphTmp, out: &scratch.morphOut)
+            Self.filterComponents(scratch.morphOut, w: width, h: height, minArea: 22 * scale * scale,
+                                  visited: &scratch.filterVisited, out: &scratch.filterOut,
+                                  stack: &scratch.filterStack, comp: &scratch.filterComp)
 
             // Bounded geodesic reconstruction per depth-connected component + Side-Border Furniture Veto:
             // Split across depth cliffs (|dn - d0| > maxDrop) so a couch arm/chair wing/bookshelf
             // touching the left or right frame border is cleanly rejected, while an unfolded
             // newspaper/book/mug/phone/bottle reconstructs cleanly (including thin clear-bottle rims
             // and 1-frame moving tips along constant depth).
-            var visitedCore = [Bool](repeating: false, count: count)
+            Self.resetBuffer(&scratch.visitedCore, count: count, value: false)
             let maxReconSteps = 48 * scale
             let motionTipSteps = 8 * scale
             let rimDepthFloor = dBg + 0.45 * span
-            var rDist = [Int16](repeating: -1, count: count)
-            var rTip = [Int16](repeating: 0, count: count)
+            Self.resetBuffer(&scratch.rDist, count: count, value: -1)
+            Self.resetBuffer(&scratch.rTip, count: count, value: 0)
             // Reconstructions overlap. A shorter one can reach part of the
             // chair without reaching the border, so resolve vetoes last.
-            enum BodyDecision { case none, rescue, veto }
-            var decision = [BodyDecision](repeating: .none, count: count)
+            // 0 = none, 1 = rescue, 2 = veto
+            Self.resetBuffer(&scratch.decision, count: count, value: 0)
 
-            for start in 0..<count where rawCore[start] && !visitedCore[start] {
+            @inline(__always)
+            func tryVisitCore(_ n: Int, d0: Float) {
+                if scratch.filterOut[n] && !scratch.visitedCore[n] && abs(depth[n] - d0) <= maxDrop {
+                    scratch.visitedCore[n] = true
+                    scratch.cStack.append(n)
+                }
+            }
+
+            @inline(__always)
+            func tryReconStep(_ n: Int, dist: Int, tip: Int, d0: Float) {
+                if scratch.rDist[n] >= 0 || personMask[n] >= 246 { return }
+                let dn = depth[n]
+                let nx = n % width
+                let awayFromSide = nx > 2 * scale && nx < width - 1 - 2 * scale
+                let isSolidFgRim = fgAlpha[n] >= 160 && dn >= rimDepthFloor && awayFromSide
+                let isClearTip = fgAlpha[n] >= 140 && tip < 6 * scale && awayFromSide
+                    && dn >= dBg + 0.12 * span
+                let stepTol: Float = isClearTip ? max(maxDrop * 2.5, 0.35)
+                    : (isSolidFgRim ? max(maxDrop * 1.9, 0.22) : maxDrop)
+                if abs(dn - d0) > stepTol { return }
+                if scratch.geoNear[n] {
+                    scratch.rDist[n] = Int16(dist + 1)
+                    scratch.rTip[n] = 0
+                    scratch.rQueue.append(n)
+                    scratch.grown.append(n)
+                } else if (fgAlpha[n] >= 120 && dn >= rimDepthFloor) || isClearTip {
+                    // Clear-plastic bottle rim/neck or slightly recessed edge of a verified core
+                    let maxRimSteps = isSolidFgRim ? motionTipSteps * 2 : motionTipSteps
+                    scratch.rDist[n] = Int16(dist + 1)
+                    scratch.rTip[n] = Int16(tip + 1)
+                    if tip + 1 <= maxRimSteps {
+                        scratch.rQueue.append(n)
+                        scratch.grown.append(n)
+                    }
+                } else if tip < motionTipSteps && dn >= dNearFloor && abs(dn - d0) <= 0.042 {
+                    // Short constant-depth bridge for 1-frame moving object tip (e.g. raised bottle)
+                    scratch.rDist[n] = Int16(dist + 1)
+                    scratch.rTip[n] = Int16(tip + 1)
+                    scratch.rQueue.append(n)
+                    scratch.grown.append(n)
+                }
+            }
+
+            for start in 0..<count where scratch.filterOut[start] && !scratch.visitedCore[start] {
                 // Collect one depth-smooth core component.
-                var cStack = [start]
-                var compPixels = [Int]()
-                visitedCore[start] = true
-                while let idx = cStack.popLast() {
-                    compPixels.append(idx)
+                scratch.cStack.removeAll(keepingCapacity: true)
+                scratch.compPixels.removeAll(keepingCapacity: true)
+                scratch.visitedCore[start] = true
+                scratch.cStack.append(start)
+                while let idx = scratch.cStack.popLast() {
+                    scratch.compPixels.append(idx)
                     let x = idx % width, y = idx / width
                     let d0 = depth[idx]
-                    let n0 = x > 0 ? idx - 1 : -1
-                    let n1 = x + 1 < width ? idx + 1 : -1
-                    let n2 = y > 0 ? idx - width : -1
-                    let n3 = y + 1 < height ? idx + width : -1
-                    for n in [n0, n1, n2, n3] where n >= 0 {
-                        if rawCore[n] && !visitedCore[n] && abs(depth[n] - d0) <= maxDrop {
-                            visitedCore[n] = true
-                            cStack.append(n)
-                        }
-                    }
+                    if x > 0 { tryVisitCore(idx - 1, d0: d0) }
+                    if x + 1 < width { tryVisitCore(idx + 1, d0: d0) }
+                    if y > 0 { tryVisitCore(idx - width, d0: d0) }
+                    if y + 1 < height { tryVisitCore(idx + width, d0: d0) }
                 }
-                guard compPixels.count >= 22 * scale * scale else { continue }
+                guard scratch.compPixels.count >= 22 * scale * scale else { continue }
 
                 // Reconstruct this single component inside depth-smooth geoNear + clear-object rims +
                 // short constant-depth motion tips (never jumping a depth cliff!).
-                var rQueue = [Int]()
-                rQueue.reserveCapacity(compPixels.count * 4)
-                var grown = [Int]()
-                grown.reserveCapacity(compPixels.count * 4)
-                var fgSolidCount = 0
-                for idx in compPixels {
-                    rDist[idx] = 0
-                    rTip[idx] = 0
-                    rQueue.append(idx)
-                    grown.append(idx)
-                    if fgAlpha[idx] >= 120 { fgSolidCount += 1 }
+                scratch.rQueue.removeAll(keepingCapacity: true)
+                if scratch.rQueue.capacity < scratch.compPixels.count * 4 {
+                    scratch.rQueue.reserveCapacity(scratch.compPixels.count * 4)
                 }
-                var rHead = 0
-                var touchesSideBorder = false
+                scratch.grown.removeAll(keepingCapacity: true)
+                if scratch.grown.capacity < scratch.compPixels.count * 4 {
+                    scratch.grown.reserveCapacity(scratch.compPixels.count * 4)
+                }
+                var fgSolidCount = 0
                 var compMinX = width
                 var compMaxX = -1
-                var depthSample = [Float]()
-                depthSample.reserveCapacity(compPixels.count)
-                for idx in compPixels {
-                    depthSample.append(depth[idx])
+                scratch.depthSample.removeAll(keepingCapacity: true)
+                if scratch.depthSample.capacity < scratch.compPixels.count {
+                    scratch.depthSample.reserveCapacity(scratch.compPixels.count)
+                }
+                for idx in scratch.compPixels {
+                    scratch.rDist[idx] = 0
+                    scratch.rTip[idx] = 0
+                    scratch.rQueue.append(idx)
+                    scratch.grown.append(idx)
+                    if fgAlpha[idx] >= 120 { fgSolidCount += 1 }
+                    scratch.depthSample.append(depth[idx])
                     let cx = idx % width
                     if cx < compMinX { compMinX = cx }
                     if cx > compMaxX { compMaxX = cx }
                 }
+                var rHead = 0
+                var touchesSideBorder = false
 
-                while rHead < rQueue.count {
-                    let idx = rQueue[rHead]; rHead += 1
-                    let dist = Int(rDist[idx])
-                    let tip = Int(rTip[idx])
+                while rHead < scratch.rQueue.count {
+                    let idx = scratch.rQueue[rHead]; rHead += 1
+                    let dist = Int(scratch.rDist[idx])
+                    let tip = Int(scratch.rTip[idx])
                     let x = idx % width, y = idx / width
                     if x < compMinX { compMinX = x }
                     if x > compMaxX { compMaxX = x }
                     if x <= scale || x >= width - 1 - scale { touchesSideBorder = true }
                     if dist >= maxReconSteps { continue }
                     let d0 = depth[idx]
-                    let n0 = x > 0 ? idx - 1 : -1
-                    let n1 = x + 1 < width ? idx + 1 : -1
-                    let n2 = y > 0 ? idx - width : -1
-                    let n3 = y + 1 < height ? idx + width : -1
-                    for n in [n0, n1, n2, n3] where n >= 0 {
-                        if rDist[n] >= 0 || personMask[n] >= 246 { continue }
-                        let dn = depth[n]
-                        let nx = n % width
-                        let awayFromSide = nx > 2 * scale && nx < width - 1 - 2 * scale
-                        let isSolidFgRim = fgAlpha[n] >= 160 && dn >= rimDepthFloor && awayFromSide
-                        let isClearTip = fgAlpha[n] >= 140 && tip < 6 * scale && awayFromSide
-                            && dn >= dBg + 0.12 * span
-                        let stepTol: Float = isClearTip ? max(maxDrop * 2.5, 0.35)
-                            : (isSolidFgRim ? max(maxDrop * 1.9, 0.22) : maxDrop)
-                        if abs(dn - d0) > stepTol { continue }
-                        if geoNear[n] {
-                            rDist[n] = Int16(dist + 1)
-                            rTip[n] = 0
-                            rQueue.append(n)
-                            grown.append(n)
-                        } else if (fgAlpha[n] >= 120 && dn >= rimDepthFloor) || isClearTip {
-                            // Clear-plastic bottle rim/neck or slightly recessed edge of a verified core
-                            let maxRimSteps = isSolidFgRim ? motionTipSteps * 2 : motionTipSteps
-                            rDist[n] = Int16(dist + 1)
-                            rTip[n] = Int16(tip + 1)
-                            if tip + 1 <= maxRimSteps {
-                                rQueue.append(n)
-                                grown.append(n)
-                            }
-                        } else if tip < motionTipSteps && dn >= dNearFloor && abs(dn - d0) <= 0.042 {
-                            // Short constant-depth bridge for 1-frame moving object tip (e.g. raised bottle)
-                            rDist[n] = Int16(dist + 1)
-                            rTip[n] = Int16(tip + 1)
-                            rQueue.append(n)
-                            grown.append(n)
-                        }
-                    }
+                    if x > 0 { tryReconStep(idx - 1, dist: dist, tip: tip, d0: d0) }
+                    if x + 1 < width { tryReconStep(idx + 1, dist: dist, tip: tip, d0: d0) }
+                    if y > 0 { tryReconStep(idx - width, dist: dist, tip: tip, d0: d0) }
+                    if y + 1 < height { tryReconStep(idx + width, dist: dist, tip: tip, d0: d0) }
                 }
 
                 // Side-Border Furniture Veto: stationary couches/bookshelves/chair arms enter from
@@ -1068,9 +1262,9 @@ final class ForegroundRescue {
                 // the presenter's torso column (computed from personMask so it works even when
                 // head tilt hides face detection), whereas a wide held newspaper spans into the
                 // presenter's chest/hands column.
-                depthSample.sort()
-                let compD75 = depthSample[min(depthSample.count - 1, (depthSample.count * 75) / 100)]
-                let fgFrac = Float(fgSolidCount) / Float(max(1, compPixels.count))
+                scratch.depthSample.sort()
+                let compD75 = scratch.depthSample[min(scratch.depthSample.count - 1, (scratch.depthSample.count * 75) / 100)]
+                let fgFrac = Float(fgSolidCount) / Float(max(1, scratch.compPixels.count))
                 let outsideChestColumn = compMinX > chestRight || compMaxX < chestLeft
                 let isSideFurniture = touchesSideBorder
                     && (compD75 < dFurnitureCeil || outsideChestColumn || (fgFrac < 0.35 && compD75 < max(dStrongFront, dFurnitureCeil + 0.12 * span)))
@@ -1080,7 +1274,7 @@ final class ForegroundRescue {
                     var exteriorCount = 0
                     var supportedCount = 0
                     if touchesSideBorder {
-                        for idx in grown where rawCore[idx] && idx < bottomStart && viaBottom[idx] {
+                        for idx in scratch.grown where scratch.filterOut[idx] && idx < bottomStart && scratch.viaBottom[idx] {
                             let x = idx % width
                             guard x < chestLeft || x > chestRight else { continue }
                             exteriorCount += 1
@@ -1089,18 +1283,18 @@ final class ForegroundRescue {
                     }
                     let rejectBridge = exteriorCount >= 22 * scale * scale
                         && supportedCount * 100 < 35 * exteriorCount
-                    for idx in grown where decision[idx] != .veto {
-                        let independentLink = geoNear[idx] && !viaBottom[idx]
-                        decision[idx] = rejectBridge && !independentLink ? .veto : .rescue
+                    for idx in scratch.grown where scratch.decision[idx] != 2 {
+                        let independentLink = scratch.geoNear[idx] && !scratch.viaBottom[idx]
+                        scratch.decision[idx] = rejectBridge && !independentLink ? 2 : 1
                     }
                 }
-                for idx in grown {
-                    rDist[idx] = -1
-                    rTip[idx] = 0
+                for idx in scratch.grown {
+                    scratch.rDist[idx] = -1
+                    scratch.rTip[idx] = 0
                 }
             }
-            for idx in 0..<count where decision[idx] == .rescue {
-                bodyRescued[idx] = true
+            for idx in 0..<count where scratch.decision[idx] == 1 {
+                scratch.bodyRescued[idx] = true
                 anyBodyRescued = true
             }
         }
@@ -1112,152 +1306,169 @@ final class ForegroundRescue {
         //     and reconstructed only from >= 4*scale excursions back down the neck so 1-5 px hand,
         //     finger, and hair rims remain strictly untouched (Rule 4: 0 changed pixels).
         if dMax >= dExtremeFront {
-            var extVisited = [Bool](repeating: false, count: count)
-            var extAnchored = [Bool](repeating: false, count: count)
-            var extStack = [Int]()
-            var extComp = [Int]()
-            for start in 0..<count where !extVisited[start] && depth[start] >= dExtremeFront {
-                extStack.removeAll(keepingCapacity: true)
-                extComp.removeAll(keepingCapacity: true)
-                extVisited[start] = true
-                extStack.append(start)
-                var personAnchorCount = 0
-                while let idx = extStack.popLast() {
-                    extComp.append(idx)
-                    if personMask[idx] >= 120 { personAnchorCount += 1 }
-                    let x = idx % width, y = idx / width
-                    let n0 = x > 0 ? idx - 1 : -1
-                    let n1 = x + 1 < width ? idx + 1 : -1
-                    let n2 = y > 0 ? idx - width : -1
-                    let n3 = y + 1 < height ? idx + width : -1
-                    for n in [n0, n1, n2, n3] where n >= 0 {
-                        if !extVisited[n] && depth[n] >= dExtremeFront {
-                            extVisited[n] = true
-                            extStack.append(n)
-                        }
-                    }
-                }
-                if personAnchorCount >= 25 * scale * scale {
-                    for idx in extComp { extAnchored[idx] = true }
+            Self.resetBuffer(&scratch.extVisited, count: count, value: false)
+            Self.resetBuffer(&scratch.extAnchored, count: count, value: false)
+            scratch.extStack.removeAll(keepingCapacity: true)
+            scratch.extComp.removeAll(keepingCapacity: true)
+
+            @inline(__always)
+            func tryVisitExtreme(_ n: Int) {
+                if !scratch.extVisited[n] && depth[n] >= dExtremeFront {
+                    scratch.extVisited[n] = true
+                    scratch.extStack.append(n)
                 }
             }
 
-            var distFromSolid = [Int16](repeating: -1, count: count)
-            var dQueue = [Int]()
-            for i in 0..<count where extAnchored[i] && personMask[i] >= 180 {
-                distFromSolid[i] = 0
-                dQueue.append(i)
+            for start in 0..<count where !scratch.extVisited[start] && depth[start] >= dExtremeFront {
+                scratch.extStack.removeAll(keepingCapacity: true)
+                scratch.extComp.removeAll(keepingCapacity: true)
+                scratch.extVisited[start] = true
+                scratch.extStack.append(start)
+                var personAnchorCount = 0
+                while let idx = scratch.extStack.popLast() {
+                    scratch.extComp.append(idx)
+                    if personMask[idx] >= 120 { personAnchorCount += 1 }
+                    let x = idx % width, y = idx / width
+                    if x > 0 { tryVisitExtreme(idx - 1) }
+                    if x + 1 < width { tryVisitExtreme(idx + 1) }
+                    if y > 0 { tryVisitExtreme(idx - width) }
+                    if y + 1 < height { tryVisitExtreme(idx + width) }
+                }
+                if personAnchorCount >= 25 * scale * scale {
+                    for idx in scratch.extComp { scratch.extAnchored[idx] = true }
+                }
+            }
+
+            Self.resetBuffer(&scratch.distFromSolid, count: count, value: -1)
+            scratch.dQueue.removeAll(keepingCapacity: true)
+            for i in 0..<count where scratch.extAnchored[i] && personMask[i] >= 180 {
+                scratch.distFromSolid[i] = 0
+                scratch.dQueue.append(i)
             }
             var dHead = 0
-            while dHead < dQueue.count {
-                let idx = dQueue[dHead]; dHead += 1
-                let nextD = distFromSolid[idx] + 1
+
+            @inline(__always)
+            func tryStepSolidDist(_ n: Int, nextD: Int16) {
+                if scratch.extAnchored[n] && scratch.distFromSolid[n] < 0 {
+                    scratch.distFromSolid[n] = nextD
+                    scratch.dQueue.append(n)
+                }
+            }
+
+            while dHead < scratch.dQueue.count {
+                let idx = scratch.dQueue[dHead]; dHead += 1
+                let nextD = scratch.distFromSolid[idx] + 1
                 if nextD > Int16(48 * scale) { continue }
                 let x = idx % width, y = idx / width
-                let n0 = x > 0 ? idx - 1 : -1
-                let n1 = x + 1 < width ? idx + 1 : -1
-                let n2 = y > 0 ? idx - width : -1
-                let n3 = y + 1 < height ? idx + width : -1
-                for n in [n0, n1, n2, n3] where n >= 0 {
-                    if extAnchored[n] && distFromSolid[n] < 0 {
-                        distFromSolid[n] = nextD
-                        dQueue.append(n)
-                    }
-                }
+                if x > 0 { tryStepSolidDist(idx - 1, nextD: nextD) }
+                if x + 1 < width { tryStepSolidDist(idx + 1, nextD: nextD) }
+                if y > 0 { tryStepSolidDist(idx - width, nextD: nextD) }
+                if y + 1 < height { tryStepSolidDist(idx + width, nextD: nextD) }
             }
 
             // (a) Translucent ultra-near held-object interiors (Apple personMask 80..229).
-            var outVisited = [Bool](repeating: false, count: count)
-            for start in 0..<count where extAnchored[start] && !outVisited[start] && personMask[start] < 230 && !bodyRescued[start] {
-                extStack.removeAll(keepingCapacity: true)
-                extComp.removeAll(keepingCapacity: true)
-                outVisited[start] = true
-                extStack.append(start)
+            Self.resetBuffer(&scratch.outVisited, count: count, value: false)
+
+            @inline(__always)
+            func tryVisitOut(_ n: Int) {
+                if scratch.extAnchored[n] && !scratch.outVisited[n] && personMask[n] < 230 && !scratch.bodyRescued[n] {
+                    scratch.outVisited[n] = true
+                    scratch.extStack.append(n)
+                }
+            }
+
+            @inline(__always)
+            func tryKeepBack(_ n: Int, curD: Int16) {
+                if scratch.extAnchored[n] && !scratch.keepExt[n] && personMask[n] < 230 {
+                    let nd = scratch.distFromSolid[n]
+                    if curD < 0 || (nd >= 1 && nd < curD) {
+                        scratch.keepExt[n] = true
+                        scratch.bQueue.append(n)
+                    }
+                }
+            }
+
+            for start in 0..<count where scratch.extAnchored[start] && !scratch.outVisited[start]
+                && personMask[start] < 230 && !scratch.bodyRescued[start] {
+                scratch.extStack.removeAll(keepingCapacity: true)
+                scratch.extComp.removeAll(keepingCapacity: true)
+                scratch.outVisited[start] = true
+                scratch.extStack.append(start)
                 var translucentCount = 0
                 var touchesSide = false
-                var farSeeds = [Int]()
-                while let idx = extStack.popLast() {
-                    extComp.append(idx)
+                scratch.farSeeds.removeAll(keepingCapacity: true)
+                while let idx = scratch.extStack.popLast() {
+                    scratch.extComp.append(idx)
                     let x = idx % width, y = idx / width
                     if x <= scale || x >= width - 1 - scale { touchesSide = true }
                     if personMask[idx] >= 80 { translucentCount += 1 }
-                    let ds = Int(distFromSolid[idx])
-                    if ds >= 4 * scale || ds < 0 { farSeeds.append(idx) }
-                    let n0 = x > 0 ? idx - 1 : -1
-                    let n1 = x + 1 < width ? idx + 1 : -1
-                    let n2 = y > 0 ? idx - width : -1
-                    let n3 = y + 1 < height ? idx + width : -1
-                    for n in [n0, n1, n2, n3] where n >= 0 {
-                        if extAnchored[n] && !outVisited[n] && personMask[n] < 230 && !bodyRescued[n] {
-                            outVisited[n] = true
-                            extStack.append(n)
-                        }
-                    }
+                    let ds = Int(scratch.distFromSolid[idx])
+                    if ds >= 4 * scale || ds < 0 { scratch.farSeeds.append(idx) }
+                    if x > 0 { tryVisitOut(idx - 1) }
+                    if x + 1 < width { tryVisitOut(idx + 1) }
+                    if y > 0 { tryVisitOut(idx - width) }
+                    if y + 1 < height { tryVisitOut(idx + width) }
                 }
-                guard extComp.count >= 20 * scale * scale else { continue }
-                if translucentCount * 3 >= extComp.count && extComp.count >= 60 * scale * scale {
-                    for idx in extComp {
-                        bodyRescued[idx] = true
+                guard scratch.extComp.count >= 20 * scale * scale else { continue }
+                if translucentCount * 3 >= scratch.extComp.count && scratch.extComp.count >= 60 * scale * scale {
+                    for idx in scratch.extComp {
+                        scratch.bodyRescued[idx] = true
                         anyBodyRescued = true
                     }
-                } else if !touchesSide && farSeeds.count >= 12 * scale * scale {
+                } else if !touchesSide && scratch.farSeeds.count >= 12 * scale * scale {
                     // (b) Reconstruct thin protrusion strictly from farSeeds back down the neck
                     //     along decreasing distFromSolid (never wrapping around hand/finger rims).
-                    var keepExt = [Bool](repeating: false, count: count)
-                    var bQueue = [Int]()
-                    bQueue.reserveCapacity(farSeeds.count * 2)
-                    for idx in farSeeds {
-                        keepExt[idx] = true
-                        bQueue.append(idx)
+                    Self.resetBuffer(&scratch.keepExt, count: count, value: false)
+                    scratch.bQueue.removeAll(keepingCapacity: true)
+                    if scratch.bQueue.capacity < scratch.farSeeds.count * 2 {
+                        scratch.bQueue.reserveCapacity(scratch.farSeeds.count * 2)
+                    }
+                    for idx in scratch.farSeeds {
+                        scratch.keepExt[idx] = true
+                        scratch.bQueue.append(idx)
                     }
                     var bHead = 0
-                    while bHead < bQueue.count {
-                        let idx = bQueue[bHead]; bHead += 1
-                        let curD = distFromSolid[idx]
+                    while bHead < scratch.bQueue.count {
+                        let idx = scratch.bQueue[bHead]; bHead += 1
+                        let curD = scratch.distFromSolid[idx]
                         guard curD > 1 || curD < 0 else { continue }
                         let x = idx % width, y = idx / width
-                        let n0 = x > 0 ? idx - 1 : -1
-                        let n1 = x + 1 < width ? idx + 1 : -1
-                        let n2 = y > 0 ? idx - width : -1
-                        let n3 = y + 1 < height ? idx + width : -1
-                        for n in [n0, n1, n2, n3] where n >= 0 {
-                            if extAnchored[n] && !keepExt[n] && personMask[n] < 230 {
-                                let nd = distFromSolid[n]
-                                if curD < 0 || (nd >= 1 && nd < curD) {
-                                    keepExt[n] = true
-                                    bQueue.append(n)
-                                }
-                            }
-                        }
+                        if x > 0 { tryKeepBack(idx - 1, curD: curD) }
+                        if x + 1 < width { tryKeepBack(idx + 1, curD: curD) }
+                        if y > 0 { tryKeepBack(idx - width, curD: curD) }
+                        if y + 1 < height { tryKeepBack(idx + width, curD: curD) }
                     }
-                    for idx in bQueue {
-                        bodyRescued[idx] = true
+                    for idx in scratch.bQueue {
+                        scratch.bodyRescued[idx] = true
                         anyBodyRescued = true
                     }
                 }
             }
         }
 
-        guard anyBodyRescued || anyHeadRescued || anyFaceHole else { return out }
+        guard anyBodyRescued || anyHeadRescued || anyFaceHole else { return }
 
         // 6. Zero-moat seam overlap: dilate rescued body pixels by 2 px strictly INSIDE
         //    personMask >= 60 (never into background) so hand/object junctions stay opaque 1.0.
-        var seamOverlap = [Bool](repeating: false, count: count)
+        Self.resetBuffer(&scratch.seamOverlap, count: count, value: false)
         if anyBodyRescued {
-            let grown2 = dilateBinary(bodyRescued, w: width, h: height, radius: max(1, scale))
-            for i in 0..<count where grown2[i] && !bodyRescued[i] && personMask[i] >= 60 {
-                seamOverlap[i] = true
+            Self.dilateBinary(scratch.bodyRescued, w: width, h: height, radius: max(1, scale),
+                              tmp: &scratch.morphTmp, out: &scratch.morphOut)
+            for i in 0..<count where scratch.morphOut[i] && !scratch.bodyRescued[i] && personMask[i] >= 60 {
+                scratch.seamOverlap[i] = true
             }
         }
 
-        var rawOut = [UInt8](repeating: 0, count: count)
+        Self.ensureCount(&scratch.rawOut, count: count, defaultValue: 0)
         for i in 0..<count {
-            if faceHoleRescued[i] || seamOverlap[i] {
-                rawOut[i] = 255
-            } else if bodyRescued[i] {
-                rawOut[i] = fgAlpha[i] >= 145 ? max(fgAlpha[i], 235) : 255
-            } else if headRescued[i] {
-                rawOut[i] = fgAlpha[i]
+            if scratch.faceHoleRescued[i] || scratch.seamOverlap[i] {
+                scratch.rawOut[i] = 255
+            } else if scratch.bodyRescued[i] {
+                scratch.rawOut[i] = fgAlpha[i] >= 145 ? max(fgAlpha[i], 235) : 255
+            } else if scratch.headRescued[i] {
+                scratch.rawOut[i] = fgAlpha[i]
+            } else {
+                scratch.rawOut[i] = 0
             }
         }
 
@@ -1266,33 +1477,45 @@ final class ForegroundRescue {
             let row = y * width
             for x in 0..<width {
                 let i = row + x
-                let v = rawOut[i]
+                let v = scratch.rawOut[i]
                 if y == 0 || y == height - 1 || x == 0 || x == width - 1 {
-                    out[i] = v
+                    scratch.out[i] = v
                     continue
                 }
-                if v == 0 && rawOut[i - 1] == 0 && rawOut[i + 1] == 0
-                    && rawOut[i - width] == 0 && rawOut[i + width] == 0 {
+                if v == 0 && scratch.rawOut[i - 1] == 0 && scratch.rawOut[i + 1] == 0
+                    && scratch.rawOut[i - width] == 0 && scratch.rawOut[i + width] == 0 {
                     continue
                 }
-                let solidNeighbor = rawOut[i - 1] >= 220 && rawOut[i + 1] >= 220
-                    && rawOut[i - width] >= 220 && rawOut[i + width] >= 220
-                if seamOverlap[i] || faceHoleRescued[i] || (v >= 220 && (solidNeighbor || personMask[i] >= 60)) {
-                    out[i] = v
+                let solidNeighbor = scratch.rawOut[i - 1] >= 220 && scratch.rawOut[i + 1] >= 220
+                    && scratch.rawOut[i - width] >= 220 && scratch.rawOut[i + width] >= 220
+                if scratch.seamOverlap[i] || scratch.faceHoleRescued[i]
+                    || (v >= 220 && (solidNeighbor || personMask[i] >= 60)) {
+                    scratch.out[i] = v
                     continue
                 }
-                let sum = Int(rawOut[i - width - 1]) + Int(rawOut[i - width]) + Int(rawOut[i - width + 1])
-                    + Int(rawOut[i - 1]) + 2 * Int(v) + Int(rawOut[i + 1])
-                    + Int(rawOut[i + width - 1]) + Int(rawOut[i + width]) + Int(rawOut[i + width + 1])
-                out[i] = UInt8(min(255, sum / 10))
+                let sum = Int(scratch.rawOut[i - width - 1]) + Int(scratch.rawOut[i - width]) + Int(scratch.rawOut[i - width + 1])
+                    + Int(scratch.rawOut[i - 1]) + 2 * Int(v) + Int(scratch.rawOut[i + 1])
+                    + Int(scratch.rawOut[i + width - 1]) + Int(scratch.rawOut[i + width]) + Int(scratch.rawOut[i + width + 1])
+                scratch.out[i] = UInt8(min(255, sum / 10))
             }
         }
-        return out
     }
 
     private static func erodeBinary(_ src: [Bool], w: Int, h: Int, radius: Int, clampBottom: Bool = false) -> [Bool] {
-        guard radius > 0 else { return src }
-        var tmp = [Bool](repeating: false, count: w * h)
+        var tmp: [Bool] = []
+        var out: [Bool] = []
+        erodeBinary(src, w: w, h: h, radius: radius, clampBottom: clampBottom, tmp: &tmp, out: &out)
+        return out
+    }
+
+    private static func erodeBinary(_ src: [Bool], w: Int, h: Int, radius: Int, clampBottom: Bool = false,
+                                    tmp: inout [Bool], out: inout [Bool]) {
+        guard radius > 0 else {
+            out = src
+            return
+        }
+        let count = w * h
+        resetBuffer(&tmp, count: count, value: false)
         for y in 0..<h {
             let row = y * w
             var run = 0
@@ -1301,7 +1524,7 @@ final class ForegroundRescue {
                 if run >= 2 * radius + 1 { tmp[row + x - radius] = true }
             }
         }
-        var out = [Bool](repeating: false, count: w * h)
+        resetBuffer(&out, count: count, value: false)
         for x in 0..<w {
             var run = 0
             for y in 0..<h {
@@ -1318,12 +1541,23 @@ final class ForegroundRescue {
                 }
             }
         }
-        return out
     }
 
     static func dilateBinary(_ src: [Bool], w: Int, h: Int, radius: Int) -> [Bool] {
-        guard radius > 0 else { return src }
-        var tmp = [Bool](repeating: false, count: w * h)
+        var tmp: [Bool] = []
+        var out: [Bool] = []
+        dilateBinary(src, w: w, h: h, radius: radius, tmp: &tmp, out: &out)
+        return out
+    }
+
+    private static func dilateBinary(_ src: [Bool], w: Int, h: Int, radius: Int,
+                                     tmp: inout [Bool], out: inout [Bool]) {
+        guard radius > 0 else {
+            out = src
+            return
+        }
+        let count = w * h
+        resetBuffer(&tmp, count: count, value: false)
         for y in 0..<h {
             let row = y * w
             var last = -radius - 1
@@ -1337,7 +1571,7 @@ final class ForegroundRescue {
                 if last - x <= radius { tmp[row + x] = true }
             }
         }
-        var out = [Bool](repeating: false, count: w * h)
+        resetBuffer(&out, count: count, value: false)
         for x in 0..<w {
             var last = -radius - 1
             for y in 0..<h {
@@ -1350,15 +1584,26 @@ final class ForegroundRescue {
                 if last - y <= radius { out[y * w + x] = true }
             }
         }
-        return out
     }
 
     private static func filterComponents(_ src: [Bool], w: Int, h: Int, minArea: Int, maxArea: Int = Int.max) -> [Bool] {
+        var visited: [Bool] = []
+        var out: [Bool] = []
+        var stack: [Int] = []
+        var comp: [Int] = []
+        filterComponents(src, w: w, h: h, minArea: minArea, maxArea: maxArea,
+                         visited: &visited, out: &out, stack: &stack, comp: &comp)
+        return out
+    }
+
+    private static func filterComponents(_ src: [Bool], w: Int, h: Int, minArea: Int, maxArea: Int = Int.max,
+                                         visited: inout [Bool], out: inout [Bool],
+                                         stack: inout [Int], comp: inout [Int]) {
         let count = w * h
-        var visited = [Bool](repeating: false, count: count)
-        var out = [Bool](repeating: false, count: count)
-        var stack = [Int]()
-        var comp = [Int]()
+        resetBuffer(&visited, count: count, value: false)
+        resetBuffer(&out, count: count, value: false)
+        stack.removeAll(keepingCapacity: true)
+        comp.removeAll(keepingCapacity: true)
         for start in 0..<count where src[start] && !visited[start] {
             stack.removeAll(keepingCapacity: true)
             comp.removeAll(keepingCapacity: true)
@@ -1376,52 +1621,79 @@ final class ForegroundRescue {
                 for idx in comp { out[idx] = true }
             }
         }
-        return out
     }
 
     private static func dilateGrid(_ grid: [Bool], gw: Int, gh: Int, radius: Int) -> [Bool] {
-        guard radius > 0 else { return grid }
-        var tmp = [Bool](repeating: false, count: gw * gh)
+        var tmp: [Bool] = []
+        var out: [Bool] = []
+        dilateGrid(grid, gw: gw, gh: gh, radius: radius, tmp: &tmp, out: &out)
+        return out
+    }
+
+    private static func dilateGrid(_ grid: [Bool], gw: Int, gh: Int, radius: Int,
+                                   tmp: inout [Bool], out: inout [Bool]) {
+        guard radius > 0 else {
+            out = grid
+            return
+        }
+        let count = gw * gh
+        resetBuffer(&tmp, count: count, value: false)
         for y in 0..<gh {
             let row = y * gw
             for x in 0..<gw where grid[row + x] {
                 for u in max(0, x - radius)...min(gw - 1, x + radius) { tmp[row + u] = true }
             }
         }
-        var out = [Bool](repeating: false, count: gw * gh)
+        resetBuffer(&out, count: count, value: false)
         for y in 0..<gh {
             let row = y * gw
             for x in 0..<gw where tmp[row + x] {
                 for v in max(0, y - radius)...min(gh - 1, y + radius) { out[v * gw + x] = true }
             }
         }
-        return out
     }
 
-    private static func downsamplePersonMask(_ pb: CVPixelBuffer, width: Int, height: Int) -> [UInt8] {
+    static func downsamplePersonMask(_ pb: CVPixelBuffer, width: Int, height: Int,
+                                     xTableCache: inout XIndexTableCache, into out: inout [UInt8]) {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        var out = [UInt8](repeating: 0, count: width * height)
-        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return out }
+        guard width > 0, height > 0,
+              let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else {
+            resetBuffer(&out, count: max(0, width * height), value: 0)
+            return
+        }
         let sw = CVPixelBufferGetWidth(pb), sh = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
-        guard sw > 0, sh > 0 else { return out }
-        for y in 0..<height {
-            let sy = min(sh - 1, (y * sh) / height)
-            let srcRow = base.advanced(by: sy * bpr)
-            let dstRow = y * width
-            for x in 0..<width {
-                let sx = min(sw - 1, (x * sw) / width)
-                out[dstRow + x] = srcRow[sx]
+        guard sw > 0, sh > 0 else {
+            resetBuffer(&out, count: width * height, value: 0)
+            return
+        }
+        ensureCount(&out, count: width * height, defaultValue: 0)
+        let xTable = xTableCache.table(sourceWidth: sw, outputWidth: width)
+        out.withUnsafeMutableBufferPointer { dstBuf in
+            guard let dstBase = dstBuf.baseAddress else { return }
+            xTable.withUnsafeBufferPointer { xBuf in
+                guard let xBase = xBuf.baseAddress else { return }
+                for y in 0..<height {
+                    let sy = min(sh - 1, (y * sh) / height)
+                    let srcRow = base.advanced(by: sy * bpr)
+                    let dstRow = dstBase.advanced(by: y * width)
+                    for x in 0..<width {
+                        dstRow[x] = srcRow[xBase[x]]
+                    }
+                }
             }
         }
-        return out
     }
 
-    private static func readUInt8Plane(_ pb: CVPixelBuffer, width: Int, height: Int) -> [UInt8] {
+    private static func readUInt8Plane(_ pb: CVPixelBuffer, width: Int, height: Int, into out: inout [UInt8]) {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        var out = [UInt8](repeating: 0, count: width * height)
-        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return out }
+        guard width > 0, height > 0,
+              let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else {
+            resetBuffer(&out, count: max(0, width * height), value: 0)
+            return
+        }
+        ensureCount(&out, count: width * height, defaultValue: 0)
         let bpr = CVPixelBufferGetBytesPerRow(pb)
         out.withUnsafeMutableBufferPointer { dst in
             guard let dstBase = dst.baseAddress else { return }
@@ -1429,40 +1701,60 @@ final class ForegroundRescue {
                 dstBase.advanced(by: y * width).update(from: base.advanced(by: y * bpr), count: width)
             }
         }
-        return out
     }
 
-    private static func readAlphaAsUInt8(_ pb: CVPixelBuffer, width: Int, height: Int) -> [UInt8] {
+    static func readAlphaAsUInt8(_ pb: CVPixelBuffer, width: Int, height: Int,
+                                 xTableCache: inout XIndexTableCache, into out: inout [UInt8]) {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        var out = [UInt8](repeating: 0, count: width * height)
-        guard let raw = CVPixelBufferGetBaseAddress(pb) else { return out }
+        guard width > 0, height > 0,
+              let raw = CVPixelBufferGetBaseAddress(pb) else {
+            resetBuffer(&out, count: max(0, width * height), value: 0)
+            return
+        }
         let sw = CVPixelBufferGetWidth(pb), sh = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
         let fmt = CVPixelBufferGetPixelFormatType(pb)
-        guard sw > 0, sh > 0 else { return out }
+        guard sw > 0, sh > 0 else {
+            resetBuffer(&out, count: width * height, value: 0)
+            return
+        }
+        let xTable = xTableCache.table(sourceWidth: sw, outputWidth: width)
         if fmt == kCVPixelFormatType_OneComponent32Float {
-            for y in 0..<height {
-                let sy = min(sh - 1, (y * sh) / height)
-                let srcRow = raw.advanced(by: sy * bpr).assumingMemoryBound(to: Float.self)
-                let dstRow = y * width
-                for x in 0..<width {
-                    let sx = min(sw - 1, (x * sw) / width)
-                    let v = srcRow[sx]
-                    out[dstRow + x] = v <= 0 ? 0 : (v >= 1 ? 255 : UInt8(v * 255.0 + 0.5))
+            ensureCount(&out, count: width * height, defaultValue: 0)
+            out.withUnsafeMutableBufferPointer { dstBuf in
+                guard let dstBase = dstBuf.baseAddress else { return }
+                xTable.withUnsafeBufferPointer { xBuf in
+                    guard let xBase = xBuf.baseAddress else { return }
+                    for y in 0..<height {
+                        let sy = min(sh - 1, (y * sh) / height)
+                        let srcRow = raw.advanced(by: sy * bpr).assumingMemoryBound(to: Float.self)
+                        let dstRow = dstBase.advanced(by: y * width)
+                        for x in 0..<width {
+                            let v = srcRow[xBase[x]]
+                            dstRow[x] = v <= 0 ? 0 : (v >= 1 ? 255 : UInt8(v * 255.0 + 0.5))
+                        }
+                    }
                 }
             }
         } else if fmt == kCVPixelFormatType_OneComponent8 {
+            ensureCount(&out, count: width * height, defaultValue: 0)
             let bytes = raw.assumingMemoryBound(to: UInt8.self)
-            for y in 0..<height {
-                let sy = min(sh - 1, (y * sh) / height)
-                let srcRow = bytes.advanced(by: sy * bpr)
-                let dstRow = y * width
-                for x in 0..<width {
-                    let sx = min(sw - 1, (x * sw) / width)
-                    out[dstRow + x] = srcRow[sx]
+            out.withUnsafeMutableBufferPointer { dstBuf in
+                guard let dstBase = dstBuf.baseAddress else { return }
+                xTable.withUnsafeBufferPointer { xBuf in
+                    guard let xBase = xBuf.baseAddress else { return }
+                    for y in 0..<height {
+                        let sy = min(sh - 1, (y * sh) / height)
+                        let srcRow = bytes.advanced(by: sy * bpr)
+                        let dstRow = dstBase.advanced(by: y * width)
+                        for x in 0..<width {
+                            dstRow[x] = srcRow[xBase[x]]
+                        }
+                    }
                 }
             }
+        } else {
+            resetBuffer(&out, count: width * height, value: 0)
         }
-        return out
     }
 }
