@@ -6,10 +6,19 @@ final class SubjectEdge {
     private var generation=0
     private var historyFrame = -1
     var metalInputs: BoundaryInputs?
-    private var pool = BufPool(Int(W), Int(H))
+    private var pool: BufPool?
+    private var poolSize = CGSize.zero
     private var historySize = CGSize(width: W, height: H)
     private var history: CIImage?
-    private let historyQueue = DispatchQueue(label:"camera background history")
+    private lazy var historyQueue = DispatchQueue(label:"camera background history")
+    var hasAllocatedPool: Bool { pool != nil }
+    private func historyPool(for size: CGSize) -> BufPool {
+        if let pool, poolSize == size { return pool }
+        let created = BufPool(Int(size.width), Int(size.height))
+        pool = created
+        poolSize = size
+        return created
+    }
     private final class HistoryRead {
         let ready = DispatchGroup()
         var image: CIImage?
@@ -22,11 +31,12 @@ final class SubjectEdge {
     func submitHistory(meter: LiveFrameMeter?) {
         guard let sample = nextObservation else { return }
         nextObservation = nil
+        let targetPool = historyPool(for: sample.extent.size)
         let read = HistoryRead()
         historyRead = read
-        historyQueue.async(group:read.ready) { [pool] in
+        historyQueue.async(group:read.ready) {
             let started = meter?.threadSystemTime()
-            read.image = pool.keep(sample,sample.extent,linearSpace)
+            read.image = targetPool.keep(sample,sample.extent,linearSpace)
             meter?.finish("edge history worker",since:started)
         }
     }
@@ -38,7 +48,9 @@ final class SubjectEdge {
         history = nil
         heldBackground = nil
         metalInputs = nil
-        pool.flush()
+        pool?.flush()
+        pool = nil
+        poolSize = .zero
     }
 
     private func consumeHistory() {
@@ -569,8 +581,9 @@ final class SubjectEdge {
         let sizeChanged = historySize != ext.size
         if sizeChanged {
             historySize = ext.size
-            pool.flush()
-            pool = BufPool(Int(ext.width), Int(ext.height))
+            pool?.flush()
+            pool = nil
+            poolSize = .zero
         }
         if abs(pose.x-lastPose.x) > 0.1 || abs(pose.y-lastPose.y) > 0.1 || cameraToMatte != lastCameraToMatte || sizeChanged {
             historyRead = nil
@@ -611,18 +624,23 @@ final class SubjectEdge {
                 self.history = image
             }
             metalInputs = inputs
+        } else {
+            metalInputs = nil
         }
+        let down = CGAffineTransform(scaleX:0.5*cameraToMatte.a,y:0.5*cameraToMatte.d)
+        let up = down.inverted()
+        let area = ext.applying(down)
+        let nativeDown = native.transformed(by:down).clampedToExtent()
+        let personDown = person.transformed(by:down)
         func neighbourhood(_ outside: CGFloat) -> CIImage? {
             // The matte often extends a few pixels into the old wall. Take both
             // colour samples beyond that uncertainty before solving coverage.
             // Seeds estimate the two sides of the stabilized coverage field. Its
             // pixel grid is independent of both the sensor format and digital framing.
-            let down = CGAffineTransform(scaleX:0.5*cameraToMatte.a,y:0.5*cameraToMatte.d)
-            let area = ext.applying(down)
-            let support = native.transformed(by:down).clampedToExtent().applyingFilter(
+            let support = nativeDown.applyingFilter(
                 outside > 0 ? "CIMorphologyMaximum" : "CIMorphologyMinimum", parameters:["inputRadius":2])
-            guard let pixels = Self.seed?.apply(extent:area,arguments:[person.transformed(by:down),support,outside]) else { return nil }
-            return pixels.clampedToExtent().applyingGaussianBlur(sigma:4.5).transformed(by:down.inverted()).cropped(to:ext)
+            guard let pixels = Self.seed?.apply(extent:area,arguments:[personDown,support,outside]) else { return nil }
+            return pixels.clampedToExtent().applyingGaussianBlur(sigma:4.5).transformed(by:up).cropped(to:ext)
         }
         guard let inside = neighbourhood(0), let outside = neighbourhood(1),
               let lines = Self.ridge?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-7,dy:-7) },arguments:[person,native]),

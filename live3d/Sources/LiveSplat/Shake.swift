@@ -39,21 +39,36 @@ final class Shake {
 
     // ---- measuring (Engine, on the frames queue, before compose)
     private let gw = 320, gh = 180
-    private var rgba: [Float]
+    private var rgba: [Float] = []
     private var cur: [Float], prev: [Float], gxP: [Float], gyP: [Float], gxC: [Float], gyC: [Float], wt: [Float], wtPrev: [Float]
-    private var tmpLuma: [Float], rawMask: [UInt8]
+    private var tmpLuma: [Float], rawMask: [UInt8] = [], scratchMaskBits: [UInt64]
     private var rowDilBits: [UInt64]
     private var hasPrev = false
+    private struct CompactSnapshot {
+        var luma: [Float]      // gw * gh linear luma samples (230,400 bytes)
+        var maskBits: [UInt64] // gh * 5 bit-packed binary foreground mask (7,200 bytes)
+    }
+    private enum DeferredPayload {
+        case pending(small: CVPixelBuffer, matte: CVPixelBuffer, flipped: Bool, cb: MTLCommandBuffer)
+        case compact(CompactSnapshot)
+        case invalid
+    }
     private struct DeferredFrame {
-        let small: CVPixelBuffer
-        let matte: CVPixelBuffer
-        let flipped: Bool
+        var payload: DeferredPayload
         let half: CGFloat
         let tag: Int
-        var cb: MTLCommandBuffer?
     }
     private var deferred: [DeferredFrame] = []
+    private var snapshotPool: [CompactSnapshot] = []
     private var deferredOverflow = false
+    var deferredCount: Int { deferred.count }
+    var deferredPendingBufferCount: Int {
+        deferred.reduce(0) { count, item in
+            if case .pending = item.payload { return count + 1 }
+            return count
+        }
+    }
+    var deferredSnapshotPoolCount: Int { snapshotPool.count }
     /// Focal length in quarter-size pixels (from the capture's measured lens; the authored lens until it is known).
     private var fq = 0.0 // set from the camera projection before each measurement
     /// This frame's turn of the real camera, measured on the true background (degrees): x pitch (+ looks up), y yaw, z roll (+ the picture
@@ -78,10 +93,9 @@ final class Shake {
 
     init() {
         let n = 320 * 180
-        rgba = [Float](repeating: 0, count: n * 4)
         cur = [Float](repeating: 0, count: n); prev = cur; gxP = cur; gyP = cur; gxC = cur; gyC = cur; wt = cur; wtPrev = cur
         tmpLuma = cur
-        rawMask = [UInt8](repeating: 0, count: n)
+        scratchMaskBits = [UInt64](repeating: 0, count: 180 * 5)
         rowDilBits = [UInt64](repeating: 0, count: 180 * 11 * 5)
     }
 
@@ -92,21 +106,39 @@ final class Shake {
     // Uses 5x64-bit bit-packed rows (320 px exact) for ~50x faster bit-identical exact disk dilation.
     private func dilateMaskToWeights() {
         let w = gw, h = gh
-        let rowStride = 55 // 11 radii (0..10) * 5 UInt64 words per row
         rawMask.withUnsafeBufferPointer { mask in
-            rowDilBits.withUnsafeMutableBufferPointer { dil in
+            scratchMaskBits.withUnsafeMutableBufferPointer { packed in
                 for y in 0..<h {
                     let srcRow = y * w
-                    let dstBase = y * rowStride
-                    // Pack 320 pixels into 5 UInt64 words (radius 0)
+                    let dstRow = y * 5
                     for word in 0..<5 {
                         var bits: UInt64 = 0
                         let base = srcRow + word * 64
                         for b in 0..<64 {
                             if mask[base + b] != 0 { bits |= (1 &<< b) }
                         }
-                        dil[dstBase + word] = bits
+                        packed[dstRow + word] = bits
                     }
+                }
+            }
+        }
+        dilatePackedMaskToWeights(scratchMaskBits)
+    }
+
+    private func dilatePackedMaskToWeights(_ maskBits: [UInt64]) {
+        let w = gw, h = gh
+        let rowStride = 55 // 11 radii (0..10) * 5 UInt64 words per row
+        maskBits.withUnsafeBufferPointer { packed in
+            rowDilBits.withUnsafeMutableBufferPointer { dil in
+                for y in 0..<h {
+                    let srcBase = y * 5
+                    let dstBase = y * rowStride
+                    // Copy 320-pixel bit-packed row (radius 0)
+                    dil[dstBase]     = packed[srcBase]
+                    dil[dstBase + 1] = packed[srcBase + 1]
+                    dil[dstBase + 2] = packed[srcBase + 2]
+                    dil[dstBase + 3] = packed[srcBase + 3]
+                    dil[dstBase + 4] = packed[srcBase + 4]
                     // Incremental horizontal dilation for radii 1..10
                     for r in 1...10 {
                         let p = dstBase + (r - 1) * 5
@@ -164,10 +196,32 @@ final class Shake {
         }
     }
 
-    /// Populate quarter-res log-luma (`cur`) and dilated background weight (`wt`) directly
-    /// from steadyMatte's already-linearized half-res guide and full-resolution matte
-    /// IOSurface buffers, avoiding a synchronous Core Image GPU pass + readback.
-    private func loadDirect(small: CVPixelBuffer, matte: CVPixelBuffer, flipped: Bool) -> Bool {
+    private static func blurHorizontal(src: UnsafeBufferPointer<Float>, mid: UnsafeMutableBufferPointer<Float>, w: Int, h: Int) {
+        for y in 0..<h {
+            let row = y * w
+            mid[row] = 0.8 * src[row] + 0.2 * src[row + 1]
+            for x in 1..<(w - 1) {
+                mid[row + x] = 0.2 * src[row + x - 1] + 0.6 * src[row + x] + 0.2 * src[row + x + 1]
+            }
+            mid[row + w - 1] = 0.2 * src[row + w - 2] + 0.8 * src[row + w - 1]
+        }
+    }
+
+    private static func blurVerticalAndLog(mid: UnsafeBufferPointer<Float>, dst: UnsafeMutableBufferPointer<Float>, w: Int, h: Int) {
+        for y in 0..<h {
+            let row = y * w
+            let rUp = max(0, y - 1) * w, rDn = min(h - 1, y + 1) * w
+            for x in 0..<w {
+                let l = 0.2 * mid[rUp + x] + 0.6 * mid[row + x] + 0.2 * mid[rDn + x]
+                dst[row + x] = logf(max(l, 0) + 0.01)
+            }
+        }
+    }
+
+    /// Extract quarter-res linear luma (`gw * gh`) and bit-packed binary foreground mask (`gh * 5` UInt64 words)
+    /// directly from steadyMatte's already-linearized half-res guide and full-resolution matte IOSurface buffers.
+    private func extractDirect(small: CVPixelBuffer, matte: CVPixelBuffer, flipped: Bool,
+                               luma outLuma: inout [Float], maskBits outMaskBits: inout [UInt64]) -> Bool {
         #if arch(arm64)
         let sw = CVPixelBufferGetWidth(small), sh = CVPixelBufferGetHeight(small)
         let mw = CVPixelBufferGetWidth(matte), mh = CVPixelBufferGetHeight(matte)
@@ -192,8 +246,9 @@ final class Shake {
         let sp = sBase.assumingMemoryBound(to: Float16.self)
         let mp = mBase.assumingMemoryBound(to: Float16.self)
         let w = gw, h = gh
-        tmpLuma.withUnsafeMutableBufferPointer { luma in
-            rawMask.withUnsafeMutableBufferPointer { mask in
+        let span = (cell - 1) * 4
+        outLuma.withUnsafeMutableBufferPointer { luma in
+            outMaskBits.withUnsafeMutableBufferPointer { maskBits in
                 for y in 0..<h {
                     let sy0 = flipped ? sh - 1 - cell * y : cell * y
                     let sy1 = sy0 + (flipped ? 1 - cell : cell - 1)
@@ -203,53 +258,112 @@ final class Shake {
                     let my1 = my0 + (flipped ? -1 : 1)
                     let mr0 = my0 * mStride, mr1 = my1 * mStride
                     let dstRow = y * w
-                    for x in 0..<w {
-                        let sx = x * cell * 4, span = (cell - 1) * 4
-                        let i00 = r0 + sx, i01 = i00 + span, i10 = r1 + sx, i11 = i10 + span
-                        let r = Float(sp[i00]) + Float(sp[i01]) + Float(sp[i10]) + Float(sp[i11])
-                        let g = Float(sp[i00 + 1]) + Float(sp[i01 + 1]) + Float(sp[i10 + 1]) + Float(sp[i11 + 1])
-                        let b = Float(sp[i00 + 2]) + Float(sp[i01 + 2]) + Float(sp[i10 + 2]) + Float(sp[i11 + 2])
-                        luma[dstRow + x] = (0.2126 * r + 0.7152 * g + 0.0722 * b) * 0.25
-                        // Center 2x2 average of the matte block
-                        let mx0 = ((2 * x + 1) * cell - 1) * matteStep, mx1 = mx0 + matteStep
-                        let ma = Float(mp[mr0 + mx0]) + Float(mp[mr0 + mx1]) + Float(mp[mr1 + mx0]) + Float(mp[mr1 + mx1])
-                        mask[dstRow + x] = ma > 2.0 ? 1 : 0
+                    let wordRow = y * 5
+                    for word in 0..<5 {
+                        var bits: UInt64 = 0
+                        let xBase = word * 64
+                        for b in 0..<64 {
+                            let x = xBase + b
+                            let sx = x * cell * 4
+                            let i00 = r0 + sx, i01 = i00 + span, i10 = r1 + sx, i11 = i10 + span
+                            let r = Float(sp[i00]) + Float(sp[i01]) + Float(sp[i10]) + Float(sp[i11])
+                            let g = Float(sp[i00 + 1]) + Float(sp[i01 + 1]) + Float(sp[i10 + 1]) + Float(sp[i11 + 1])
+                            let bCh = Float(sp[i00 + 2]) + Float(sp[i01 + 2]) + Float(sp[i10 + 2]) + Float(sp[i11 + 2])
+                            luma[dstRow + x] = (0.2126 * r + 0.7152 * g + 0.0722 * bCh) * 0.25
+                            // Center 2x2 average of the matte block
+                            let mx0 = ((2 * x + 1) * cell - 1) * matteStep, mx1 = mx0 + matteStep
+                            let ma = Float(mp[mr0 + mx0]) + Float(mp[mr0 + mx1]) + Float(mp[mr1 + mx0]) + Float(mp[mr1 + mx1])
+                            if ma > 2.0 { bits |= (1 &<< b) }
+                        }
+                        maskBits[wordRow + word] = bits
                     }
                 }
             }
         }
-        // Light 3-tap separable blur ([0.2, 0.6, 0.2], sigma ~0.63) combined with
-        // steadyMatte's sigma=0.5 (at 320x180) matches sigma=0.80 closely, then log(max(l,0)+0.01).
-        tmpLuma.withUnsafeBufferPointer { src in
-            cur.withUnsafeMutableBufferPointer { mid in
-                for y in 0..<h {
-                    let row = y * w
-                    mid[row] = 0.8 * src[row] + 0.2 * src[row + 1]
-                    for x in 1..<(w - 1) {
-                        mid[row + x] = 0.2 * src[row + x - 1] + 0.6 * src[row + x] + 0.2 * src[row + x + 1]
-                    }
-                    mid[row + w - 1] = 0.2 * src[row + w - 2] + 0.8 * src[row + w - 1]
-                }
-            }
-        }
-        cur.withUnsafeBufferPointer { mid in
-            tmpLuma.withUnsafeMutableBufferPointer { dst in
-                for y in 0..<h {
-                    let row = y * w
-                    let rUp = max(0, y - 1) * w, rDn = min(h - 1, y + 1) * w
-                    for x in 0..<w {
-                        let l = 0.2 * mid[rUp + x] + 0.6 * mid[row + x] + 0.2 * mid[rDn + x]
-                        dst[row + x] = logf(max(l, 0) + 0.01)
-                    }
-                }
-            }
-        }
-        swap(&cur, &tmpLuma)
-        dilateMaskToWeights()
         return true
         #else
         return false
         #endif
+    }
+
+    /// Populate quarter-res log-luma (`cur`) and dilated background weight (`wt`) directly
+    /// from steadyMatte's already-linearized half-res guide and full-resolution matte
+    /// IOSurface buffers, avoiding a synchronous Core Image GPU pass + readback.
+    private func loadDirect(small: CVPixelBuffer, matte: CVPixelBuffer, flipped: Bool) -> Bool {
+        guard extractDirect(small: small, matte: matte, flipped: flipped,
+                            luma: &tmpLuma, maskBits: &scratchMaskBits) else { return false }
+        let w = gw, h = gh
+        // Light 3-tap separable blur ([0.2, 0.6, 0.2], sigma ~0.63) combined with
+        // steadyMatte's sigma=0.5 (at 320x180) matches sigma=0.80 closely, then log(max(l,0)+0.01).
+        tmpLuma.withUnsafeBufferPointer { src in
+            cur.withUnsafeMutableBufferPointer { mid in
+                Self.blurHorizontal(src: src, mid: mid, w: w, h: h)
+            }
+        }
+        cur.withUnsafeBufferPointer { mid in
+            tmpLuma.withUnsafeMutableBufferPointer { dst in
+                Self.blurVerticalAndLog(mid: mid, dst: dst, w: w, h: h)
+            }
+        }
+        swap(&cur, &tmpLuma)
+        dilatePackedMaskToWeights(scratchMaskBits)
+        return true
+    }
+
+    /// Populate quarter-res log-luma (`cur`) and dilated background weight (`wt`) from a compact deferred snapshot.
+    private func loadCompact(_ snapshot: CompactSnapshot) {
+        let w = gw, h = gh
+        snapshot.luma.withUnsafeBufferPointer { src in
+            tmpLuma.withUnsafeMutableBufferPointer { mid in
+                Self.blurHorizontal(src: src, mid: mid, w: w, h: h)
+            }
+        }
+        tmpLuma.withUnsafeBufferPointer { mid in
+            cur.withUnsafeMutableBufferPointer { dst in
+                Self.blurVerticalAndLog(mid: mid, dst: dst, w: w, h: h)
+            }
+        }
+        dilatePackedMaskToWeights(snapshot.maskBits)
+    }
+
+    private func acquireSnapshot() -> CompactSnapshot {
+        if let reused = snapshotPool.popLast() { return reused }
+        return CompactSnapshot(luma: [Float](repeating: 0, count: gw * gh),
+                               maskBits: [UInt64](repeating: 0, count: gh * 5))
+    }
+
+    private func recycleSnapshot(_ snapshot: CompactSnapshot) {
+        if snapshotPool.count < 6 {
+            snapshotPool.append(snapshot)
+        }
+    }
+
+    private func recyclePayload(_ payload: DeferredPayload) {
+        if case .compact(let snap) = payload {
+            recycleSnapshot(snap)
+        }
+    }
+
+    private func compactPayload(small: CVPixelBuffer, matte: CVPixelBuffer, flipped: Bool) -> DeferredPayload {
+        var snap = acquireSnapshot()
+        if extractDirect(small: small, matte: matte, flipped: flipped, luma: &snap.luma, maskBits: &snap.maskBits) {
+            return .compact(snap)
+        }
+        recycleSnapshot(snap)
+        return .invalid
+    }
+
+    private func compactCompletedDeferred() {
+        for i in deferred.indices {
+            if case .pending(let small, let matte, let flipped, let cb) = deferred[i].payload,
+               cb.status == .completed || cb.status == .error {
+                if cb.status == .completed {
+                    deferred[i].payload = compactPayload(small: small, matte: matte, flipped: flipped)
+                } else {
+                    deferred[i].payload = .invalid
+                }
+            }
+        }
     }
 
     // r: log luma, g: 1 where the (grown) person is not
@@ -278,14 +392,17 @@ final class Shake {
     }
 
     func clearDeferred() {
-        deferred.removeAll()
+        deferred.removeAll(keepingCapacity: false)
+        snapshotPool.removeAll(keepingCapacity: false)
+        rgba.removeAll(keepingCapacity: false)
+        rawMask.removeAll(keepingCapacity: false)
         deferredOverflow = false
         hasPrev = false
     }
 
     private func replayDeferred() {
         guard !deferred.isEmpty else { return }
-        let list = deferred
+        var list = deferred
         deferred.removeAll(keepingCapacity: true)
         if deferredOverflow {
             hasPrev = false
@@ -295,14 +412,26 @@ final class Shake {
         }
         var replayedTrusted: [CGFloat] = []
         replayedTrusted.reserveCapacity(list.count)
-        for item in list {
-            if let cb = item.cb {
+        for idx in list.indices {
+            let itemHalf = list[idx].half
+            let payload = list[idx].payload
+            list[idx].payload = .invalid
+            fq = Double(gw) / 2 / tan(Double(min(max(itemHalf, 10), 80)) * Double.pi / 180)
+            swap(&cur, &prev); swap(&wt, &wtPrev); swap(&gxC, &gxP); swap(&gyC, &gyP)
+            let loaded: Bool
+            switch payload {
+            case .compact(let snap):
+                loadCompact(snap)
+                recycleSnapshot(snap)
+                loaded = true
+            case .pending(let small, let matte, let flipped, let cb):
                 if cb.status == .notEnqueued { cb.commit() }
                 if cb.status != .completed { cb.waitUntilCompleted() }
+                loaded = loadDirect(small: small, matte: matte, flipped: flipped)
+            case .invalid:
+                loaded = false
             }
-            fq = Double(gw) / 2 / tan(Double(min(max(item.half, 10), 80)) * Double.pi / 180)
-            swap(&cur, &prev); swap(&wt, &wtPrev); swap(&gxC, &gxP); swap(&gyC, &gyP)
-            guard loadDirect(small: item.small, matte: item.matte, flipped: item.flipped) else {
+            guard loaded else {
                 hasPrev = false
                 replayedTrusted.append(0)
                 continue
@@ -334,16 +463,29 @@ final class Shake {
                 flipped: Bool = false, matteCommandBuffer: MTLCommandBuffer? = nil) {
         tag = t
         guard enabled || follow else {
-            turn = nil; hasPrev = false; deferred.removeAll(); deferredOverflow = false
+            turn = nil; hasPrev = false
+            deferred.removeAll(keepingCapacity: false)
+            snapshotPool.removeAll(keepingCapacity: false)
+            deferredOverflow = false
             return
         }
         if let sb = smallBuffer, let mb = matteBuffer, canDeferMeasurement() {
-            let pending = matteCommandBuffer.flatMap { $0.status == .completed ? nil : $0 }
             if deferred.count >= 6 {
-                deferred.removeFirst()
+                let evicted = deferred.removeFirst()
+                recyclePayload(evicted.payload)
                 deferredOverflow = true
             }
-            deferred.append(DeferredFrame(small: sb, matte: mb, flipped: flipped, half: half, tag: t, cb: pending))
+            compactCompletedDeferred()
+            let pending = matteCommandBuffer.flatMap { ($0.status == .completed || $0.status == .error) ? nil : $0 }
+            let payload: DeferredPayload
+            if let pending {
+                payload = .pending(small: sb, matte: mb, flipped: flipped, cb: pending)
+            } else if matteCommandBuffer?.status == .error {
+                payload = .invalid
+            } else {
+                payload = compactPayload(small: sb, matte: mb, flipped: flipped)
+            }
+            deferred.append(DeferredFrame(payload: payload, half: half, tag: t))
             turn = nil; rawTurn = nil; lastMs = 0; lastGpuMs = 0
             return
         }
@@ -360,13 +502,15 @@ final class Shake {
             lastGpuMs = (CACurrentMediaTime() - t0) * 1000
         } else {
             guard let pk = packKernel else { turn = nil; hasPrev = false; return }
+            let n = gw * gh
+            if rgba.count != n * 4 { rgba = [Float](repeating: 0, count: n * 4) }
+            if rawMask.count != n { rawMask = [UInt8](repeating: 0, count: n) }
             let ext = CGRect(x: 0, y: 0, width: W, height: H), small = CGRect(x: 0, y: 0, width: gw, height: gh)
             func quarter(_ im: CIImage) -> CIImage { im.cropped(to: ext).applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: s, kCIInputAspectRatioKey: 1]) }
             let q = quarter(frame).clampedToExtent().applyingGaussianBlur(sigma: 0.8)
             let m = mask.cropped(to: ext).transformed(by: CGAffineTransform(scaleX: s, y: s))
             ciContext.render(pk.apply(extent: small, arguments: [q, m])!, toBitmap: &rgba, rowBytes: gw * 16, bounds: small, format: .RGBAf, colorSpace: nil)
             lastGpuMs = (CACurrentMediaTime() - t0) * 1000
-            let n = gw * gh
             rgba.withUnsafeBufferPointer { p in
                 cur.withUnsafeMutableBufferPointer { c in rawMask.withUnsafeMutableBufferPointer { rm in
                     for i in 0..<n { c[i] = p[i * 4]; rm[i] = p[i * 4 + 1] <= 0.5 ? 1 : 0 }
@@ -451,7 +595,10 @@ final class Shake {
         hist.removeAll(keepingCapacity: true)
         sens.removeAll(keepingCapacity: true)
         hasPrev = false
-        deferred.removeAll(keepingCapacity: true)
+        deferred.removeAll(keepingCapacity: false)
+        snapshotPool.removeAll(keepingCapacity: false)
+        rgba.removeAll(keepingCapacity: false)
+        rawMask.removeAll(keepingCapacity: false)
         deferredOverflow = false
         turn = nil
         rawTurn = nil
