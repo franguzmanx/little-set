@@ -1,52 +1,434 @@
 import Accelerate
 import CoreImage
+import os
 
 /// Estimate fine/mid edge energy on independent camera and reference-plate inputs.
 enum RoomBandwidth {
-    /// Erode both regions by a display-space margin before measuring them.
-    private static func regions(_ mask: [UInt8], columns: Int, rows: Int, width: Int, height: Int) -> [UInt8] {
-        let rx = max(1, Int((12 * Double(columns) / Double(width)).rounded()))
-        let ry = max(1, Int((12 * Double(rows) / Double(height)).rounded()))
-        let stride = columns+1
-        var integral = [Int](repeating: 0, count: stride*(rows+1))
-        for y in 0..<rows {
-            var occupied = 0
-            for x in 0..<columns {
-                if mask[y*columns+x] >= 128 { occupied += 1 }
-                integral[(y+1)*stride+x+1] = integral[y*stride+x+1]+occupied
-            }
-        }
-        var result = [UInt8](repeating: 0, count: mask.count)
-        for y in 0..<rows {
-            let y0 = max(0,y-ry), y1 = min(rows,y+ry+1)
-            for x in 0..<columns {
-                let x0 = max(0,x-rx), x1 = min(columns,x+rx+1)
-                let total = integral[y1*stride+x1]-integral[y0*stride+x1]-integral[y1*stride+x0]+integral[y0*stride+x0]
-                if total == 0 { result[y*columns+x] = 2 }
-                if total == (y1-y0)*(x1-x0) { result[y*columns+x] = 1 }
-            }
-        }
-        return result
-    }
-
-    /// Separable convolution in video code values. Linear-light blur would
-    /// over-weight highlights when comparing noise and texture in a dark room.
-    private static func blur(_ pixels: [Float], width: Int, height: Int, sigma: Double) -> [Float]? {
+    private static func gaussianHalfWeights(sigma: Double) -> [Float] {
         let radius = Int(ceil(3 * sigma))
         var taps = (-radius...radius).map { Float(exp(-Double($0 * $0) / (2 * sigma * sigma))) }
         let sum = taps.reduce(0, +)
         taps = taps.map { $0 / sum }
-        var result = [Float](repeating: 0, count: pixels.count)
-        let code = pixels.withUnsafeBufferPointer { input in
-            result.withUnsafeMutableBytes { output in
-                var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: input.baseAddress!),
-                                        height: UInt(height), width: UInt(width), rowBytes: width * 4)
-                var dst = vImage_Buffer(data: output.baseAddress, height: UInt(height), width: UInt(width), rowBytes: width * 4)
-                return vImageSepConvolve_PlanarF(&src, &dst, nil, 0, 0, taps, UInt32(taps.count), taps, UInt32(taps.count),
-                                                 0, 0, vImage_Flags(kvImageEdgeExtend))
+        return Array(taps[radius...])
+    }
+
+    private struct Weights4 {
+        let w0, w1, w2, w3: Float
+        init(_ a: [Float]) { w0 = a[0]; w1 = a[1]; w2 = a[2]; w3 = a[3] }
+    }
+
+    private struct Weights6 {
+        let w0, w1, w2, w3, w4, w5: Float
+        init(_ a: [Float]) { w0 = a[0]; w1 = a[1]; w2 = a[2]; w3 = a[3]; w4 = a[4]; w5 = a[5] }
+    }
+
+    private struct Weights7 {
+        let w0, w1, w2, w3, w4, w5, w6: Float
+        init(_ a: [Float]) { w0 = a[0]; w1 = a[1]; w2 = a[2]; w3 = a[3]; w4 = a[4]; w5 = a[5]; w6 = a[6] }
+    }
+
+    private struct Weights13 {
+        let w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12: Float
+        init(_ a: [Float]) {
+            w0 = a[0]; w1 = a[1]; w2 = a[2]; w3 = a[3]; w4 = a[4]; w5 = a[5]; w6 = a[6]
+            w7 = a[7]; w8 = a[8]; w9 = a[9]; w10 = a[10]; w11 = a[11]; w12 = a[12]
+        }
+    }
+
+    private static let fineHalf = Weights4(gaussianHalfWeights(sigma: 0.8))      // radius 3
+    private static let noiseHalf = Weights4(gaussianHalfWeights(sigma: 1.0))     // radius 3
+    private static let gradHalf = Weights6(gaussianHalfWeights(sigma: 1.5))      // radius 5
+    private static let middleHalf = Weights7(gaussianHalfWeights(sigma: 2.0))    // radius 6
+    private static let broadHalf = Weights13(gaussianHalfWeights(sigma: 4.0))    // radius 12
+
+    private final class Scratch {
+        var integral: [Int32] = []
+        var region: [UInt8] = []
+        var rowX: [Int] = []
+        var vRowA: [Float] = []
+        var vRowB: [Float] = []
+        var vRowC: [Float] = []
+        var samples: [(gradient: Float, index: Int)] = []
+        var gradients: [Float] = []
+        var edgeCoords: [(y: Int, x: Int, index: Int)] = []
+        var flatCoords: [(y: Int, x: Int, index: Int)] = []
+    }
+
+    private static let scratchPool = OSAllocatedUnfairLock(initialState: [Scratch]())
+
+    private static func withScratch<R>(_ body: (Scratch) -> R) -> R {
+        let scratch = scratchPool.withLock { pool -> Scratch in
+            pool.popLast() ?? Scratch()
+        }
+        defer {
+            scratchPool.withLock { pool in
+                if pool.count < 4 { pool.append(scratch) }
             }
         }
-        return code == kvImageNoError ? result : nil
+        return body(scratch)
+    }
+
+    /// Erode both regions by a display-space margin before measuring them.
+    private static func computeRegions(_ mask: [UInt8], columns: Int, rows: Int, width: Int, height: Int, into scratch: Scratch) {
+        let rx = max(1, Int((12 * Double(columns) / Double(width)).rounded()))
+        let ry = max(1, Int((12 * Double(rows) / Double(height)).rounded()))
+        let stride = columns + 1
+        let integralCount = stride * (rows + 1)
+        if scratch.integral.count < integralCount {
+            scratch.integral = [Int32](repeating: 0, count: integralCount)
+        }
+        if scratch.region.count < mask.count {
+            scratch.region = [UInt8](repeating: 0, count: mask.count)
+        }
+        mask.withUnsafeBufferPointer { maskBuf in
+            scratch.integral.withUnsafeMutableBufferPointer { intBuf in
+                scratch.region.withUnsafeMutableBufferPointer { regBuf in
+                    guard let m = maskBuf.baseAddress, let ig = intBuf.baseAddress, let reg = regBuf.baseAddress else { return }
+                    for x in 0..<stride { ig[x] = 0 }
+                    for y in 0..<rows {
+                        var occupied: Int32 = 0
+                        let mRow = y * columns
+                        let prevRow = y * stride
+                        let curRow = (y + 1) * stride
+                        ig[curRow] = 0
+                        for x in 0..<columns {
+                            if m[mRow + x] >= 128 { occupied += 1 }
+                            ig[curRow + x + 1] = ig[prevRow + x + 1] + occupied
+                        }
+                    }
+                    for y in 0..<rows {
+                        let y0 = max(0, y - ry), y1 = min(rows, y + ry + 1)
+                        let r0 = y0 * stride, r1 = y1 * stride
+                        let dy = Int32(y1 - y0)
+                        let outRow = y * columns
+                        for x in 0..<columns {
+                            let x0 = max(0, x - rx), x1 = min(columns, x + rx + 1)
+                            let total = ig[r1 + x1] - ig[r0 + x1] - ig[r1 + x0] + ig[r0 + x0]
+                            let area = dy * Int32(x1 - x0)
+                            reg[outRow + x] = total == 0 ? 2 : (total == area ? 1 : 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func convolveVerticalRadius3(
+        _ src: UnsafePointer<Float>, width w: Int, height h: Int,
+        y: Int, c0: Int, c1: Int,
+        halfW: Weights4, dst: UnsafeMutablePointer<Float>
+    ) {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3
+        let p0 = src + y * w
+        let pu1 = src + max(0, y - 1) * w, pd1 = src + min(h - 1, y + 1) * w
+        let pu2 = src + max(0, y - 2) * w, pd2 = src + min(h - 1, y + 2) * w
+        let pu3 = src + max(0, y - 3) * w, pd3 = src + min(h - 1, y + 3) * w
+        let v0 = SIMD4<Float>(repeating: w0)
+        let v1 = SIMD4<Float>(repeating: w1)
+        let v2 = SIMD4<Float>(repeating: w2)
+        let v3 = SIMD4<Float>(repeating: w3)
+        var c = c0
+        let vecEnd = c1 - 2
+        while c < vecEnd {
+            let a0 = UnsafeRawPointer(p0 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let a1 = UnsafeRawPointer(pu1 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd1 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let a2 = UnsafeRawPointer(pu2 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd2 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let a3 = UnsafeRawPointer(pu3 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd3 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let out = a0 * v0 + a1 * v1 + a2 * v2 + a3 * v3
+            UnsafeMutableRawPointer(dst + c).storeBytes(of: out, as: SIMD4<Float>.self)
+            c += 4
+        }
+        while c <= c1 {
+            dst[c] = p0[c] * w0 + (pu1[c] + pd1[c]) * w1 + (pu2[c] + pd2[c]) * w2 + (pu3[c] + pd3[c]) * w3
+            c += 1
+        }
+    }
+
+    @inline(__always)
+    private static func convolveVerticalRadius6(
+        _ src: UnsafePointer<Float>, width w: Int, height h: Int,
+        y: Int, c0: Int, c1: Int,
+        halfW: Weights7, dst: UnsafeMutablePointer<Float>
+    ) {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3, w4 = halfW.w4, w5 = halfW.w5, w6 = halfW.w6
+        let p0 = src + y * w
+        let pu1 = src + max(0, y - 1) * w, pd1 = src + min(h - 1, y + 1) * w
+        let pu2 = src + max(0, y - 2) * w, pd2 = src + min(h - 1, y + 2) * w
+        let pu3 = src + max(0, y - 3) * w, pd3 = src + min(h - 1, y + 3) * w
+        let pu4 = src + max(0, y - 4) * w, pd4 = src + min(h - 1, y + 4) * w
+        let pu5 = src + max(0, y - 5) * w, pd5 = src + min(h - 1, y + 5) * w
+        let pu6 = src + max(0, y - 6) * w, pd6 = src + min(h - 1, y + 6) * w
+        let v0 = SIMD4<Float>(repeating: w0), v1 = SIMD4<Float>(repeating: w1), v2 = SIMD4<Float>(repeating: w2)
+        let v3 = SIMD4<Float>(repeating: w3), v4 = SIMD4<Float>(repeating: w4), v5 = SIMD4<Float>(repeating: w5), v6 = SIMD4<Float>(repeating: w6)
+        var c = c0
+        let vecEnd = c1 - 2
+        while c < vecEnd {
+            var acc = UnsafeRawPointer(p0 + c).loadUnaligned(as: SIMD4<Float>.self) * v0
+            acc += (UnsafeRawPointer(pu1 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd1 + c).loadUnaligned(as: SIMD4<Float>.self)) * v1
+            acc += (UnsafeRawPointer(pu2 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd2 + c).loadUnaligned(as: SIMD4<Float>.self)) * v2
+            acc += (UnsafeRawPointer(pu3 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd3 + c).loadUnaligned(as: SIMD4<Float>.self)) * v3
+            acc += (UnsafeRawPointer(pu4 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd4 + c).loadUnaligned(as: SIMD4<Float>.self)) * v4
+            acc += (UnsafeRawPointer(pu5 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd5 + c).loadUnaligned(as: SIMD4<Float>.self)) * v5
+            acc += (UnsafeRawPointer(pu6 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd6 + c).loadUnaligned(as: SIMD4<Float>.self)) * v6
+            UnsafeMutableRawPointer(dst + c).storeBytes(of: acc, as: SIMD4<Float>.self)
+            c += 4
+        }
+        while c <= c1 {
+            dst[c] = p0[c] * w0
+                + (pu1[c] + pd1[c]) * w1 + (pu2[c] + pd2[c]) * w2 + (pu3[c] + pd3[c]) * w3
+                + (pu4[c] + pd4[c]) * w4 + (pu5[c] + pd5[c]) * w5 + (pu6[c] + pd6[c]) * w6
+            c += 1
+        }
+    }
+
+    @inline(__always)
+    private static func convolveVerticalRadius12(
+        _ src: UnsafePointer<Float>, width w: Int, height h: Int,
+        y: Int, c0: Int, c1: Int,
+        halfW: Weights13, dst: UnsafeMutablePointer<Float>
+    ) {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3, w4 = halfW.w4, w5 = halfW.w5, w6 = halfW.w6
+        let w7 = halfW.w7, w8 = halfW.w8, w9 = halfW.w9, w10 = halfW.w10, w11 = halfW.w11, w12 = halfW.w12
+        let p0 = src + y * w
+        let pu1 = src + max(0, y - 1) * w, pd1 = src + min(h - 1, y + 1) * w
+        let pu2 = src + max(0, y - 2) * w, pd2 = src + min(h - 1, y + 2) * w
+        let pu3 = src + max(0, y - 3) * w, pd3 = src + min(h - 1, y + 3) * w
+        let pu4 = src + max(0, y - 4) * w, pd4 = src + min(h - 1, y + 4) * w
+        let pu5 = src + max(0, y - 5) * w, pd5 = src + min(h - 1, y + 5) * w
+        let pu6 = src + max(0, y - 6) * w, pd6 = src + min(h - 1, y + 6) * w
+        let pu7 = src + max(0, y - 7) * w, pd7 = src + min(h - 1, y + 7) * w
+        let pu8 = src + max(0, y - 8) * w, pd8 = src + min(h - 1, y + 8) * w
+        let pu9 = src + max(0, y - 9) * w, pd9 = src + min(h - 1, y + 9) * w
+        let pu10 = src + max(0, y - 10) * w, pd10 = src + min(h - 1, y + 10) * w
+        let pu11 = src + max(0, y - 11) * w, pd11 = src + min(h - 1, y + 11) * w
+        let pu12 = src + max(0, y - 12) * w, pd12 = src + min(h - 1, y + 12) * w
+        let v0 = SIMD4<Float>(repeating: w0), v1 = SIMD4<Float>(repeating: w1), v2 = SIMD4<Float>(repeating: w2)
+        let v3 = SIMD4<Float>(repeating: w3), v4 = SIMD4<Float>(repeating: w4), v5 = SIMD4<Float>(repeating: w5)
+        let v6 = SIMD4<Float>(repeating: w6), v7 = SIMD4<Float>(repeating: w7), v8 = SIMD4<Float>(repeating: w8)
+        let v9 = SIMD4<Float>(repeating: w9), v10 = SIMD4<Float>(repeating: w10), v11 = SIMD4<Float>(repeating: w11)
+        let v12 = SIMD4<Float>(repeating: w12)
+        var c = c0
+        let vecEnd = c1 - 2
+        while c < vecEnd {
+            var acc = UnsafeRawPointer(p0 + c).loadUnaligned(as: SIMD4<Float>.self) * v0
+            acc += (UnsafeRawPointer(pu1 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd1 + c).loadUnaligned(as: SIMD4<Float>.self)) * v1
+            acc += (UnsafeRawPointer(pu2 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd2 + c).loadUnaligned(as: SIMD4<Float>.self)) * v2
+            acc += (UnsafeRawPointer(pu3 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd3 + c).loadUnaligned(as: SIMD4<Float>.self)) * v3
+            acc += (UnsafeRawPointer(pu4 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd4 + c).loadUnaligned(as: SIMD4<Float>.self)) * v4
+            acc += (UnsafeRawPointer(pu5 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd5 + c).loadUnaligned(as: SIMD4<Float>.self)) * v5
+            acc += (UnsafeRawPointer(pu6 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd6 + c).loadUnaligned(as: SIMD4<Float>.self)) * v6
+            acc += (UnsafeRawPointer(pu7 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd7 + c).loadUnaligned(as: SIMD4<Float>.self)) * v7
+            acc += (UnsafeRawPointer(pu8 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd8 + c).loadUnaligned(as: SIMD4<Float>.self)) * v8
+            acc += (UnsafeRawPointer(pu9 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd9 + c).loadUnaligned(as: SIMD4<Float>.self)) * v9
+            acc += (UnsafeRawPointer(pu10 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd10 + c).loadUnaligned(as: SIMD4<Float>.self)) * v10
+            acc += (UnsafeRawPointer(pu11 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd11 + c).loadUnaligned(as: SIMD4<Float>.self)) * v11
+            acc += (UnsafeRawPointer(pu12 + c).loadUnaligned(as: SIMD4<Float>.self) + UnsafeRawPointer(pd12 + c).loadUnaligned(as: SIMD4<Float>.self)) * v12
+            UnsafeMutableRawPointer(dst + c).storeBytes(of: acc, as: SIMD4<Float>.self)
+            c += 4
+        }
+        while c <= c1 {
+            dst[c] = p0[c] * w0
+                + (pu1[c] + pd1[c]) * w1 + (pu2[c] + pd2[c]) * w2 + (pu3[c] + pd3[c]) * w3
+                + (pu4[c] + pd4[c]) * w4 + (pu5[c] + pd5[c]) * w5 + (pu6[c] + pd6[c]) * w6
+                + (pu7[c] + pd7[c]) * w7 + (pu8[c] + pd8[c]) * w8 + (pu9[c] + pd9[c]) * w9
+                + (pu10[c] + pd10[c]) * w10 + (pu11[c] + pd11[c]) * w11 + (pu12[c] + pd12[c]) * w12
+            c += 1
+        }
+    }
+
+    // Compute vertical sigma=1.5 (radius 5) blur for rows y-1, y, y+1 simultaneously,
+    // reading the 13 source rows [y-6 ... y+6] once with exact kvImageEdgeExtend clamping.
+    @inline(__always)
+    private static func convolveVerticalGrad3Rows(
+        _ src: UnsafePointer<Float>, width w: Int, height h: Int,
+        y: Int, c0: Int, c1: Int,
+        halfW: Weights6,
+        dstUp: UnsafeMutablePointer<Float>,
+        dstMid: UnsafeMutablePointer<Float>,
+        dstDn: UnsafeMutablePointer<Float>
+    ) {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3, w4 = halfW.w4, w5 = halfW.w5
+        let rM6 = src + max(0, y - 6) * w
+        let rM5 = src + max(0, y - 5) * w
+        let rM4 = src + max(0, y - 4) * w
+        let rM3 = src + max(0, y - 3) * w
+        let rM2 = src + max(0, y - 2) * w
+        let rM1 = src + max(0, y - 1) * w
+        let r0  = src + y * w
+        let rP1 = src + min(h - 1, y + 1) * w
+        let rP2 = src + min(h - 1, y + 2) * w
+        let rP3 = src + min(h - 1, y + 3) * w
+        let rP4 = src + min(h - 1, y + 4) * w
+        let rP5 = src + min(h - 1, y + 5) * w
+        let rP6 = src + min(h - 1, y + 6) * w
+        let v0 = SIMD4<Float>(repeating: w0), v1 = SIMD4<Float>(repeating: w1), v2 = SIMD4<Float>(repeating: w2)
+        let v3 = SIMD4<Float>(repeating: w3), v4 = SIMD4<Float>(repeating: w4), v5 = SIMD4<Float>(repeating: w5)
+        var c = c0
+        let vecEnd = c1 - 2
+        while c < vecEnd {
+            let xm6 = UnsafeRawPointer(rM6 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xm5 = UnsafeRawPointer(rM5 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xm4 = UnsafeRawPointer(rM4 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xm3 = UnsafeRawPointer(rM3 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xm2 = UnsafeRawPointer(rM2 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xm1 = UnsafeRawPointer(rM1 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let x0  = UnsafeRawPointer(r0  + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xp1 = UnsafeRawPointer(rP1 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xp2 = UnsafeRawPointer(rP2 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xp3 = UnsafeRawPointer(rP3 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xp4 = UnsafeRawPointer(rP4 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xp5 = UnsafeRawPointer(rP5 + c).loadUnaligned(as: SIMD4<Float>.self)
+            let xp6 = UnsafeRawPointer(rP6 + c).loadUnaligned(as: SIMD4<Float>.self)
+
+            let up = xm1 * v0 + (xm2 + x0) * v1 + (xm3 + xp1) * v2 + (xm4 + xp2) * v3 + (xm5 + xp3) * v4 + (xm6 + xp4) * v5
+            let md = x0  * v0 + (xm1 + xp1) * v1 + (xm2 + xp2) * v2 + (xm3 + xp3) * v3 + (xm4 + xp4) * v4 + (xm5 + xp5) * v5
+            let dn = xp1 * v0 + (x0  + xp2) * v1 + (xm1 + xp3) * v2 + (xm2 + xp4) * v3 + (xm3 + xp5) * v4 + (xm4 + xp6) * v5
+
+            UnsafeMutableRawPointer(dstUp  + c).storeBytes(of: up, as: SIMD4<Float>.self)
+            UnsafeMutableRawPointer(dstMid + c).storeBytes(of: md, as: SIMD4<Float>.self)
+            UnsafeMutableRawPointer(dstDn  + c).storeBytes(of: dn, as: SIMD4<Float>.self)
+            c += 4
+        }
+        while c <= c1 {
+            let xm6 = rM6[c], xm5 = rM5[c], xm4 = rM4[c], xm3 = rM3[c], xm2 = rM2[c], xm1 = rM1[c]
+            let x0 = r0[c], xp1 = rP1[c], xp2 = rP2[c], xp3 = rP3[c], xp4 = rP4[c], xp5 = rP5[c], xp6 = rP6[c]
+            dstUp[c]  = xm1 * w0 + (xm2 + x0)  * w1 + (xm3 + xp1) * w2 + (xm4 + xp2) * w3 + (xm5 + xp3) * w4 + (xm6 + xp4) * w5
+            dstMid[c] = x0  * w0 + (xm1 + xp1) * w1 + (xm2 + xp2) * w2 + (xm3 + xp3) * w3 + (xm4 + xp4) * w4 + (xm5 + xp5) * w5
+            dstDn[c]  = xp1 * w0 + (x0  + xp2) * w1 + (xm1 + xp3) * w2 + (xm2 + xp4) * w3 + (xm3 + xp5) * w4 + (xm4 + xp6) * w5
+            c += 1
+        }
+    }
+
+    @inline(__always)
+    private static func convolveHorizontalRadius3(_ row: UnsafePointer<Float>, width w: Int, x: Int, halfW: Weights4) -> Float {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3
+        if x >= 3 && x + 3 < w {
+            return row[x] * w0
+                + (row[x - 1] + row[x + 1]) * w1
+                + (row[x - 2] + row[x + 2]) * w2
+                + (row[x - 3] + row[x + 3]) * w3
+        }
+        return row[x] * w0
+            + (row[max(0, x - 1)] + row[min(w - 1, x + 1)]) * w1
+            + (row[max(0, x - 2)] + row[min(w - 1, x + 2)]) * w2
+            + (row[max(0, x - 3)] + row[min(w - 1, x + 3)]) * w3
+    }
+
+    @inline(__always)
+    private static func convolveHorizontalRadius6(_ row: UnsafePointer<Float>, width w: Int, x: Int, halfW: Weights7) -> Float {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3, w4 = halfW.w4, w5 = halfW.w5, w6 = halfW.w6
+        if x >= 6 && x + 6 < w {
+            return row[x] * w0
+                + (row[x - 1] + row[x + 1]) * w1 + (row[x - 2] + row[x + 2]) * w2 + (row[x - 3] + row[x + 3]) * w3
+                + (row[x - 4] + row[x + 4]) * w4 + (row[x - 5] + row[x + 5]) * w5 + (row[x - 6] + row[x + 6]) * w6
+        }
+        return row[x] * w0
+            + (row[max(0, x - 1)] + row[min(w - 1, x + 1)]) * w1 + (row[max(0, x - 2)] + row[min(w - 1, x + 2)]) * w2
+            + (row[max(0, x - 3)] + row[min(w - 1, x + 3)]) * w3 + (row[max(0, x - 4)] + row[min(w - 1, x + 4)]) * w4
+            + (row[max(0, x - 5)] + row[min(w - 1, x + 5)]) * w5 + (row[max(0, x - 6)] + row[min(w - 1, x + 6)]) * w6
+    }
+
+    @inline(__always)
+    private static func convolveHorizontalRadius12(_ row: UnsafePointer<Float>, width w: Int, x: Int, halfW: Weights13) -> Float {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3, w4 = halfW.w4, w5 = halfW.w5, w6 = halfW.w6
+        let w7 = halfW.w7, w8 = halfW.w8, w9 = halfW.w9, w10 = halfW.w10, w11 = halfW.w11, w12 = halfW.w12
+        if x >= 12 && x + 12 < w {
+            return row[x] * w0
+                + (row[x - 1] + row[x + 1]) * w1 + (row[x - 2] + row[x + 2]) * w2 + (row[x - 3] + row[x + 3]) * w3
+                + (row[x - 4] + row[x + 4]) * w4 + (row[x - 5] + row[x + 5]) * w5 + (row[x - 6] + row[x + 6]) * w6
+                + (row[x - 7] + row[x + 7]) * w7 + (row[x - 8] + row[x + 8]) * w8 + (row[x - 9] + row[x + 9]) * w9
+                + (row[x - 10] + row[x + 10]) * w10 + (row[x - 11] + row[x + 11]) * w11 + (row[x - 12] + row[x + 12]) * w12
+        }
+        return row[x] * w0
+            + (row[max(0, x - 1)] + row[min(w - 1, x + 1)]) * w1 + (row[max(0, x - 2)] + row[min(w - 1, x + 2)]) * w2
+            + (row[max(0, x - 3)] + row[min(w - 1, x + 3)]) * w3 + (row[max(0, x - 4)] + row[min(w - 1, x + 4)]) * w4
+            + (row[max(0, x - 5)] + row[min(w - 1, x + 5)]) * w5 + (row[max(0, x - 6)] + row[min(w - 1, x + 6)]) * w6
+            + (row[max(0, x - 7)] + row[min(w - 1, x + 7)]) * w7 + (row[max(0, x - 8)] + row[min(w - 1, x + 8)]) * w8
+            + (row[max(0, x - 9)] + row[min(w - 1, x + 9)]) * w9 + (row[max(0, x - 10)] + row[min(w - 1, x + 10)]) * w10
+            + (row[max(0, x - 11)] + row[min(w - 1, x + 11)]) * w11 + (row[max(0, x - 12)] + row[min(w - 1, x + 12)]) * w12
+    }
+
+    @inline(__always)
+    private static func convolveHorizontalRadius5(_ row: UnsafePointer<Float>, width w: Int, x: Int, halfW: Weights6) -> Float {
+        let w0 = halfW.w0, w1 = halfW.w1, w2 = halfW.w2, w3 = halfW.w3, w4 = halfW.w4, w5 = halfW.w5
+        if x >= 5 && x + 5 < w {
+            return row[x] * w0
+                + (row[x - 1] + row[x + 1]) * w1 + (row[x - 2] + row[x + 2]) * w2
+                + (row[x - 3] + row[x + 3]) * w3 + (row[x - 4] + row[x + 4]) * w4
+                + (row[x - 5] + row[x + 5]) * w5
+        }
+        return row[x] * w0
+            + (row[max(0, x - 1)] + row[min(w - 1, x + 1)]) * w1
+            + (row[max(0, x - 2)] + row[min(w - 1, x + 2)]) * w2
+            + (row[max(0, x - 3)] + row[min(w - 1, x + 3)]) * w3
+            + (row[max(0, x - 4)] + row[min(w - 1, x + 4)]) * w4
+            + (row[max(0, x - 5)] + row[min(w - 1, x + 5)]) * w5
+    }
+
+    @inline(__always)
+    private static func sobelGradientAt(
+        vUp: UnsafePointer<Float>, vMid: UnsafePointer<Float>, vDn: UnsafePointer<Float>,
+        width w: Int, x: Int, halfW: Weights6
+    ) -> Float {
+        let gUL = convolveHorizontalRadius5(vUp,  width: w, x: x - 1, halfW: halfW)
+        let gUC = convolveHorizontalRadius5(vUp,  width: w, x: x,     halfW: halfW)
+        let gUR = convolveHorizontalRadius5(vUp,  width: w, x: x + 1, halfW: halfW)
+        let gML = convolveHorizontalRadius5(vMid, width: w, x: x - 1, halfW: halfW)
+        let gMR = convolveHorizontalRadius5(vMid, width: w, x: x + 1, halfW: halfW)
+        let gDL = convolveHorizontalRadius5(vDn,  width: w, x: x - 1, halfW: halfW)
+        let gDC = convolveHorizontalRadius5(vDn,  width: w, x: x,     halfW: halfW)
+        let gDR = convolveHorizontalRadius5(vDn,  width: w, x: x + 1, halfW: halfW)
+        let dx = (gUR - gUL) + 2 * (gMR - gML) + (gDR - gDL)
+        let dy = (gDL - gUL) + 2 * (gDC - gUC) + (gDR - gUR)
+        return dx * dx + dy * dy
+    }
+
+    private static func twoOrderStatistics(_ values: inout [Float], low: Int, high: Int) -> (Float, Float) {
+        @inline(__always) func swapAt(_ a: UnsafeMutablePointer<Float>, _ i: Int, _ j: Int) {
+            let t = a[i]; a[i] = a[j]; a[j] = t
+        }
+        func quickselect(_ a: UnsafeMutablePointer<Float>, _ loStart: Int, _ hiStart: Int, _ target: Int) -> Float {
+            var lo = loStart
+            var hi = hiStart
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1)
+                if a[mid] < a[lo] { swapAt(a, lo, mid) }
+                if a[hi] < a[lo] { swapAt(a, lo, hi) }
+                if a[mid] < a[hi] { swapAt(a, mid, hi) }
+                let pivot = a[hi]
+                var lt = lo
+                var i = lo
+                var gt = hi
+                while i <= gt {
+                    let v = a[i]
+                    if v < pivot {
+                        if i != lt { swapAt(a, lt, i) }
+                        lt += 1
+                        i += 1
+                    } else if v > pivot {
+                        swapAt(a, i, gt)
+                        gt -= 1
+                    } else {
+                        i += 1
+                    }
+                }
+                if target < lt {
+                    hi = lt - 1
+                } else if target > gt {
+                    lo = gt + 1
+                } else {
+                    return pivot
+                }
+            }
+            return a[lo]
+        }
+        return values.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return (0, 0) }
+            let highVal = quickselect(base, 0, buf.count - 1, high)
+            let lowVal = low == high ? highVal : quickselect(base, 0, high, low)
+            return (lowVal, highVal)
+        }
     }
 
     struct Reading {
@@ -83,59 +465,262 @@ enum RoomBandwidth {
                      saveFlatPixels: Bool = false, flatPixels: [Int]? = nil) -> Reading? {
         let w = Int(image.extent.width), h = Int(image.extent.height)
         guard w == Int(W), h == Int(H) else { return nil }
-        return read(luma: LensEdges.lumaMap(image, displayWeights: true), width: w, height: h,
-                    coverage: coverage, columns: columns, rows: rows, person: person, saveFlatPixels: saveFlatPixels, flatPixels: flatPixels)
+        return LensEdges.withLumaMap(image, displayWeights: true) { luma in
+            read(luma: luma, width: w, height: h, coverage: coverage, columns: columns, rows: rows,
+                 person: person, saveFlatPixels: saveFlatPixels, flatPixels: flatPixels)
+        }
     }
 
     static func read(luma: [Float], width w: Int, height h: Int, coverage: [UInt8],
                      columns: Int, rows: Int, person: Bool,
                      saveFlatPixels: Bool = false, flatPixels: [Int]? = nil) -> Reading? {
-        guard w >= 64, h >= 64, columns > 0, rows > 0, luma.count == w*h,
-              coverage.count == columns*rows else { return nil }
-        let region = regions(coverage, columns: columns, rows: rows, width: w, height: h)
-        guard let fine = blur(luma, width: w, height: h, sigma: 0.8),
-              let noiseBase = blur(luma, width: w, height: h, sigma: 1),
-              let grad = blur(luma, width: w, height: h, sigma: 1.5),
-              let middle = blur(luma, width: w, height: h, sigma: 2),
-              let broad = blur(luma, width: w, height: h, sigma: 4) else { return nil }
-        var samples: [(gradient: Float, index: Int)] = []
-        for y in stride(from: 4, to: h-4, by: 4) {
-            let cell = (y * rows / h) * columns
-            for x in stride(from: 4 + (y/4)%4, to: w-4, by: 4) where region[cell + x*columns/w] == (person ? 1 : 2) {
-                let i = y*w+x
-                let dx = (grad[i-w+1]-grad[i-w-1]) + 2*(grad[i+1]-grad[i-1]) + (grad[i+w+1]-grad[i+w-1])
-                let dy = (grad[i+w-1]-grad[i-w-1]) + 2*(grad[i+w]-grad[i-w]) + (grad[i+w+1]-grad[i-w+1])
-                samples.append((dx*dx+dy*dy, i))
+        luma.withUnsafeBufferPointer { buf in
+            read(luma: buf, width: w, height: h, coverage: coverage, columns: columns, rows: rows,
+                 person: person, saveFlatPixels: saveFlatPixels, flatPixels: flatPixels)
+        }
+    }
+
+    static func read(luma: UnsafeBufferPointer<Float>, width w: Int, height h: Int, coverage: [UInt8],
+                     columns: Int, rows: Int, person: Bool,
+                     saveFlatPixels: Bool = false, flatPixels: [Int]? = nil) -> Reading? {
+        guard w >= 64, h >= 64, columns > 0, rows > 0, luma.count == w * h,
+              coverage.count == columns * rows, let lumaBase = luma.baseAddress else { return nil }
+        return withScratch { scratch in
+            computeRegions(coverage, columns: columns, rows: rows, width: w, height: h, into: scratch)
+            if scratch.vRowA.count < w { scratch.vRowA = [Float](repeating: 0, count: w) }
+            if scratch.vRowB.count < w { scratch.vRowB = [Float](repeating: 0, count: w) }
+            if scratch.vRowC.count < w { scratch.vRowC = [Float](repeating: 0, count: w) }
+            scratch.samples.removeAll(keepingCapacity: true)
+            let targetRegion: UInt8 = person ? 1 : 2
+            let gradW = gradHalf
+
+            // Pass 1: Strided sigma=1.5 blur + 3x3 Sobel ONLY on sampled rows (y % 4 == 0)
+            // and ONLY on column spans needed by sampled points inside targetRegion.
+            scratch.region.withUnsafeBufferPointer { regBuf in
+                scratch.vRowA.withUnsafeMutableBufferPointer { vABuf in
+                    scratch.vRowB.withUnsafeMutableBufferPointer { vBBuf in
+                        scratch.vRowC.withUnsafeMutableBufferPointer { vCBuf in
+                            guard let reg = regBuf.baseAddress,
+                                  let vUp = vABuf.baseAddress,
+                                  let vMid = vBBuf.baseAddress,
+                                  let vDn = vCBuf.baseAddress else { return }
+                            for y in stride(from: 4, to: h - 4, by: 4) {
+                                let cell = (y * rows / h) * columns
+                                scratch.rowX.removeAll(keepingCapacity: true)
+                                for x in stride(from: 4 + (y / 4) % 4, to: w - 4, by: 4) {
+                                    if reg[cell + x * columns / w] == targetRegion {
+                                        scratch.rowX.append(x)
+                                    }
+                                }
+                                let rowCount = scratch.rowX.count
+                                if rowCount == 0 { continue }
+                                let rowOffset = y * w
+                                var idx = 0
+                                while idx < rowCount {
+                                    let subStart = idx
+                                    let c0 = max(0, scratch.rowX[subStart] - 6)
+                                    var c1 = min(w - 1, scratch.rowX[subStart] + 6)
+                                    idx += 1
+                                    while idx < rowCount {
+                                        let nextX = scratch.rowX[idx]
+                                        if nextX - 6 <= c1 + 1 {
+                                            c1 = min(w - 1, nextX + 6)
+                                            idx += 1
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    convolveVerticalGrad3Rows(lumaBase, width: w, height: h, y: y, c0: c0, c1: c1,
+                                                              halfW: gradW, dstUp: vUp, dstMid: vMid, dstDn: vDn)
+                                    for k in subStart..<idx {
+                                        let x = scratch.rowX[k]
+                                        let g2 = sobelGradientAt(vUp: vUp, vMid: vMid, vDn: vDn, width: w, x: x, halfW: gradW)
+                                        scratch.samples.append((g2, rowOffset + x))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
-        guard samples.count >= 200 else { return nil }
-        let gradients = samples.map(\.gradient).sorted()
-        let edge = gradients[gradients.count*9/10], flat = gradients[gradients.count*3/10]
-        var high = 0.0, mid = 0.0, sum = 0.0, power = 0.0, count = 0
-        var edgeCount = 0
-        var selected: [Int] = []
-        var bands = SIMD3<Double>.zero
-        func addResidual(_ i: Int) {
-            let residual = Double(luma[i]-noiseBase[i])
-            sum += residual
-            power += residual*residual
-            count += 1
-            if person { bands[luma[i] < 96 ? 0 : luma[i] < 144 ? 1 : 2] += 1 }
-        }
-        for (gradient, i) in samples {
-            if gradient > edge {
-                edgeCount += 1
-                high += Double(abs(luma[i]-fine[i]))
-                mid += Double(abs(middle[i]-broad[i]))
-            } else if flatPixels == nil, gradient < flat, luma[i] > 30, luma[i] < 220 {
-                addResidual(i)
-                if saveFlatPixels { selected.append(i) }
+
+            let sampleCount = scratch.samples.count
+            guard sampleCount >= 200 else { return nil }
+            scratch.gradients.removeAll(keepingCapacity: true)
+            scratch.gradients.reserveCapacity(sampleCount)
+            for s in scratch.samples { scratch.gradients.append(s.gradient) }
+            let (flat, edge) = twoOrderStatistics(&scratch.gradients, low: sampleCount * 3 / 10, high: sampleCount * 9 / 10)
+
+            scratch.edgeCoords.removeAll(keepingCapacity: true)
+            scratch.flatCoords.removeAll(keepingCapacity: true)
+            var selected: [Int] = []
+            if saveFlatPixels && flatPixels == nil {
+                selected.reserveCapacity(sampleCount / 3)
             }
+            for (gradient, i) in scratch.samples {
+                if gradient > edge {
+                    scratch.edgeCoords.append((y: i / w, x: i % w, index: i))
+                } else if flatPixels == nil, gradient < flat, lumaBase[i] > 30, lumaBase[i] < 220 {
+                    scratch.flatCoords.append((y: i / w, x: i % w, index: i))
+                    if saveFlatPixels { selected.append(i) }
+                }
+            }
+
+            let edgeCount = scratch.edgeCoords.count
+            guard edgeCount > 0 else { return nil }
+
+            if let flatPixels {
+                scratch.flatCoords.removeAll(keepingCapacity: true)
+                scratch.flatCoords.reserveCapacity(flatPixels.count)
+                var sorted = true
+                var prev = -1
+                for i in flatPixels {
+                    if i < prev { sorted = false }
+                    prev = i
+                    scratch.flatCoords.append((y: i / w, x: i % w, index: i))
+                }
+                if !sorted {
+                    scratch.flatCoords.sort { $0.index < $1.index }
+                }
+            }
+            let flatCount = scratch.flatCoords.count
+            guard flatCount > 30 else { return nil }
+
+            var high = 0.0, mid = 0.0, sum = 0.0, power = 0.0, count = 0
+            var bands = SIMD3<Double>.zero
+
+            // Pass 2: Sparse exact separable blurs ONLY at selected edge pixels (top 10% of samples).
+            scratch.vRowA.withUnsafeMutableBufferPointer { vABuf in
+                scratch.vRowB.withUnsafeMutableBufferPointer { vBBuf in
+                    guard let vA = vABuf.baseAddress, let vB = vBBuf.baseAddress else { return }
+                    let fineW = fineHalf
+                    let midW = middleHalf
+                    let broadW = broadHalf
+                    var pos = 0
+                    while pos < edgeCount {
+                        let y = scratch.edgeCoords[pos].y
+                        var rowEnd = pos + 1
+                        while rowEnd < edgeCount && scratch.edgeCoords[rowEnd].y == y {
+                            rowEnd += 1
+                        }
+                        // fine (sigma = 0.8, radius = 3)
+                        var idx = pos
+                        while idx < rowEnd {
+                            let subStart = idx
+                            let c0 = max(0, scratch.edgeCoords[subStart].x - 3)
+                            var c1 = min(w - 1, scratch.edgeCoords[subStart].x + 3)
+                            idx += 1
+                            while idx < rowEnd {
+                                let nx = scratch.edgeCoords[idx].x
+                                if nx - 3 <= c1 + 1 {
+                                    c1 = min(w - 1, nx + 3)
+                                    idx += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            convolveVerticalRadius3(lumaBase, width: w, height: h, y: y, c0: c0, c1: c1, halfW: fineW, dst: vA)
+                            for k in subStart..<idx {
+                                let pt = scratch.edgeCoords[k]
+                                let fineVal = convolveHorizontalRadius3(vA, width: w, x: pt.x, halfW: fineW)
+                                high += Double(abs(lumaBase[pt.index] - fineVal))
+                            }
+                        }
+                        // middle (sigma = 2.0, radius = 6) and broad (sigma = 4.0, radius = 12)
+                        idx = pos
+                        while idx < rowEnd {
+                            let subStart = idx
+                            let b0 = max(0, scratch.edgeCoords[subStart].x - 12)
+                            var b1 = min(w - 1, scratch.edgeCoords[subStart].x + 12)
+                            idx += 1
+                            while idx < rowEnd {
+                                let nx = scratch.edgeCoords[idx].x
+                                if nx - 12 <= b1 + 1 {
+                                    b1 = min(w - 1, nx + 12)
+                                    idx += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            convolveVerticalRadius12(lumaBase, width: w, height: h, y: y, c0: b0, c1: b1, halfW: broadW, dst: vB)
+                            var mIdx = subStart
+                            while mIdx < idx {
+                                let mStart = mIdx
+                                let m0 = max(0, scratch.edgeCoords[mStart].x - 6)
+                                var m1 = min(w - 1, scratch.edgeCoords[mStart].x + 6)
+                                mIdx += 1
+                                while mIdx < idx {
+                                    let nx = scratch.edgeCoords[mIdx].x
+                                    if nx - 6 <= m1 + 1 {
+                                        m1 = min(w - 1, nx + 6)
+                                        mIdx += 1
+                                    } else {
+                                        break
+                                    }
+                                }
+                                convolveVerticalRadius6(lumaBase, width: w, height: h, y: y, c0: m0, c1: m1, halfW: midW, dst: vA)
+                                for k in mStart..<mIdx {
+                                    let pt = scratch.edgeCoords[k]
+                                    let midVal = convolveHorizontalRadius6(vA, width: w, x: pt.x, halfW: midW)
+                                    let broadVal = convolveHorizontalRadius12(vB, width: w, x: pt.x, halfW: broadW)
+                                    mid += Double(abs(midVal - broadVal))
+                                }
+                            }
+                        }
+                        pos = rowEnd
+                    }
+                }
+            }
+
+            guard mid > 80, high > 0 else { return nil }
+
+            // Pass 3: Sparse exact separable blur (sigma = 1.0, radius = 3) ONLY at flat pixels.
+            scratch.vRowA.withUnsafeMutableBufferPointer { vABuf in
+                guard let vA = vABuf.baseAddress else { return }
+                let noiseW = noiseHalf
+                var pos = 0
+                while pos < flatCount {
+                    let y = scratch.flatCoords[pos].y
+                    var rowEnd = pos + 1
+                    while rowEnd < flatCount && scratch.flatCoords[rowEnd].y == y {
+                        rowEnd += 1
+                    }
+                    var idx = pos
+                    while idx < rowEnd {
+                        let subStart = idx
+                        let c0 = max(0, scratch.flatCoords[subStart].x - 3)
+                        var c1 = min(w - 1, scratch.flatCoords[subStart].x + 3)
+                        idx += 1
+                        while idx < rowEnd {
+                            let nx = scratch.flatCoords[idx].x
+                            if nx - 3 <= c1 + 1 {
+                                c1 = min(w - 1, nx + 3)
+                                idx += 1
+                            } else {
+                                break
+                            }
+                        }
+                        convolveVerticalRadius3(lumaBase, width: w, height: h, y: y, c0: c0, c1: c1, halfW: noiseW, dst: vA)
+                        for k in subStart..<idx {
+                            let pt = scratch.flatCoords[k]
+                            let nb = convolveHorizontalRadius3(vA, width: w, x: pt.x, halfW: noiseW)
+                            let lv = lumaBase[pt.index]
+                            let residual = Double(lv - nb)
+                            sum += residual
+                            power += residual * residual
+                            count += 1
+                            if person { bands[lv < 96 ? 0 : lv < 144 ? 1 : 2] += 1 }
+                        }
+                    }
+                    pos = rowEnd
+                }
+            }
+
+            guard count > 30 else { return nil }
+            let n = Double(count)
+            return Reading(sharp: high / mid, noise: sqrt(max(0, power / n - pow(sum / n, 2))),
+                           flatPixels: selected, brightnessBands: bands, midEdgeEnergy: mid / Double(edgeCount))
         }
-        if let flatPixels { for i in flatPixels { addResidual(i) } }
-        guard mid > 80, high > 0, count > 30 else { return nil }
-        let n = Double(count)
-        return Reading(sharp: high/mid, noise: sqrt(max(0, power/n - pow(sum/n, 2))), flatPixels: selected, brightnessBands: bands, midEdgeEnergy: mid/Double(edgeCount))
     }
 
     struct Point {

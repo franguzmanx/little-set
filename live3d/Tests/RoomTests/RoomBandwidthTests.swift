@@ -1,4 +1,7 @@
+import Accelerate
 import CoreImage
+import CoreVideo
+import os
 import simd
 import XCTest
 @testable import LiveSplat
@@ -224,5 +227,351 @@ final class RoomBandwidthTests: XCTestCase {
         XCTAssertEqual(target.blur, 0.7)
         XCTAssertEqual(target.detail, 1, accuracy: 1e-12)
         XCTAssertEqual(CameraLensFit.outputBlur(baseline: 0.7, lens: 2.8, matched: 4.1, wall: 2.8), 2.8)
+    }
+
+    // MARK: - Verbatim full-frame reference for RoomBandwidth.read (ZERO_PIXEL_CHANGE verification)
+
+    private static func referenceRegions(_ mask: [UInt8], columns: Int, rows: Int, width: Int, height: Int) -> [UInt8] {
+        let rx = max(1, Int((12 * Double(columns) / Double(width)).rounded()))
+        let ry = max(1, Int((12 * Double(rows) / Double(height)).rounded()))
+        let stride = columns + 1
+        var integral = [Int](repeating: 0, count: stride * (rows + 1))
+        for y in 0..<rows {
+            var occupied = 0
+            for x in 0..<columns {
+                if mask[y * columns + x] >= 128 { occupied += 1 }
+                integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + occupied
+            }
+        }
+        var result = [UInt8](repeating: 0, count: mask.count)
+        for y in 0..<rows {
+            let y0 = max(0, y - ry), y1 = min(rows, y + ry + 1)
+            for x in 0..<columns {
+                let x0 = max(0, x - rx), x1 = min(columns, x + rx + 1)
+                let total = integral[y1 * stride + x1] - integral[y0 * stride + x1] - integral[y1 * stride + x0] + integral[y0 * stride + x0]
+                if total == 0 { result[y * columns + x] = 2 }
+                if total == (y1 - y0) * (x1 - x0) { result[y * columns + x] = 1 }
+            }
+        }
+        return result
+    }
+
+    private static func referenceBlur(_ pixels: [Float], width: Int, height: Int, sigma: Double) -> [Float]? {
+        let radius = Int(ceil(3 * sigma))
+        var taps = (-radius...radius).map { Float(exp(-Double($0 * $0) / (2 * sigma * sigma))) }
+        let sum = taps.reduce(0, +)
+        taps = taps.map { $0 / sum }
+        var result = [Float](repeating: 0, count: pixels.count)
+        let code = pixels.withUnsafeBufferPointer { input in
+            result.withUnsafeMutableBytes { output in
+                var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: input.baseAddress!),
+                                        height: UInt(height), width: UInt(width), rowBytes: width * 4)
+                var dst = vImage_Buffer(data: output.baseAddress, height: UInt(height), width: UInt(width), rowBytes: width * 4)
+                return vImageSepConvolve_PlanarF(&src, &dst, nil, 0, 0, taps, UInt32(taps.count), taps, UInt32(taps.count),
+                                                 0, 0, vImage_Flags(kvImageEdgeExtend))
+            }
+        }
+        return code == kvImageNoError ? result : nil
+    }
+
+    private static func referenceRead(luma: [Float], width w: Int, height h: Int, coverage: [UInt8],
+                                      columns: Int, rows: Int, person: Bool,
+                                      saveFlatPixels: Bool = false, flatPixels: [Int]? = nil) -> RoomBandwidth.Reading? {
+        guard w >= 64, h >= 64, columns > 0, rows > 0, luma.count == w * h,
+              coverage.count == columns * rows else { return nil }
+        let region = referenceRegions(coverage, columns: columns, rows: rows, width: w, height: h)
+        guard let fine = referenceBlur(luma, width: w, height: h, sigma: 0.8),
+              let noiseBase = referenceBlur(luma, width: w, height: h, sigma: 1),
+              let grad = referenceBlur(luma, width: w, height: h, sigma: 1.5),
+              let middle = referenceBlur(luma, width: w, height: h, sigma: 2),
+              let broad = referenceBlur(luma, width: w, height: h, sigma: 4) else { return nil }
+        var samples: [(gradient: Float, index: Int)] = []
+        for y in stride(from: 4, to: h - 4, by: 4) {
+            let cell = (y * rows / h) * columns
+            for x in stride(from: 4 + (y / 4) % 4, to: w - 4, by: 4) where region[cell + x * columns / w] == (person ? 1 : 2) {
+                let i = y * w + x
+                let dx = (grad[i - w + 1] - grad[i - w - 1]) + 2 * (grad[i + 1] - grad[i - 1]) + (grad[i + w + 1] - grad[i + w - 1])
+                let dy = (grad[i + w - 1] - grad[i - w - 1]) + 2 * (grad[i + w] - grad[i - w]) + (grad[i + w + 1] - grad[i - w + 1])
+                samples.append((dx * dx + dy * dy, i))
+            }
+        }
+        guard samples.count >= 200 else { return nil }
+        let gradients = samples.map(\.gradient).sorted()
+        let edge = gradients[gradients.count * 9 / 10], flat = gradients[gradients.count * 3 / 10]
+        var high = 0.0, mid = 0.0, sum = 0.0, power = 0.0, count = 0
+        var edgeCount = 0
+        var selected: [Int] = []
+        var bands = SIMD3<Double>.zero
+        func addResidual(_ i: Int) {
+            let residual = Double(luma[i] - noiseBase[i])
+            sum += residual
+            power += residual * residual
+            count += 1
+            if person { bands[luma[i] < 96 ? 0 : luma[i] < 144 ? 1 : 2] += 1 }
+        }
+        for (gradient, i) in samples {
+            if gradient > edge {
+                edgeCount += 1
+                high += Double(abs(luma[i] - fine[i]))
+                mid += Double(abs(middle[i] - broad[i]))
+            } else if flatPixels == nil, gradient < flat, luma[i] > 30, luma[i] < 220 {
+                addResidual(i)
+                if saveFlatPixels { selected.append(i) }
+            }
+        }
+        if let flatPixels { for i in flatPixels { addResidual(i) } }
+        guard mid > 80, high > 0, count > 30 else { return nil }
+        let n = Double(count)
+        return RoomBandwidth.Reading(sharp: high / mid, noise: sqrt(max(0, power / n - pow(sum / n, 2))),
+                                     flatPixels: selected, brightnessBands: bands, midEdgeEnergy: mid / Double(edgeCount))
+    }
+
+    private static func makeSynthetic1080pImages() -> (sharp: [Float], soft: [Float], noisy: [Float], mask: [UInt8], cols: Int, rows: Int) {
+        let w = 1920, h = 1080
+        let cols = w / 4, rows = h / 4
+        var sharp = [Float](repeating: 0, count: w * h)
+        var state: UInt64 = 0x1234_5678_9ABC_DEF0
+        @inline(__always) func nextUnit() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float((state >> 40) & 0xFFFFFF) / Float(0x1000000)
+        }
+        sharp.withUnsafeMutableBufferPointer { buf in
+            for y in 0..<h {
+                let row = y * w
+                let fy = Float(y) / Float(h)
+                for x in 0..<w {
+                    let fx = Float(x) / Float(w)
+                    // Smooth base spanning dark (<96), mid (96..144), and bright (>144) tones
+                    var v: Float = 55.0 + 135.0 * fx + 25.0 * sin(fy * 6.2831853)
+                    // Crisp bookshelf / architectural edges at multiple spatial frequencies
+                    if ((x + y / 3) % 73) < 19 { v += 38.0 }
+                    if ((y * 2 + x / 5) % 97) < 23 { v -= 24.0 }
+                    // Border transition near edges to exercise kvImageEdgeExtend clamping
+                    if x < 10 || x >= w - 10 || y < 10 || y >= h - 10 { v += 18.0 }
+                    // Subtle micro-variation so gradient percentiles have no artificial ties
+                    v += (nextUnit() - 0.5) * 0.4
+                    buf[row + x] = min(250, max(5, v))
+                }
+            }
+        }
+        let soft = referenceBlur(sharp, width: w, height: h, sigma: 2.5)!
+        var noisy = [Float](repeating: 0, count: w * h)
+        state = 0xCAFE_BABE_DEAD_BEEF
+        noisy.withUnsafeMutableBufferPointer { dst in
+            sharp.withUnsafeBufferPointer { src in
+                for i in 0..<(w * h) {
+                    // Approximate Gaussian noise via sum of 3 uniforms (~4.5 RMS)
+                    let g = (nextUnit() + nextUnit() + nextUnit() - 1.5) * 9.0
+                    dst[i] = min(255, max(0, src[i] + g))
+                }
+            }
+        }
+        var mask = [UInt8](repeating: 0, count: cols * rows)
+        for gy in 0..<rows {
+            let dy = (Double(gy) / Double(rows) - 0.58) / 0.38
+            for gx in 0..<cols {
+                let dx = (Double(gx) / Double(cols) - 0.50) / 0.24
+                if dx * dx + dy * dy <= 1.0 {
+                    mask[gy * cols + gx] = 255
+                }
+            }
+        }
+        return (sharp, soft, noisy, mask, cols, rows)
+    }
+
+    func testOptimizedReadMatchesFullFrameReferenceOn1080pImages() throws {
+        let w = 1920, h = 1080
+        let synth = Self.makeSynthetic1080pImages()
+        let cases: [(name: String, luma: [Float])] = [
+            ("sharp", synth.sharp),
+            ("soft", synth.soft),
+            ("noisy", synth.noisy),
+        ]
+        for (name, luma) in cases {
+            for person in [false, true] {
+                let ref = try XCTUnwrap(Self.referenceRead(luma: luma, width: w, height: h,
+                                                           coverage: synth.mask, columns: synth.cols, rows: synth.rows,
+                                                           person: person, saveFlatPixels: !person),
+                                        "Reference failed on \(name) person=\(person)")
+                let opt = try XCTUnwrap(RoomBandwidth.read(luma: luma, width: w, height: h,
+                                                           coverage: synth.mask, columns: synth.cols, rows: synth.rows,
+                                                           person: person, saveFlatPixels: !person),
+                                        "Optimized failed on \(name) person=\(person)")
+                XCTAssertEqual(opt.sharp, ref.sharp, accuracy: 1e-5, "\(name) person=\(person) sharp mismatch")
+                XCTAssertEqual(opt.noise, ref.noise, accuracy: 1e-5, "\(name) person=\(person) noise mismatch")
+                XCTAssertEqual(opt.midEdgeEnergy, ref.midEdgeEnergy, accuracy: 1e-5, "\(name) person=\(person) midEdgeEnergy mismatch")
+                XCTAssertEqual(opt.brightnessBands.x, ref.brightnessBands.x, accuracy: 1e-5, "\(name) person=\(person) band.x mismatch")
+                XCTAssertEqual(opt.brightnessBands.y, ref.brightnessBands.y, accuracy: 1e-5, "\(name) person=\(person) band.y mismatch")
+                XCTAssertEqual(opt.brightnessBands.z, ref.brightnessBands.z, accuracy: 1e-5, "\(name) person=\(person) band.z mismatch")
+                let refSet = Set(ref.flatPixels)
+                let optSet = Set(opt.flatPixels)
+                let symDiff = refSet.symmetricDifference(optSet).count
+                let maxAllowed = max(2, ref.flatPixels.count / 1000)
+                XCTAssertLessThanOrEqual(symDiff, maxAllowed, "\(name) person=\(person) flatPixels symDiff=\(symDiff)/\(ref.flatPixels.count)")
+                XCTAssertEqual(opt.flatPixels, opt.flatPixels.sorted(), "\(name) flatPixels must stay sorted")
+
+                if !person {
+                    // Verify explicit flatPixels reuse (including arbitrary/unsorted + border coordinates)
+                    var customFlat = Array(ref.flatPixels.prefix(500).reversed())
+                    customFlat.append(contentsOf: [0, 1, w - 1, (h - 1) * w, h * w - 1])
+                    let ref2 = try XCTUnwrap(Self.referenceRead(luma: luma, width: w, height: h,
+                                                                coverage: synth.mask, columns: synth.cols, rows: synth.rows,
+                                                                person: false, flatPixels: customFlat))
+                    let opt2 = try XCTUnwrap(RoomBandwidth.read(luma: luma, width: w, height: h,
+                                                                coverage: synth.mask, columns: synth.cols, rows: synth.rows,
+                                                                person: false, flatPixels: customFlat))
+                    XCTAssertEqual(opt2.sharp, ref2.sharp, accuracy: 1e-5, "\(name) explicit flatPixels sharp mismatch")
+                    XCTAssertEqual(opt2.noise, ref2.noise, accuracy: 1e-5, "\(name) explicit flatPixels noise mismatch")
+                    XCTAssertEqual(opt2.midEdgeEnergy, ref2.midEdgeEnergy, accuracy: 1e-5, "\(name) explicit flatPixels mid mismatch")
+                }
+            }
+        }
+    }
+
+    func testOptimizedReadThreadSafetyConcurrentCalls() throws {
+        let w = 640, h = 360, cols = 160, rows = 90
+        var luma = [Float](repeating: 0, count: w * h)
+        var state: UInt64 = 0x9988_7766_5544_3322
+        for y in 0..<h {
+            for x in 0..<w {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                let noise = Float((state >> 40) & 0xFFFF) / 65535.0 * 6.0 - 3.0
+                let base: Float = ((x / 20 + y / 20) % 2 == 0 ? 75 : 165) + noise
+                luma[y * w + x] = min(250, max(5, base))
+            }
+        }
+        let mask = (0..<(cols * rows)).map { UInt8(($0 % cols) < cols / 2 ? 255 : 0) }
+        let lumaConst = luma
+        let refRoom = try XCTUnwrap(Self.referenceRead(luma: lumaConst, width: w, height: h, coverage: mask, columns: cols, rows: rows, person: false))
+        let refPerson = try XCTUnwrap(Self.referenceRead(luma: lumaConst, width: w, height: h, coverage: mask, columns: cols, rows: rows, person: true))
+
+        let failures = OSAllocatedUnfairLock(initialState: [String]())
+        DispatchQueue.concurrentPerform(iterations: 12) { iter in
+            let person = iter % 2 == 1
+            let expected = person ? refPerson : refRoom
+            guard let got = RoomBandwidth.read(luma: lumaConst, width: w, height: h, coverage: mask, columns: cols, rows: rows, person: person) else {
+                failures.withLock { $0.append("nil on iter \(iter)") }
+                return
+            }
+            if abs(got.sharp - expected.sharp) > 1e-5 || abs(got.noise - expected.noise) > 1e-5 || abs(got.midEdgeEnergy - expected.midEdgeEnergy) > 1e-5 {
+                failures.withLock { $0.append("mismatch on iter \(iter)") }
+            }
+        }
+        let capturedFailures = failures.withLock { $0 }
+        XCTAssertTrue(capturedFailures.isEmpty, "Concurrent RoomBandwidth.read failures: \(capturedFailures)")
+    }
+
+    func testLensEdgesLumaConversionBitIdenticalToReference() throws {
+        let linear = CGColorSpace(name: CGColorSpace.linearSRGB)!
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let context = CIContext(options: [.workingColorSpace: linear])
+
+        func referenceRenderLuma(_ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int, displayWeights: Bool) -> [Float] {
+            var rgba = [UInt8](repeating: 0, count: 4 * rw * rh)
+            context.render(image, toBitmap: &rgba, rowBytes: 4 * rw,
+                           bounds: CGRect(x: rx0, y: fullH - (ry0 + rh), width: rw, height: rh),
+                           format: .RGBA8, colorSpace: srgb)
+            let count = rw * rh
+            var lum = [Float](repeating: 0, count: count)
+            let weights = displayWeights ? (77, 150, 29) : (54, 183, 19)
+            for i in 0..<count {
+                let o = 4 * i
+                lum[i] = Float(weights.0 * Int(rgba[o]) + weights.1 * Int(rgba[o + 1]) + weights.2 * Int(rgba[o + 2])) * (1.0 / 256.0)
+            }
+            return lum
+        }
+
+        // 1. Linear RGBAf CIImage (non-pixelBuffer path) across full image and odd-width sub-rect
+        let w = 259, h = 131
+        var floats = [Float](repeating: 0, count: 4 * w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = 4 * (y * w + x)
+                floats[i] = Float(x) / Float(w - 1)
+                floats[i + 1] = Float(y) / Float(h - 1)
+                floats[i + 2] = Float((x * 7 + y * 13) % 256) / 255.0
+                floats[i + 3] = 1.0
+            }
+        }
+        let linImage = floats.withUnsafeBytes {
+            CIImage(bitmapData: Data($0), bytesPerRow: w * 16, size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: linear)
+        }
+        for displayWeights in [false, true] {
+            let refFull = referenceRenderLuma(linImage, rx0: 0, ry0: 0, rw: w, rh: h, fullH: h, displayWeights: displayWeights)
+            let optFull = LensEdges.renderLuma(linImage, rx0: 0, ry0: 0, rw: w, rh: h, fullH: h, displayWeights: displayWeights, context: context)
+            XCTAssertEqual(optFull, refFull, "CIImage full-frame luma must be bit-identical (displayWeights=\(displayWeights))")
+
+            let refSub = referenceRenderLuma(linImage, rx0: 13, ry0: 19, rw: 117, rh: 73, fullH: h, displayWeights: displayWeights)
+            let optSub = LensEdges.withRenderedLuma(linImage, rx0: 13, ry0: 19, rw: 117, rh: 73, fullH: h, displayWeights: displayWeights, context: context) { Array($0) }
+            XCTAssertEqual(optSub, refSub, "CIImage sub-rect luma must be bit-identical (displayWeights=\(displayWeights))")
+        }
+
+        // 2. Direct CVPixelBuffer (32BGRA sRGB) covering all 256 channel codes 0...255
+        let pbW = 256, pbH = 64
+        var pbOpt: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, pbW, pbH, kCVPixelFormatType_32BGRA, nil, &pbOpt)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pb = try XCTUnwrap(pbOpt)
+        CVPixelBufferLockBaseAddress(pb, [])
+        let base = CVPixelBufferGetBaseAddress(pb)!
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        for y in 0..<pbH {
+            let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<pbW {
+                // BGRA bytes: B, G, R, A
+                row[4 * x + 0] = UInt8((x + y * 5) & 0xFF)
+                row[4 * x + 1] = UInt8((255 - x + y * 3) & 0xFF)
+                row[4 * x + 2] = UInt8(x & 0xFF)
+                row[4 * x + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        let pbImage = CIImage(cvPixelBuffer: pb, options: [.colorSpace: srgb])
+        for displayWeights in [false, true] {
+            let refPB = referenceRenderLuma(pbImage, rx0: 0, ry0: 0, rw: pbW, rh: pbH, fullH: pbH, displayWeights: displayWeights)
+            let optPB = LensEdges.renderLuma(pbImage, rx0: 0, ry0: 0, rw: pbW, rh: pbH, fullH: pbH, displayWeights: displayWeights, context: context)
+            let maxDiff = zip(refPB, optPB).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertLessThan(maxDiff, 1e-6, "Direct CVPixelBuffer luma max diff was \(maxDiff) (displayWeights=\(displayWeights))")
+
+            let refPBSub = referenceRenderLuma(pbImage, rx0: 7, ry0: 11, rw: 123, rh: 37, fullH: pbH, displayWeights: displayWeights)
+            let optPBSub = LensEdges.withRenderedLuma(pbImage, rx0: 7, ry0: 11, rw: 123, rh: 37, fullH: pbH, displayWeights: displayWeights, context: context) { Array($0) }
+            let maxSubDiff = zip(refPBSub, optPBSub).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertLessThan(maxSubDiff, 1e-6, "Direct CVPixelBuffer sub-rect luma max diff was \(maxSubDiff)")
+        }
+
+        // 2b. Verify non-opaque premultiplied alpha BGRA CVPixelBuffer matches reference too
+        var alphaPBOpt: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 64, 32, kCVPixelFormatType_32BGRA, nil, &alphaPBOpt), kCVReturnSuccess)
+        let alphaPB = try XCTUnwrap(alphaPBOpt)
+        CVPixelBufferLockBaseAddress(alphaPB, [])
+        let alphaBase = CVPixelBufferGetBaseAddress(alphaPB)!
+        let alphaBpr = CVPixelBufferGetBytesPerRow(alphaPB)
+        for y in 0..<32 {
+            let row = alphaBase.advanced(by: y * alphaBpr).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<64 {
+                let a: UInt8 = 128
+                row[4 * x + 0] = UInt8((x * 2) & 0x7F)
+                row[4 * x + 1] = UInt8((y * 4) & 0x7F)
+                row[4 * x + 2] = UInt8(((x + y) * 2) & 0x7F)
+                row[4 * x + 3] = a
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(alphaPB, [])
+        let alphaImage = CIImage(cvPixelBuffer: alphaPB, options: [.colorSpace: srgb])
+        let refAlpha = referenceRenderLuma(alphaImage, rx0: 0, ry0: 0, rw: 64, rh: 32, fullH: 32, displayWeights: true)
+        let optAlpha = LensEdges.renderLuma(alphaImage, rx0: 0, ry0: 0, rw: 64, rh: 32, fullH: 32, displayWeights: true, context: context)
+        let maxAlphaDiff = zip(refAlpha, optAlpha).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertLessThan(maxAlphaDiff, 1e-6, "Direct CVPixelBuffer premul-alpha max diff was \(maxAlphaDiff)")
+
+        // 3. Thread safety of LumaScratch pool under concurrent rendering
+        let expected = referenceRenderLuma(linImage, rx0: 0, ry0: 0, rw: w, rh: h, fullH: h, displayWeights: true)
+        let mismatch = OSAllocatedUnfairLock(initialState: false)
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            let got = LensEdges.renderLuma(linImage, rx0: 0, ry0: 0, rw: w, rh: h, fullH: h, displayWeights: true, context: context)
+            if got != expected {
+                mismatch.withLock { $0 = true }
+            }
+        }
+        XCTAssertFalse(mismatch.withLock { $0 }, "Concurrent LensEdges.renderLuma produced mismatched output")
     }
 }

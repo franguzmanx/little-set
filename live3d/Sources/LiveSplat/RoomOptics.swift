@@ -1,4 +1,6 @@
 import CoreImage
+import CoreVideo
+import os
 
 // Restore contrast between two lens scales. The narrower Gaussian suppresses
 // detail beyond the measured camera bandwidth. Local bounds prevent ringing.
@@ -230,32 +232,162 @@ struct LensEdges {
     private var widths = [[Float]](repeating: [], count: 4)
     private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
+    private final class LumaScratch {
+        var rgba: [UInt32] = []
+        var luma: [Float] = []
+    }
+
+    private static let scratchPool = OSAllocatedUnfairLock(initialState: [LumaScratch]())
+
+    private static func withScratch<R>(_ body: (LumaScratch) -> R) -> R {
+        let scratch = scratchPool.withLock { pool -> LumaScratch in
+            pool.popLast() ?? LumaScratch()
+        }
+        defer {
+            scratchPool.withLock { pool in
+                if pool.count < 4 { pool.append(scratch) }
+            }
+        }
+        return body(scratch)
+    }
+
+    @inline(__always)
+    private static func convertPacked32RowToLuma(
+        src: UnsafePointer<UInt32>, dst: UnsafeMutablePointer<Float>, count: Int,
+        w0: UInt32, w1: UInt32, w2: UInt32
+    ) {
+        let scale = SIMD8<Float>(repeating: 1.0 / 256.0)
+        let mask = SIMD8<UInt32>(repeating: 0xFF)
+        let vw0 = SIMD8<UInt32>(repeating: w0)
+        let vw1 = SIMD8<UInt32>(repeating: w1)
+        let vw2 = SIMD8<UInt32>(repeating: w2)
+        var i = 0
+        let vecEnd = count & ~7
+        while i < vecEnd {
+            let px = UnsafeRawPointer(src + i).loadUnaligned(as: SIMD8<UInt32>.self)
+            let c0 = px & mask
+            let c1 = (px &>> 8) & mask
+            let c2 = (px &>> 16) & mask
+            let sum = c0 &* vw0 &+ c1 &* vw1 &+ c2 &* vw2
+            let out = SIMD8<Float>(sum) * scale
+            UnsafeMutableRawPointer(dst + i).storeBytes(of: out, as: SIMD8<Float>.self)
+            i += 8
+        }
+        while i < count {
+            let px = src[i]
+            let c0 = px & 0xFF
+            let c1 = (px >> 8) & 0xFF
+            let c2 = (px >> 16) & 0xFF
+            dst[i] = Float(c0 &* w0 &+ c1 &* w1 &+ c2 &* w2) * (1.0 / 256.0)
+            i += 1
+        }
+    }
+
+    private static func tryDirectPixelBufferLuma(
+        _ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int,
+        displayWeights: Bool, dst: UnsafeMutablePointer<Float>
+    ) -> Bool {
+        guard let pb = image.pixelBuffer,
+              let cs = image.colorSpace, cs == Self.srgb else { return false }
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let isBGRA = fmt == kCVPixelFormatType_32BGRA
+        let isRGBA = fmt == kCVPixelFormatType_32RGBA
+        guard isBGRA || isRGBA else { return false }
+        let pbW = CVPixelBufferGetWidth(pb), pbH = CVPixelBufferGetHeight(pb)
+        guard fullH == pbH,
+              image.extent == CGRect(x: 0, y: 0, width: pbW, height: pbH),
+              rx0 >= 0, ry0 >= 0, rx0 + rw <= pbW, ry0 + rh <= pbH else { return false }
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return false }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let wR: UInt32 = displayWeights ? 77 : 54
+        let wG: UInt32 = displayWeights ? 150 : 183
+        let wB: UInt32 = displayWeights ? 29 : 19
+        let w0 = isBGRA ? wB : wR
+        let w2 = isBGRA ? wR : wB
+        // Verify opaque alpha on all sampled pixels? Only opaque sRGB BGRA/RGBA
+        // buffers are guaranteed bit-identical without alpha premultiplication differences.
+        for row in 0..<rh {
+            let rowPtr = base.advanced(by: (ry0 + row) * bpr + rx0 * 4).assumingMemoryBound(to: UInt32.self)
+            convertPacked32RowToLuma(src: rowPtr, dst: dst + row * rw, count: rw, w0: w0, w1: wG, w2: w2)
+        }
+        return true
+    }
+
+    private static func fillLuma(
+        _ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int,
+        displayWeights: Bool, context: CIContext, scratch: LumaScratch,
+        dst: UnsafeMutablePointer<Float>
+    ) {
+        let count = rw * rh
+        guard count > 0 else { return }
+        if tryDirectPixelBufferLuma(image, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullH: fullH,
+                                    displayWeights: displayWeights, dst: dst) {
+            return
+        }
+        if scratch.rgba.count < count {
+            scratch.rgba = [UInt32](repeating: 0, count: count)
+        }
+        let wR: UInt32 = displayWeights ? 77 : 54
+        let wG: UInt32 = displayWeights ? 150 : 183
+        let wB: UInt32 = displayWeights ? 29 : 19
+        scratch.rgba.withUnsafeMutableBufferPointer { rgbaBuf in
+            guard let rgbaBase = rgbaBuf.baseAddress else { return }
+            context.render(image, toBitmap: rgbaBase, rowBytes: 4 * rw,
+                           bounds: CGRect(x: rx0, y: fullH - (ry0 + rh), width: rw, height: rh),
+                           format: .RGBA8, colorSpace: Self.srgb)
+            convertPacked32RowToLuma(src: rgbaBase, dst: dst, count: count, w0: wR, w1: wG, w2: wB)
+        }
+    }
+
     static func lumaMap(_ image: CIImage, displayWeights: Bool = false) -> [Float] {
         renderLuma(image, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullH: Int(H), displayWeights: displayWeights)
     }
 
-    private static func renderLuma(_ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int, displayWeights: Bool = false) -> [Float] {
-        var rgba = [UInt8](repeating: 0, count: 4 * rw * rh)
-        ciContext.render(image, toBitmap: &rgba, rowBytes: 4 * rw,
-                         bounds: CGRect(x: rx0, y: fullH - (ry0 + rh), width: rw, height: rh),
-                         format: .RGBA8, colorSpace: Self.srgb)
+    static func withLumaMap<R>(_ image: CIImage, displayWeights: Bool = false, _ body: (UnsafeBufferPointer<Float>) -> R) -> R {
+        withRenderedLuma(image, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullH: Int(H), displayWeights: displayWeights, body)
+    }
+
+    static func renderLuma(_ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int,
+                           displayWeights: Bool = false, context: CIContext = ciContext) -> [Float] {
         let count = rw * rh
-        var lum = [Float](repeating: 0, count: count)
-        let weights = displayWeights ? (77, 150, 29) : (54, 183, 19)
-        rgba.withUnsafeBufferPointer { src in
-            lum.withUnsafeMutableBufferPointer { dst in
-                for i in 0..<count {
-                    let o = 4 * i
-                    dst[i] = Float(weights.0 * Int(src[o]) + weights.1 * Int(src[o + 1]) + weights.2 * Int(src[o + 2])) * (1.0 / 256.0)
+        guard count > 0 else { return [] }
+        return withScratch { scratch in
+            Array<Float>(unsafeUninitializedCapacity: count) { dstBuf, initializedCount in
+                if let dstBase = dstBuf.baseAddress {
+                    fillLuma(image, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullH: fullH,
+                             displayWeights: displayWeights, context: context, scratch: scratch, dst: dstBase)
                 }
+                initializedCount = count
             }
         }
-        return lum
+    }
+
+    static func withRenderedLuma<R>(_ image: CIImage, rx0: Int, ry0: Int, rw: Int, rh: Int, fullH: Int,
+                                    displayWeights: Bool = false, context: CIContext = ciContext,
+                                    _ body: (UnsafeBufferPointer<Float>) -> R) -> R {
+        let count = rw * rh
+        guard count > 0 else { return body(UnsafeBufferPointer<Float>(start: nil, count: 0)) }
+        return withScratch { scratch in
+            if scratch.luma.count < count {
+                scratch.luma = [Float](repeating: 0, count: count)
+            }
+            return scratch.luma.withUnsafeMutableBufferPointer { lumaBuf in
+                if let dstBase = lumaBuf.baseAddress {
+                    fillLuma(image, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullH: fullH,
+                             displayWeights: displayWeights, context: context, scratch: scratch, dst: dstBase)
+                }
+                return body(UnsafeBufferPointer(start: lumaBuf.baseAddress, count: count))
+            }
+        }
     }
 
     init(luma: [Float], coverage: [Float]) {
-        scan(lum: luma, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullW: Int(W), fullH: Int(H),
-             coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: Int(W) - 11, yLo: 10, yHi: Int(H) - 11)
+        luma.withUnsafeBufferPointer { buf in
+            scan(lum: buf, rx0: 0, ry0: 0, rw: Int(W), rh: Int(H), fullW: Int(W), fullH: Int(H),
+                 coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: Int(W) - 11, yLo: 10, yHi: Int(H) - 11)
+        }
     }
 
     /// One read of the picture serves every region measured in it.
@@ -280,13 +412,15 @@ struct LensEdges {
             let rx0 = max(0, xLo - 7), rx1 = min(w, xHi + 8)
             let ry0 = max(0, yLo - 7), ry1 = min(h, yHi + 8)
             let rw = rx1 - rx0, rh = ry1 - ry0
-            let lum = Self.renderLuma(image, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullH: h)
-            scan(lum: lum, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullW: w, fullH: h,
-                 coverage: coverage, presenter: true, face: face, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi, noiseRMS: noise)
+            Self.withRenderedLuma(image, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullH: h) { lum in
+                scan(lum: lum, rx0: rx0, ry0: ry0, rw: rw, rh: rh, fullW: w, fullH: h,
+                     coverage: coverage, presenter: true, face: face, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi, noiseRMS: noise)
+            }
         case .renderedRoom:
-            let lum = Self.renderLuma(image, rx0: 0, ry0: 0, rw: w, rh: h, fullH: h)
-            scan(lum: lum, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h,
-                 coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: w - 11, yLo: 10, yHi: h - 11, noiseRMS: noise)
+            Self.withRenderedLuma(image, rx0: 0, ry0: 0, rw: w, rh: h, fullH: h) { lum in
+                scan(lum: lum, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h,
+                     coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: w - 11, yLo: 10, yHi: h - 11, noiseRMS: noise)
+            }
         }
     }
 
@@ -297,24 +431,26 @@ struct LensEdges {
         let gw = gridWidth ?? (GW > 0 ? GW : 64)
         let gh = gridHeight ?? (GH > 0 ? GH : 36)
         let noise = noiseRMS.isFinite ? max(0, Float(noiseRMS)) : 0
-        switch region {
-        case .presenter(let box):
-            let face = CGRect(x: box.minX - 0.5 * box.width, y: box.minY - box.height,
-                              width: 2 * box.width, height: 2.15 * box.height)
-            let xLo = max(10, Int(floor(face.minX * CGFloat(w))))
-            let xHi = min(w - 11, Int(ceil(face.maxX * CGFloat(w))))
-            let yLo = max(10, Int(floor((1 - face.maxY) * CGFloat(h))))
-            let yHi = min(h - 11, Int(ceil((1 - face.minY) * CGFloat(h))))
-            guard xLo <= xHi, yLo <= yHi else { return }
-            scan(lum: lum, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h, gw: gw, gh: gh,
-                 coverage: coverage, presenter: true, face: face, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi, noiseRMS: noise)
-        case .renderedRoom:
-            scan(lum: lum, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h, gw: gw, gh: gh,
-                 coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: w - 11, yLo: 10, yHi: h - 11, noiseRMS: noise)
+        lum.withUnsafeBufferPointer { buf in
+            switch region {
+            case .presenter(let box):
+                let face = CGRect(x: box.minX - 0.5 * box.width, y: box.minY - box.height,
+                                  width: 2 * box.width, height: 2.15 * box.height)
+                let xLo = max(10, Int(floor(face.minX * CGFloat(w))))
+                let xHi = min(w - 11, Int(ceil(face.maxX * CGFloat(w))))
+                let yLo = max(10, Int(floor((1 - face.maxY) * CGFloat(h))))
+                let yHi = min(h - 11, Int(ceil((1 - face.minY) * CGFloat(h))))
+                guard xLo <= xHi, yLo <= yHi else { return }
+                scan(lum: buf, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h, gw: gw, gh: gh,
+                     coverage: coverage, presenter: true, face: face, xLo: xLo, xHi: xHi, yLo: yLo, yHi: yHi, noiseRMS: noise)
+            case .renderedRoom:
+                scan(lum: buf, rx0: 0, ry0: 0, rw: w, rh: h, fullW: w, fullH: h, gw: gw, gh: gh,
+                     coverage: coverage, presenter: false, face: nil, xLo: 10, xHi: w - 11, yLo: 10, yHi: h - 11, noiseRMS: noise)
+            }
         }
     }
 
-    private mutating func scan(lum: [Float], rx0: Int, ry0: Int, rw: Int, rh: Int, fullW w: Int, fullH h: Int,
+    private mutating func scan(lum L: UnsafeBufferPointer<Float>, rx0: Int, ry0: Int, rw: Int, rh: Int, fullW w: Int, fullH h: Int,
                                gw: Int = GW, gh: Int = GH,
                                coverage: [Float], presenter: Bool, face: CGRect?,
                                xLo: Int, xHi: Int, yLo: Int, yHi: Int, noiseRMS: Float = 0) {
@@ -331,56 +467,54 @@ struct LensEdges {
         let shoulderPad: Float = denoise ? min(10, 2.2 * (noiseRMS - 1.0)) : 0
         let variationPad: Float = denoise ? min(45, 6.0 * noiseRMS) : 0
         let gridW = gw > 0 ? gw : 64, gridH = gh > 0 ? gh : 36
-        lum.withUnsafeBufferPointer { L in
-            coverage.withUnsafeBufferPointer { cov in
-                for y in stride(from: startY, through: yHi, by: stridePixels) {
-                    let my = y * gridH / h
-                    guard my > 0, my + 1 < gridH else { continue }
-                    let rowCell = my * gridW
-                    let localRow = (y - ry0) * rw - rx0
-                    let ny = 1 - CGFloat(y) / CGFloat(h)
-                    if presenter, let face, ny < face.minY || ny >= face.maxY { continue }
-                    for x in stride(from: startX, through: xHi, by: stridePixels) {
-                        let mx = x * gridW / w
-                        guard mx > 0, mx + 1 < gridW else { continue }
-                        let cell = rowCell + mx
-                        let mid = cov[4 * cell], left = cov[4 * (cell - 1)], right = cov[4 * (cell + 1)]
-                        let up = cov[4 * (cell - gridW)], down = cov[4 * (cell + gridW)]
-                        let inside = min(mid, left, right, up, down) > 0.97
-                        guard inside == presenter else { continue }
-                        if !inside && max(mid, left, right, up, down) > 0.025 { continue }
-                        if inside, let face, !face.contains(CGPoint(x: CGFloat(x) / CGFloat(w), y: ny)) { continue }
-                        let i = localRow + x
-                        var step = 1
-                        for _ in 0..<2 {
-                            let perp = step == 1 ? rw : 1
-                            @inline(__always) func sample(_ k: Int) -> Float {
-                                let idx = i + k * step
-                                if !denoise { return L[idx] }
-                                return (L[idx - 2 * perp] + L[idx - perp] + L[idx] + L[idx + perp] + L[idx + 2 * perp]) * 0.2
-                            }
-                            let a = sample(-7), b = sample(-6), c = sample(-5)
-                            let d = sample(5), e = sample(6), f = sample(7)
-                            let contrast = abs((a + b + c - d - e - f) / 3)
-                            let shoulderLimit = max(Float(6), min(Float(12), 0.12 * contrast)) + shoulderPad
-                            if contrast >= 24, contrast < 150,
-                               max(a, b, c) - min(a, b, c) < shoulderLimit,
-                               max(d, e, f) - min(d, e, f) < shoulderLimit {
-                                var peak: Float = 0, variation: Float = 0
-                                var prev = sample(-7)
-                                for j in -6...7 {
-                                    let cur = sample(j)
-                                    let change = abs(cur - prev)
-                                    peak = max(peak, change); variation += change
-                                    prev = cur
-                                }
-                                if peak > 0, variation < max(1.45 * contrast, contrast + 12) + variationPad {
-                                    let band = contrast < 40 ? 0 : contrast < 65 ? 1 : contrast < 100 ? 2 : 3
-                                    widths[band].append(contrast / peak)
-                                }
-                            }
-                            step = rw
+        coverage.withUnsafeBufferPointer { cov in
+            for y in stride(from: startY, through: yHi, by: stridePixels) {
+                let my = y * gridH / h
+                guard my > 0, my + 1 < gridH else { continue }
+                let rowCell = my * gridW
+                let localRow = (y - ry0) * rw - rx0
+                let ny = 1 - CGFloat(y) / CGFloat(h)
+                if presenter, let face, ny < face.minY || ny >= face.maxY { continue }
+                for x in stride(from: startX, through: xHi, by: stridePixels) {
+                    let mx = x * gridW / w
+                    guard mx > 0, mx + 1 < gridW else { continue }
+                    let cell = rowCell + mx
+                    let mid = cov[4 * cell], left = cov[4 * (cell - 1)], right = cov[4 * (cell + 1)]
+                    let up = cov[4 * (cell - gridW)], down = cov[4 * (cell + gridW)]
+                    let inside = min(mid, left, right, up, down) > 0.97
+                    guard inside == presenter else { continue }
+                    if !inside && max(mid, left, right, up, down) > 0.025 { continue }
+                    if inside, let face, !face.contains(CGPoint(x: CGFloat(x) / CGFloat(w), y: ny)) { continue }
+                    let i = localRow + x
+                    var step = 1
+                    for _ in 0..<2 {
+                        let perp = step == 1 ? rw : 1
+                        @inline(__always) func sample(_ k: Int) -> Float {
+                            let idx = i + k * step
+                            if !denoise { return L[idx] }
+                            return (L[idx - 2 * perp] + L[idx - perp] + L[idx] + L[idx + perp] + L[idx + 2 * perp]) * 0.2
                         }
+                        let a = sample(-7), b = sample(-6), c = sample(-5)
+                        let d = sample(5), e = sample(6), f = sample(7)
+                        let contrast = abs((a + b + c - d - e - f) / 3)
+                        let shoulderLimit = max(Float(6), min(Float(12), 0.12 * contrast)) + shoulderPad
+                        if contrast >= 24, contrast < 150,
+                           max(a, b, c) - min(a, b, c) < shoulderLimit,
+                           max(d, e, f) - min(d, e, f) < shoulderLimit {
+                            var peak: Float = 0, variation: Float = 0
+                            var prev = sample(-7)
+                            for j in -6...7 {
+                                let cur = sample(j)
+                                let change = abs(cur - prev)
+                                peak = max(peak, change); variation += change
+                                prev = cur
+                            }
+                            if peak > 0, variation < max(1.45 * contrast, contrast + 12) + variationPad {
+                                let band = contrast < 40 ? 0 : contrast < 65 ? 1 : contrast < 100 ? 2 : 3
+                                widths[band].append(contrast / peak)
+                            }
+                        }
+                        step = rw
                     }
                 }
             }
