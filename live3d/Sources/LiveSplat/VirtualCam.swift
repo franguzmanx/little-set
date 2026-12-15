@@ -488,12 +488,27 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         return size.width == 1280 && size.height == 720 && readersActive(on: id) == false
     }
 
+    /// Polling interval and timer leeway for the CoreMediaIO device watchdog.
+    /// Fast (2 s) while unbound so first-time activation or extension replacement binds quickly;
+    /// relaxed (10 s) once bound because `kCMIOHardwarePropertyDevices` notifies on changes.
+    static func watchPollSchedule(bound: Bool) -> (intervalSeconds: Double, leewaySeconds: Double) {
+        bound ? (10.0, 2.0) : (2.0, 0.5)
+    }
+
     /// Device changes wake a hidden producer. An external client can start the source while our sink is stopped.
     func watchReaders(on work: DispatchQueue, changed: @escaping (Bool?) -> Void) {
         let system = CMIOObjectID(kCMIOObjectSystemObject)
         var devices = CMIOObjectPropertyAddress(mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal), mElement: 0)
         var readers = CMIOObjectPropertyAddress(mSelector: 0x72647273, mScope: devices.mScope, mElement: 0) // 'rdrs'
+        var watchTimerBound: Bool?
+        func updateWatchTimer(bound: Bool) {
+            guard watchTimerBound != bound, let timer = watchTimer else { return }
+            watchTimerBound = bound
+            let schedule = Self.watchPollSchedule(bound: bound)
+            let leewayMs = Int((schedule.leewaySeconds * 1000).rounded())
+            timer.schedule(deadline: .now() + schedule.intervalSeconds, repeating: schedule.intervalSeconds, leeway: .milliseconds(leewayMs))
+        }
         func publish(_ value: Bool?) {
             hasReaders = value
             if value == true {
@@ -520,6 +535,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         }
         @discardableResult
         func bind() -> Bool {
+            defer { updateWatchTimer(bound: readerDevice != nil) }
             if let id = readerDevice, let listener = readerListener {
                 CMIOObjectRemovePropertyListenerBlock(id, &readers, work, listener)
             }
@@ -545,10 +561,11 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             watchQueue = work
             rebindDevices = bind
         }
-        // Keep watching CoreMediaIO gently every 2s so first-time activation or an
-        // extension replacement taking >5s always binds automatically without an app restart.
+        // Keep watching CoreMediaIO every 2s while unbound (so activation or replacement
+        // binds quickly) and relax to 10s once bound (kCMIOHardwarePropertyDevices handles changes).
         let timer = DispatchSource.makeTimerSource(queue: work)
-        timer.schedule(deadline: .now() + 2, repeating: 2)
+        watchTimer = timer
+        updateWatchTimer(bound: false)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let liveID = self.ids(system, kCMIOHardwarePropertyDevices)?.first(where: { self.name($0) == Self.deviceName })
@@ -562,7 +579,6 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             }
         }
         timer.resume()
-        watchTimer = timer
         guard CMIOObjectAddPropertyListenerBlock(system, &devices, work, { _, _ in bind() }) == noErr else { publish(nil); return }
         bind()
     }
