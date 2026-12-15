@@ -561,14 +561,14 @@ func runClip() -> Never {
               let add = addKernel else { return nil }
         let whiteNames = Set(fixtures.compactMap { $0["plate"] as? String == "white" ? $0["name"] as? String : nil })
         let lights = st.sx.fixtures.filter { whiteNames.contains($0.name) }
-        guard let first = lights.first else { return nil }
-        let extent = st.bg[first.at].extent
+        guard lights.first != nil else { return nil }
+        let extent = st.plateExtent
         let black = CIImage(color: .black).cropped(to: extent)
         var reference = black
         // An equal share of every declared white pass illuminates the survey from all
         // available directions, including fixtures switched off in the default recipe.
         for light in lights {
-            guard let sum = add.apply(extent: extent, arguments: [reference, st.bg[light.at], 1.0 / Double(lights.count)]) else { return nil }
+            guard let sum = add.apply(extent: extent, arguments: [reference, st.bgPlate(at: light.at), 1.0 / Double(lights.count)]) else { return nil }
             reference = sum
         }
         // Only the background plates were surveyed. A prop in front hides that material.

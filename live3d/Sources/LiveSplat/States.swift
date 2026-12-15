@@ -686,7 +686,11 @@ extension Stage {
     func stateSum(_ big: CGRect, _ expo: CGFloat, front: Bool = false) -> CIImage? {
         guard sx.on, let k = front ? fgAcc3Kernel : acc3Kernel else { return nil }
         let blank = CIImage(color: front ? CIColor(red: 0, green: 0, blue: 0, alpha: 0) : CIColor(red: 0, green: 0, blue: 0)).cropped(to: big), zero = CIVector(x: 0, y: 0, z: 0)
-        let act: [(CIImage, Int)] = (0..<w.count).compactMap { i in w[i] > 0.001 ? (front ? sx.fg[i] : bg[i]).map { ($0, i) } : nil }
+        let act: [(CIImage, Int)] = (0..<w.count).compactMap { i in
+            guard w[i] > 0.001 else { return nil }
+            let image: CIImage? = front ? sx.fg[i] : bgPlate(at: i)
+            return image.map { ($0, i) }
+        }
         var sm = blank
         for j in stride(from: 0, to: act.count, by: 3) {
             var ims: [Any] = [], ws: [Any] = []
@@ -699,7 +703,7 @@ extension Stage {
         if !front, exteriorDaylight > 0, let day = sx.states["day"],
            let window = sx.fixtures.first(where: { $0.name == "window" }) {
             let missing = max(0, 1.10 * day.level[window.at] * exteriorDaylight - w[window.at])
-            sm = RoomRealism.window(sm, plate: bg[window.at], missing: missing * expo)
+            sm = RoomRealism.window(sm, plate: bgPlate(at: window.at), missing: missing * expo)
         }
         return sm
     }

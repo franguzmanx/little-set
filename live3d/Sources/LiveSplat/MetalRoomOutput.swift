@@ -96,7 +96,7 @@ final class MetalRoomOutput {
 
     let cameraSize: CGSize
 
-    init?(width: Int, height: Int, cameraSize: CGSize? = nil, queue sharedQueue: MTLCommandQueue? = nil) {
+    init?(width: Int, height: Int, cameraSize: CGSize? = nil, queue sharedQueue: MTLCommandQueue? = nil, library sharedLibrary: MTLLibrary? = nil) {
         let size = cameraSize ?? CGSize(width: width, height: height)
         let sensorWidth = Int(size.width), sensorHeight = Int(size.height)
         self.cameraSize = size
@@ -111,7 +111,7 @@ final class MetalRoomOutput {
         self.height = height
         queue = q
         do {
-            let library = try gpu.makeLibrary(source: MetalEdgeShader.source, options: nil)
+            let library = try sharedLibrary ?? gpu.makeLibrary(source: MetalEdgeShader.source, options: nil)
             cameraInput = MetalCameraInput.requested ? MetalCameraInput(library: library) : nil
             var result = [String: MTLComputePipelineState]()
             for name in ["clearCount", "gradeRoom", "mark", "neighbours", "seedNeighbours", "ridge", "sampleHairBackdrop", "support", "blurSeed", "edges", "placeSubject", "recordBackground"] {
@@ -229,6 +229,26 @@ final class MetalRoomOutput {
         viewCubeID = id
         viewCubeTex = tex
         return tex
+    }
+
+    func flushRoomSwitchCaches() {
+        cachedRoom = nil
+        cachedGradeKey = nil
+        CVMetalTextureCacheFlush(cache, 0)
+        context.clearCaches()
+    }
+
+    func releaseIdleResources() {
+        cachedRoom = nil
+        cachedGradeKey = nil
+        cachedAtlases = [nil, nil]
+        memory = nil
+        memoryOwner = nil
+        memoryGeneration = nil
+        hairHistoryValid = false
+        historyPool.flush()
+        CVMetalTextureCacheFlush(cache, 0)
+        context.clearCaches()
     }
 
     func submit(_ inFrame: BoundaryInputs, into pb: CVPixelBuffer,

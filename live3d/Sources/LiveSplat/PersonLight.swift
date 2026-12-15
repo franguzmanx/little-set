@@ -323,11 +323,11 @@ extension Stage {
     /// The room's lights added up, with the daylight ones in the measured colour. nil: no colour to apply, the old sum is used.
     func daySum(_ big: CGRect, _ expo: CGFloat) -> CIImage? {
         guard dayGain != nil, let s4 = sum4Kernel, let ak = addKernel, bg.count >= 4 else { return nil }
-        guard var sm = s4.apply(extent: big, arguments: [bg[0], bg[1], bg[2], bg[3], CIVector(x: w[0] * expo, y: w[1] * expo, z: 0, w: w[3] * expo)]) else { return nil }
-        for i in 4..<w.count where w[i] > 0.001 && isDaylight(i) { sm = ak.apply(extent: big, arguments: [sm, bg[i], w[i] * expo]) ?? sm }
+        guard var sm = s4.apply(extent: big, arguments: [bgPlate(at: 0), bgPlate(at: 1), bgPlate(at: 2), bgPlate(at: 3), CIVector(x: w[0] * expo, y: w[1] * expo, z: 0, w: w[3] * expo)]) else { return nil }
+        for i in 4..<w.count where w[i] > 0.001 && isDaylight(i) { sm = ak.apply(extent: big, arguments: [sm, bgPlate(at: i), w[i] * expo]) ?? sm }
         sm = dayTint(sm)
-        sm = ak.apply(extent: big, arguments: [sm, bg[2], w[2] * expo]) ?? sm
-        for i in 4..<w.count where w[i] > 0.001 && !isDaylight(i) { sm = ak.apply(extent: big, arguments: [sm, bg[i], w[i] * expo]) ?? sm }
+        sm = ak.apply(extent: big, arguments: [sm, bgPlate(at: 2), w[2] * expo]) ?? sm
+        for i in 4..<w.count where w[i] > 0.001 && !isDaylight(i) { sm = ak.apply(extent: big, arguments: [sm, bgPlate(at: i), w[i] * expo]) ?? sm }
         return sm
     }
     /// The same for what stands in front of the person (the four base lights; an extra light's foreground keeps its own colour).

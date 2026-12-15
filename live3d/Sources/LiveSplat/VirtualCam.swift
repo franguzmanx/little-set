@@ -721,8 +721,22 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         }
         return true
     }
+    /// Flush and release the VideoToolbox NV12 transfer session and pixel buffer pool when idle.
+    func releaseTransferBuffers() {
+        if let pool = nv12Pool {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+        }
+        nv12Pool = nil
+        nv12PoolSize = .zero
+        nv12Format = nil
+        if let transfer = nv12Transfer {
+            VTPixelTransferSessionInvalidate(transfer)
+        }
+        nv12Transfer = nil
+    }
     func stop() {
         if queue != nil { CMIODeviceStopStream(device, stream); queue = nil }
         tries = 0   // reconnect on the first frame for the next reader
+        releaseTransferBuffers()
     }
 }

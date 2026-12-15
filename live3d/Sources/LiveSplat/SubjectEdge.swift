@@ -31,6 +31,16 @@ final class SubjectEdge {
         }
     }
 
+    func releaseBuffers() {
+        historyRead = nil
+        nextObservation = nil
+        pendingObservation = nil
+        history = nil
+        heldBackground = nil
+        metalInputs = nil
+        pool.flush()
+    }
+
     private func consumeHistory() {
         guard let read = historyRead else { return }
         read.ready.wait()
@@ -559,6 +569,7 @@ final class SubjectEdge {
         let sizeChanged = historySize != ext.size
         if sizeChanged {
             historySize = ext.size
+            pool.flush()
             pool = BufPool(Int(ext.width), Int(ext.height))
         }
         if abs(pose.x-lastPose.x) > 0.1 || abs(pose.y-lastPose.y) > 0.1 || cameraToMatte != lastCameraToMatte || sizeChanged {

@@ -423,7 +423,13 @@ final class Stage {
     var replayProbe: ((String, CIImage) -> Void)?
     var onReplayMatte: ((CIImage, CIImage) -> Void)?
     static let names = RoomCatalog.names, keys = ["ventana", "principal", "lámpara", "ambiente"]
-    var bg: [CIImage] = [], fg: [CIImage] = []
+    var plateExtent: CGRect { plateStore.plateExtent }
+    var bg: [CIImage?] {
+        get { plateStore.slots }
+        set { plateStore.slots = newValue }
+    }
+    var fg: [CIImage] = []
+    private var plateStore: StagePlateStore
     var mean: [CGFloat] = []                       // how bright each light makes a person sitting there
     var col: [[CGFloat]] = []                      // and its colour on them (brightness 1)
     var room: [[CGFloat]] = []                     // the colour each light gives the room (average of the set image)
@@ -993,6 +999,7 @@ final class Stage {
         toneOpening = CameraToneOpening()
         resetCameraTone()
         sx.resetCamera()
+        subjectEdge.releaseBuffers()
         subjectEdge = SubjectEdge()
         shake.resetFollow()
     }
@@ -1005,6 +1012,7 @@ final class Stage {
         captureResponse = CaptureResponse()
         interruptOpenMeasurements(preserveFaceWindow: false)
         refitLens()
+        subjectEdge.releaseBuffers()
         subjectEdge = SubjectEdge()
         shake.resetFollow()
         lastCaptureTime = nil
@@ -1185,6 +1193,7 @@ final class Stage {
                 lastSharp = nil
                 nextLensTime = -.infinity
                 lens.discardSamples()
+                subjectEdge.releaseBuffers()
                 subjectEdge = SubjectEdge() // A camera-side crop moves previously observed wall pixels.
             }
         }
@@ -1247,45 +1256,61 @@ final class Stage {
         }
         let plateScales = RoomCatalog.plateScales(in: dirURL)
         let big = CGRect(origin: .zero, size: native.extent.size)
-        // Keep the decoded linear plates on IOSurfaces. Every light mix samples these same buffers.
+        plateStore = StagePlateStore(plateExtent: big)
+        // Temporary pool for materializing active plates during init; flushed immediately on exit.
         let platePool = BufPool(Int(big.width), Int(big.height))
+        defer { platePool.flush() }
+
+        func rawPlate(_ n: String) -> (image: CIImage, source: StagePlateStore.Source)? {
+            guard let url = RoomCatalog.plateURL(named: n, in: dirURL) else { return nil }
+            let canonical = url.standardizedFileURL
+            let gain = canonical.pathExtension.lowercased() == "heic" ? (plateScales[n] ?? 1.0) : 1.0
+            guard let im = StagePlateStore.loadRaw(url: canonical, gain: gain) else { return nil }
+            return (im, StagePlateStore.Source(url: canonical, gain: gain))
+        }
         func load(_ n: String) -> CIImage? {
             autoreleasepool {
-                guard let url = RoomCatalog.plateURL(named: n, in: dirURL),
-                      var im = CIImage(contentsOf: url) else { return nil }
-                if url.pathExtension.lowercased() == "heic", let gain = plateScales[n], gain > 1.0 {
-                    let g = CGFloat(gain)
-                    im = im.applyingFilter("CIColorMatrix", parameters: [
-                        "inputRVector": CIVector(x: g, y: 0, z: 0, w: 0),
-                        "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
-                        "inputBVector": CIVector(x: 0, y: 0, z: g, w: 0),
-                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                    ])
-                }
-                let s = im.transformed(by: CGAffineTransform(scaleX: big.width / im.extent.width, y: big.height / im.extent.height))
+                guard let raw = rawPlate(n) else { return nil }
+                let s = raw.image.transformed(by: CGAffineTransform(scaleX: big.width / raw.image.extent.width, y: big.height / raw.image.extent.height))
                 return platePool.keep(s, big, space)
             }
         }
+        func loadNativeAverage(_ n: String) -> [Float]? {
+            autoreleasepool {
+                guard let raw = rawPlate(n) else { return nil }
+                return average(raw.image)
+            }
+        }
+
+        var baseFgHasAlpha = false
         for n in Stage.names {
-            guard let b = load("bg_" + n), let f = load("fg_" + n), let p = load("person_" + n) else { logLine("stage: missing passes for \(n)"); return nil }
-            bg.append(b); fg.append(f)
-            let px = average(p)
+            guard let rawBg = rawPlate("bg_" + n),
+                  let fa = loadNativeAverage("fg_" + n),
+                  let px = loadNativeAverage("person_" + n) else {
+                logLine("stage: missing passes for \(n)"); return nil
+            }
+            if fa[3] >= 1e-4 { baseFgHasAlpha = true }
+            plateStore.append(source: rawBg.source)
             let l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
             mean.append(l / CGFloat(max(px[3], 1e-4)))
             col.append(l > 1e-6 ? [CGFloat(px[0]) / l, CGFloat(px[1]) / l, CGFloat(px[2]) / l] : [1, 1, 1])
-            let rp = average(b); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
+            let rp = average(rawBg.image); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
         }
         mean0 = zip(base, mean).map { $0 * $1 }.reduce(0, +)
-        fgEmpty = fg.allSatisfy { average($0)[3] < 1e-4 }
-        if fgEmpty { fg = [] }
+        fgEmpty = !baseFgHasAlpha
+        if !fgEmpty {
+            fg = Stage.names.compactMap { load("fg_" + $0) }
+        }
         if let suns = json?["suns"] as? [[String: Any]] {
             for (i, sn) in suns.enumerated() {
-                guard let b = load("bg_sun\(i)"), let p = load("person_sun\(i)"), let h = sn["hour"] as? Double, let d = sn["dir"] as? [Double], d.count == 2 else { break }
-                bg.append(b); sunFree.append(load("bg_sun\(i)n"))
-                let px = average(p), l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
+                guard let rawBg = rawPlate("bg_sun\(i)"),
+                      let px = loadNativeAverage("person_sun\(i)"),
+                      let h = sn["hour"] as? Double, let d = sn["dir"] as? [Double], d.count == 2 else { break }
+                plateStore.append(source: rawBg.source); sunFree.append(load("bg_sun\(i)n"))
+                let l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
                 mean.append(l / CGFloat(max(px[3], 1e-4)))
                 col.append(l > 1e-6 ? [CGFloat(px[0]) / l, CGFloat(px[1]) / l, CGFloat(px[2]) / l] : [1, 1, 1])
-                let rp = average(b); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
+                let rp = average(rawBg.image); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
                 sunHours.append(CGFloat(h)); w.append(0); target.append(0); sunDirs.append(CGPoint(x: d[0], y: d[1])); lightNames.append("sun\(i)")
                 depth.append(CGFloat(sn["depth"] as? Double ?? 0))
             }
@@ -1293,18 +1318,20 @@ final class Stage {
         x0 = bg.count
         for o in (json?["lights"] as? [[String: Any]]) ?? [] {
             guard let nm = o["name"] as? String, !nm.isEmpty, !lightNames.contains(nm) else { logLine("stage: extra light without a name of its own, left out (\(o["name"] ?? "?"))"); continue }
-            guard let b = load("bg_" + nm), let p = load("person_" + nm) else { logLine("stage: extra light \(nm) left out, bg_\(nm).exr or person_\(nm).exr is missing"); continue }
-            let px = average(p), l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
+            guard let rawBg = rawPlate("bg_" + nm), let px = loadNativeAverage("person_" + nm) else { logLine("stage: extra light \(nm) left out, bg_\(nm).exr or person_\(nm).exr is missing"); continue }
+            let l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
             mean.append(l / CGFloat(max(px[3], 1e-4)))
             col.append(l > 1e-6 ? [CGFloat(px[0]) / l, CGFloat(px[1]) / l, CGFloat(px[2]) / l] : [1, 1, 1])
-            let rp = average(b); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
+            let rp = average(rawBg.image); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
             let d = (o["dir"] as? [Double]).flatMap { $0.count == 2 ? CGPoint(x: $0[0], y: $0[1]) : nil } ?? .zero, lv = CGFloat(o["base"] as? Double ?? 0)
             extras.append(ExtraLight(name: nm, at: bg.count, base: lv, with: (o["role"] as? String).flatMap { Stage.names.firstIndex(of: $0) }, dir: d, depth: CGFloat(o["depth"] as? Double ?? 0), spec: o))
-            bg.append(b); fgMore.append(load("fg_" + nm)); w.append(lv); target.append(lv); lightNames.append(nm); depth.append(extras.last!.depth)
+            plateStore.append(source: rawBg.source)
+            let extraFg: CIImage? = (loadNativeAverage("fg_" + nm).map { $0[3] >= 1e-4 } ?? false) ? load("fg_" + nm) : nil
+            fgMore.append(extraFg); w.append(lv); target.append(lv); lightNames.append(nm); depth.append(extras.last!.depth)
             mean0 += lv * mean.last!
         }
         // no foreground at all (nothing stands in front of the person in any light): that part of the mix is skipped
-        if fgEmpty { fgEmpty = fgMore.allSatisfy { $0 == nil || average($0!)[3] < 1e-4 }; if !fgEmpty { fg = (0..<4).compactMap { load("fg_" + Stage.names[$0]) } } }
+        if fgEmpty { fgEmpty = fgMore.allSatisfy { $0 == nil }; if !fgEmpty { fg = (0..<4).compactMap { load("fg_" + Stage.names[$0]) } } }
         // Fixtures (States.swift): every fixture is a pass with a level and a kelvin. Those the lists above already hold (the four, the suns)
         // keep their place; the others come after the extra lights. SET_STATES=0: none of this, the set as before.
         if let fxs = json?["fixtures"] as? [[String: Any]], ProcessInfo.processInfo.environment["SET_STATES"] != "0" {
@@ -1327,9 +1354,9 @@ final class Stage {
                 }
                 var at = lightNames.firstIndex(of: nm)
                 if at == nil {
-                    guard let b = load(file(f["pass"], "bg_" + nm)) else { logLine("stage: fixture \(nm) left out, its pass is missing"); continue }
-                    if let p = (f["person"] as? String).flatMap({ load(file($0, "")) }) {
-                        let px = average(p), l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
+                    guard let rawBg = rawPlate(file(f["pass"], "bg_" + nm)) else { logLine("stage: fixture \(nm) left out, its pass is missing"); continue }
+                    if let px = (f["person"] as? String).flatMap({ loadNativeAverage(file($0, "")) }) {
+                        let l = CGFloat(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
                         mean.append(l / CGFloat(max(px[3], 1e-4))); col.append(l > 1e-6 ? [CGFloat(px[0]) / l, CGFloat(px[1]) / l, CGFloat(px[2]) / l] : [1, 1, 1])
                     } else {
                         if let declared = (f["person"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !declared.isEmpty {
@@ -1337,12 +1364,16 @@ final class Stage {
                         }
                         mean.append(0); col.append([1, 1, 1]); sx.noPerson.insert(nm)
                     }          // it lights nothing at the seat (the view through the window)
-                    let rp = average(b); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
-                    at = bg.count; bg.append(b); w.append(0); target.append(0); lightNames.append(nm)
+                    let rp = average(rawBg.image); room.append([CGFloat(rp[0]), CGFloat(rp[1]), CGFloat(rp[2])])
+                    at = bg.count; plateStore.append(source: rawBg.source); w.append(0); target.append(0); lightNames.append(nm)
                     sx.moreDirs.append(source?.direction ?? .zero)
                 }
                 guard let i = at else { continue }
-                if let fgi = i < 4 && fg.count == 4 ? fg[i] : load("fg_" + nm), average(fgi)[3] >= 1e-4 { sx.fg[i] = fgi }
+                if i < 4 && fg.count == 4 {
+                    if average(fg[i])[3] >= 1e-4 { sx.fg[i] = fg[i] }
+                } else if let fa = loadNativeAverage("fg_" + nm), fa[3] >= 1e-4, let fgi = load("fg_" + nm) {
+                    sx.fg[i] = fgi
+                }
                 let sun = nm.hasPrefix("sun") || source?.kind == "sun"
                 if sun { if i >= 4, i < x0, let fr = sunFree[i - 4] { sx.free[i] = fr } else if let fr = load(file(f["pass"], "bg_" + nm) + "n") { sx.free[i] = fr } }
                 let lv = CGFloat(f["level"] as? Double ?? 1), k = f["kelvin"] as? Double ?? PersonLight.neutralK, lit = f["on"] as? Bool ?? true
@@ -1377,13 +1408,75 @@ final class Stage {
         // Legacy rooms store the window in the first pass. Resolve once so a
         // recipe change cannot flip the stage in the middle of a call.
         authoredKeyX = sx.authoredDayKey(mean: mean) ?? Double(dirs[0].x)
+        // Materialize only currently active background plates (deduplicated by file URL + gain).
+        // Inactive plates stay unallocated until needed on demand by bgPlate(at:).
+        for i in bg.indices where w[i] > 0.001 {
+            _ = plateStore.materialize(at: i, space: space, pool: platePool, context: ciContext)
+        }
         if sx.driven {
-            surfaceMeter = RoomSurfaceMeter(directory: URL(fileURLWithPath: dir), geometry: geometry,
-                cameraHeight: metadata["cam_z"] as? Double, fixtures: sx.fixtures, cameraOnly: sx.noPerson, plates: bg)
+            // Meter inactive fixtures through a single reused scratch IOSurface, flushed on exit.
+            var meterScratchPool: BufPool?
+            defer { meterScratchPool?.flush() }
+            surfaceMeter = RoomSurfaceMeter(
+                directory: URL(fileURLWithPath: dir),
+                geometry: geometry,
+                cameraHeight: metadata["cam_z"] as? Double,
+                fixtures: sx.fixtures,
+                cameraOnly: sx.noPerson,
+                plateSize: big.size,
+                context: ciContext,
+                plate: { index in
+                    self.plateStore.meterPlate(at: index, space: space, scratchPool: {
+                        if let existing = meterScratchPool { return existing }
+                        let created = BufPool(Int(big.width), Int(big.height))
+                        meterScratchPool = created
+                        return created
+                    }, context: ciContext)
+                }
+            )
         }
         logLine("stage: leaf shadows \(sunFree.filter { $0 != nil }.count) · \(sunHours.count) suns, plant \(plant != nil), foreground \(fgEmpty ? "empty" : "yes")")
         if !extras.isEmpty { logLine("stage: \(extras.count) extra lights: " + extras.map { String(format: "%@ (%@, level %.2f)", $0.name, $0.with.map { "with " + Stage.names[$0] } ?? "fill", $0.base) }.joined(separator: ", ")) }
         logLine("stage loaded: person brightness per light \(mean.map { String(format: "%.3f", $0) }) · light sides \(dirs.map { String(format: "%.2f", $0.x) })")
+    }
+
+    /// Return the linear IOSurface plate for `index`, lazily decoding and deduplicating by source URL.
+    func bgPlate(at index: Int) -> CIImage {
+        plateStore.plate(at: index, space: lin, context: ciContext)
+    }
+
+    /// Unique materialized background IOSurface plates currently held by this stage.
+    var residentBackgroundPlateCount: Int {
+        plateStore.residentUniqueCount
+    }
+
+    /// Flush excess IOSurfaces from held-room pools without evicting resident images.
+    func flushHoldPools() {
+        for pool in holdPools.values { pool.flush() }
+    }
+
+    /// Release re-materializable GPU surfaces (plates, held renders, pools, edge history) while keeping calibrated room state.
+    func releaseIdleMemory() {
+        plateStore.releaseIdlePlates()
+        heldKey = ""
+        heldB = nil
+        heldGlow = nil
+        heldPlant = nil
+        heldSunFree = nil
+        heldShade = nil
+        heldOver = nil
+        heldGradedB = nil
+        heldGradedKey = nil
+        lastSharp = nil
+        tonePlate = nil
+        referenceGlare = nil
+        relief = nil
+        normals = nil
+        recentPeople = nil
+        taps.removeAll()
+        for pool in holdPools.values { pool.flush() }
+        holdPools.removeAll()
+        subjectEdge.releaseBuffers()
     }
 
     /// Keep a finished image on the GPU in a pooled half-float IOSurface.
@@ -1810,7 +1903,7 @@ final class Stage {
     }
 
     private func sharpRoom(exposure expo: CGFloat) -> (image: CIImage, cacheable: Bool) {
-        let big = bg[0].extent, n = w.count
+        let big = plateExtent, n = w.count
         let sensorPose = roomSensorTransform
         let roomTransform = sensorPose.concatenating(zoom.transform(width: W))
         let rwb = sx.on ? [1, 1, 1] : wb
@@ -1822,8 +1915,8 @@ final class Stage {
         else {
             keep = live == nil                    // the splat could not draw this frame: the plates show for it (counted in the status line), and it is tried again
             if let d = stateSum(big, expo) ?? daySum(big, expo) { sm = d } else {          // DAY_KELVIN: the daylight passes in the picture's white, the lamp in its own
-            sm = sum4Kernel!.apply(extent: big, arguments: [bg[0], bg[1], bg[2], bg[3], wv])!
-            for i in 4..<n where w[i] > 0.001 { sm = addKernel!.apply(extent: big, arguments: [sm, bg[i], w[i] * expo])! }
+            sm = sum4Kernel!.apply(extent: big, arguments: [bgPlate(at: 0), bgPlate(at: 1), bgPlate(at: 2), bgPlate(at: 3), wv])!
+            for i in 4..<n where w[i] > 0.001 { sm = addKernel!.apply(extent: big, arguments: [sm, bgPlate(at: i), w[i] * expo])! }
             }
         }
         sm = sm.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: rwb[0], y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: rwb[1], z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: rwb[2], w: 0)])
@@ -1916,7 +2009,7 @@ final class Stage {
             seatY = light.seat
             roomBalance = light.balance
         }
-        let big = bg[0].extent
+        let big = plateExtent
         let sensorPose = roomSensorTransform
         let crop = zoom.transform(width: W)
         let roomTransform = sensorPose.concatenating(crop)
@@ -1975,7 +2068,7 @@ final class Stage {
             let up = sunsUp()
             if sway, !up.isEmpty, up.allSatisfy({ leafless($0) != nil }), let rk = shadeRatioKernel {
                 var a = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: big), f = a
-                for i in up { a = addKernel!.apply(extent: big, arguments: [a, bg[i], w[i] * expo])!; f = addKernel!.apply(extent: big, arguments: [f, leafless(i)!, w[i] * expo])! }
+                for i in up { a = addKernel!.apply(extent: big, arguments: [a, bgPlate(at: i), w[i] * expo])!; f = addKernel!.apply(extent: big, arguments: [f, leafless(i)!, w[i] * expo])! }
                 func seen(_ im: CIImage) -> CIImage { view(im, sensor: roomTransform).cropped(to: setExt).clampedToExtent().applyingGaussianBlur(sigma: appliedBlur).cropped(to: setExt) }
                 // the sun without leaf shadows in the sun's own colour (one sun is up at a time; during a change the brighter one gives the colour)
                 SF = seen(sx.on ? scaled(f, sx.room[up.max { w[$0] < w[$1] }!]) : scaled(dayTint(f), wb))
@@ -2768,7 +2861,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         calN = 0
         calibrating = true
     }
-    private let frameSequence = VNSequenceRequestHandler()
+    private var frameSequence = VNSequenceRequestHandler()
     private var fineSeg = Engine.visionRequest(.accurate)
     private var nextQualityCheck = -Double.infinity
     private var matteLabel = "Apple accurate" // presentation queue
@@ -2797,7 +2890,18 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var lastMatteBuffer: CVPixelBuffer?, lastSmallBuffer: CVPixelBuffer?, lastMatteBottomUp = false
     let mattePool = BufPool(Int(W), Int(H)), smallPool = BufPool(Int(W / 2), Int(H / 2))
     let matteR16Pool = BufPool(Int(W), Int(H), kCVPixelFormatType_OneComponent16Half)
-    private lazy var metalMatte = MetalMatteHistory()
+    private var metalMatteStorage: MetalMatteHistory?
+    private var metalMatteInitialized = false
+    private var metalMatte: MetalMatteHistory? {
+        if !metalMatteInitialized {
+            metalMatteInitialized = true
+            metalMatteStorage = MetalMatteHistory()
+        }
+        return metalMatteStorage
+    }
+    private var loadedMetalMatte: MetalMatteHistory? {
+        metalMatteInitialized ? metalMatteStorage : nil
+    }
     let tracker = HeadTracker()
     /// The matte, held steady against the frame before (see steadyKernel). Keeps its result and a half-size copy of the frame for next time.
     func steadyMatte(_ m: CIImage, _ frame: CIImage, cameraPB: CVPixelBuffer? = nil, maskPB: CVPixelBuffer? = nil, rescuePB: CVPixelBuffer? = nil, rescueVersion: UInt64 = 0, rescueNeedsWarp: Bool = false, wait: Bool = true) -> CIImage {
@@ -2911,6 +3015,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// Measure the presenter and lens softness. Room geometry is configured when the camera opens.
     private final class FaceReading {
         private static let context = CIContext(options: [.workingColorSpace: linearSpace, .cacheIntermediates: false])
+        static func clearCaches() { context.clearCaches() }
         var faces: [VNFaceObservation] = []
         var humans: [VNHumanObservation] = []
         var faceY = Double.nan
@@ -3123,7 +3228,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         if MetalRoomOutput.requested, let inputs = stage?.takeBoundaryInputs(), !metalFailed, let metalOutput {
             let generation = renderGeneration
-            let pendingMatteCB = metalMatte?.takePendingCommandBuffer()
+            let pendingMatteCB = loadedMetalMatte?.takePendingCommandBuffer()
             let timing: ((Double) -> Void)? = onReplayGPU.map { record in
                 { ms in self.queue.async { if ms > 0 { record(ms) } } }
             }
@@ -3242,6 +3347,105 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var previewVisible = true
     private var trackingDemand = false
     var virtualReaders: Bool?
+    let idleReclaim = IdleReclaimCoordinator()
+    var hasMetalOutput: Bool { metalOutput != nil }
+
+    private var isCaptureNeeded: Bool {
+        let callReads = virtualReaders != false && vcam.unlocked
+        return previewVisible || callReads || clipTap != nil
+    }
+
+    private func cancelIdleReclaim() {
+        idleReclaim.cancel()
+    }
+
+    /// Flush GPU texture caches and Core Image caches on room switch to prevent cross-room bloat.
+    func flushRoomSwitchCaches() {
+        metalOutput?.flushRoomSwitchCaches()
+        loadedMetalMatte?.flushCaches()
+        ciContext.clearCaches()
+        FaceReading.clearCaches()
+    }
+
+    private func flushTransientCachesAfterStop(generation: UInt64) {
+        awaitingOutput.notify(queue: queue) { [weak self] in
+            guard let self, self.idleReclaim.isCurrent(generation), !self.session.isRunning else { return }
+            if let p = self.pool { CVPixelBufferPoolFlush(p, .excessBuffers) }
+            self.mattePool.flush()
+            self.smallPool.flush()
+            self.matteR16Pool.flush()
+            self.stage?.flushHoldPools()
+            self.loadedMetalMatte?.flushCaches()
+            self.metalOutput?.flushRoomSwitchCaches()
+            self.foregroundRescue.flushPools()
+            self.playout.queue.async { [weak self] in
+                guard let self, self.idleReclaim.isCurrent(generation) else { return }
+                self.vcam.releaseTransferBuffers()
+            }
+            ciContext.clearCaches()
+            FaceReading.clearCaches()
+        }
+    }
+
+    private func scheduleIdleReclaim() {
+        idleReclaim.schedule(
+            on: queue,
+            immediateFlush: { [weak self] generation in
+                self?.flushTransientCachesAfterStop(generation: generation)
+            },
+            delayedReclaim: { [weak self] generation in
+                guard let self, !self.session.isRunning, !self.isCaptureNeeded else { return }
+                self.reclaimIdleMemory(generation: generation)
+            }
+        )
+    }
+
+    /// Reclaim GPU textures, IOSurface pools, room plates, CoreML depth model, and Vision buffers while idle.
+    /// Every resource rebuilds transparently on the first resumed frame with identical output.
+    func reclaimIdleMemory(generation: UInt64? = nil, completion: (() -> Void)? = nil) {
+        let gen = generation ?? idleReclaim.advanceGeneration()
+        awaitingOutput.notify(queue: queue) { [weak self] in
+            guard let self else { completion?(); return }
+            if generation != nil {
+                guard self.idleReclaim.isCurrent(gen), !self.session.isRunning, !self.isCaptureNeeded else {
+                    completion?()
+                    return
+                }
+            }
+            self.metalOutput?.releaseIdleResources()
+            self.metalOutput = nil
+            self.loadedMetalMatte?.releaseTransientResources()
+            if let p = self.pool {
+                CVPixelBufferPoolFlush(p, .excessBuffers)
+                self.pool = nil
+            }
+            self.mattePool.flush()
+            self.smallPool.flush()
+            self.matteR16Pool.flush()
+            self.stage?.releaseIdleMemory()
+            self.foregroundRescue.releaseIdleMemory()
+            self.playout.queue.async { [weak self] in
+                guard let self, self.idleReclaim.isCurrent(gen) else { return }
+                self.vcam.releaseTransferBuffers()
+            }
+            self.cameraInbox.performWhenInactive { [weak self] in
+                guard let self, self.idleReclaim.isCurrent(gen) else { return }
+                self.releaseCropPool()
+                let quality = self.fineSeg.qualityLevel
+                self.frameSequence = VNSequenceRequestHandler()
+                self.fineSeg = Engine.visionRequest(quality)
+                self.matteGeneration = nil
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.idleReclaim.isCurrent(gen) else { return }
+                self.previewRenderer?.flush(removingDisplayedImage: true, completionHandler: nil)
+            }
+            ciContext.clearCaches()
+            FaceReading.clearCaches()
+            logLine("idle memory: reclaimed GPU, plate, pool, depth, and Vision caches")
+            completion?()
+        }
+    }
 
     // All changes to session state happen on the frames queue.
     func updateCaptureDemand() {
@@ -3252,15 +3456,19 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         playout.consumers(preview: previewVisible, reader: callReads)
         let needed = previewVisible || callReads || clipTap != nil
         tiltSensor.setActive(needed && camOnLid && useSensors)
-        if needed && !session.isRunning {
-            cameraInbox.setActive(true)
-            logLine("capture demand: starting, preview \(previewVisible), virtual readers \(String(describing:virtualReaders)), call camera \(vcam.unlocked ? "unlocked" : "locked"), recording \(clipTap != nil)")
-            session.startRunning()
-        }
-        if !needed && session.isRunning {
+        if needed {
+            cancelIdleReclaim()
+            if !session.isRunning {
+                cameraInbox.setActive(true)
+                if !UIShot.active { foregroundRescue.warmUpAsync() }
+                logLine("capture demand: starting, preview \(previewVisible), virtual readers \(String(describing:virtualReaders)), call camera \(vcam.unlocked ? "unlocked" : "locked"), recording \(clipTap != nil)")
+                session.startRunning()
+            }
+        } else if session.isRunning {
             logLine("capture demand: stopping, preview hidden, no call reading an unlocked camera, no recording")
             cameraInbox.setActive(false)
             session.stopRunning(); pauseFrameHistory()
+            scheduleIdleReclaim()
         }
     }
     func start() {
@@ -3419,7 +3627,17 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         clipTap?.add(original,device:device)
     }
 
-    private lazy var cropPool = BufPool(Int(W),Int(H),kCVPixelFormatType_32BGRA)
+    private var cropPoolStorage: BufPool?
+    private func activeCropPool() -> BufPool {
+        if let existing = cropPoolStorage { return existing }
+        let created = BufPool(Int(W), Int(H), kCVPixelFormatType_32BGRA)
+        cropPoolStorage = created
+        return created
+    }
+    private func releaseCropPool() {
+        cropPoolStorage?.flush()
+        cropPoolStorage = nil
+    }
     /// A file can feed every image synchronously, with backpressure at the decoder.
     func ingest(_ original: CMSampleBuffer) {
         let arrival = frameMeter.map { _ in CACurrentMediaTime() }
@@ -3436,7 +3654,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         var queued = false
         defer { if !queued { finishPendingFrame() } }
         let startNormalize=frameMeter?.threadSystemTime()
-        guard captureStage != nil || !plates.isEmpty, let sampleBuffer = CaptureLens.normalized(original, pool:cropPool),
+        guard captureStage != nil || !plates.isEmpty, let sampleBuffer = CaptureLens.normalized(original, pool:activeCropPool()),
               let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         frameMeter?.finish("capture normalize",since:startNormalize)
         let tIn = CACurrentMediaTime()
@@ -3557,7 +3775,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lastSmallBuffer = nil
         presenter = PresenterMatte()
         foregroundRescue.reset()
-        metalMatte?.resetRescueHistory()
+        loadedMetalMatte?.resetRescueHistory()
         stage?.shake.clearDeferred()
         stage?.pauseCaptureReadings()
     }
@@ -3574,7 +3792,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lastSmallBuffer = nil
         presenter = PresenterMatte()
         foregroundRescue.reset()
-        metalMatte?.resetRescueHistory()
+        loadedMetalMatte?.resetRescueHistory()
         stage?.shake.clearDeferred()
         stage?.lastCaptureTime = nil
         stage?.discardCaptureReadings()
@@ -3592,7 +3810,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         pendingLock.unlock()
     }
     private func process(_ sampleBuffer: CMSampleBuffer, nativeCamera: CVPixelBuffer?, framing:CameraFraming, exposure:CameraExposure, photometry:CapturePhotometry, fine: CVPixelBuffer?, faceReading:FaceReading?, depthTask: ForegroundRescue.DepthTask? = nil) {
-        defer { metalMatte?.flushPending() }
+        defer { loadedMetalMatte?.flushPending() }
         let startFrame=frameMeter?.threadSystemTime()
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
@@ -3702,7 +3920,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                                rescueVersion: rescueVersion, rescueNeedsWarp: rescueNeedsWarp, wait: waitForMatte)
         } else {
             lastMatte = nil; lastMatteBuffer = nil; lastSmallBuffer = nil
-            metalMatte?.resetRescueHistory()
+            loadedMetalMatte?.resetRescueHistory()
             if let rescuePB {
                 let rImg = CIImage(cvPixelBuffer: rescuePB, options: [.colorSpace: NSNull()])
                 let rScaled = rImg.transformed(by: CGAffineTransform(scaleX: frame.extent.width / rImg.extent.width, y: frame.extent.height / rImg.extent.height))
@@ -3815,15 +4033,15 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             }
             st.shake.lidMoving = useSensors && camOnLid && lidMoving > 0
             st.shake.follow = useSensors && camOnLid && lidHeld > 0 && st.moves
-            let matteCB = lastMatteBottomUp ? metalMatte?.lastCommandBuffer : nil
+            let matteCB = lastMatteBottomUp ? loadedMetalMatte?.lastCommandBuffer : nil
             st.updateFramedMotion(frame: frame, mask: mask, tag: Int(sampleBuffer.presentationTimeStamp.value), baseHalf: baseLensHalf,
                                   smallBuffer: lastSmallBuffer, matteBuffer: lastMatteBuffer, flipped: lastMatteBottomUp,
                                   matteCommandBuffer: matteCB)
             if MetalRoomOutput.requested, !metalFailed {
                 let cameraSize = nativeCamera.map { CGSize(width:CVPixelBufferGetWidth($0), height:CVPixelBufferGetHeight($0)) } ?? frame.extent.size
                 if metalOutput?.cameraSize != cameraSize {
-                    let sharedQueue = MetalMatteHistory.requested ? metalMatte?.queue : nil
-                    metalOutput = MetalRoomOutput(width:Int(W), height:Int(H), cameraSize:cameraSize, queue:sharedQueue)
+                    let sharedMatte = MetalMatteHistory.requested ? metalMatte : nil
+                    metalOutput = MetalRoomOutput(width:Int(W), height:Int(H), cameraSize:cameraSize, queue:sharedMatte?.queue, library:sharedMatte?.library)
                     metalFailed = metalOutput == nil
                     if metalFailed {
                         usage.recordError(code: "metal_room_failed", detail: "cameraSize=\(Int(cameraSize.width))x\(Int(cameraSize.height))", camera: selectedCamera?.localizedName)

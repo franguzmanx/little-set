@@ -76,7 +76,15 @@ struct RoomSurfaceMeter {
 
     init(directory: URL, geometry: RoomGeometry, cameraHeight: Double?,
          fixtures: [StateMix.Fixture], cameraOnly: Set<String>, plates: [CIImage]) {
-        let size = plates[0].extent.size
+        self.init(directory: directory, geometry: geometry, cameraHeight: cameraHeight,
+                  fixtures: fixtures, cameraOnly: cameraOnly,
+                  plateSize: plates[0].extent.size, plate: { plates[$0] })
+    }
+
+    init(directory: URL, geometry: RoomGeometry, cameraHeight: Double?,
+         fixtures: [StateMix.Fixture], cameraOnly: Set<String>,
+         plateSize: CGSize, context: CIContext? = nil, plate: (Int) -> CIImage) {
+        let size = plateSize
         // One meter cell per eight authored pixels; keep only the selected
         // cells after loading. Sample cell centers to avoid mixing materials.
         let cols = max(1, Int(ceil(size.width / 8))), rows = max(1, Int(ceil(size.height / 8)))
@@ -84,13 +92,17 @@ struct RoomSurfaceMeter {
         let transform = CGAffineTransform(scaleX: bounds.width / size.width, y: bounds.height / size.height)
         let cells = Self.materialCells(directory: directory, geometry: geometry, cameraHeight: cameraHeight,
                                        cols: cols, rows: rows)
+        let renderContext = context ?? ciContext
+        let colorSpace = CGColorSpace(name: CGColorSpace.linearSRGB)!
         let passes = fixtures.map { fixture in
-            let image = plates[fixture.at].samplingNearest().transformed(by: transform)
-            var pixels = [SIMD4<Float>](repeating: .zero, count: cols * rows)
-            ciContext.render(image, toBitmap: &pixels, rowBytes: cols * 16, bounds: bounds,
-                             format: .RGBAf, colorSpace: linearSpace)
-            return Pass(index: fixture.at, samples: pixels.map { SIMD3($0.x, $0.y, $0.z) },
-                        cameraOnly: cameraOnly.contains(fixture.name))
+            autoreleasepool {
+                let image = plate(fixture.at).samplingNearest().transformed(by: transform)
+                var pixels = [SIMD4<Float>](repeating: .zero, count: cols * rows)
+                renderContext.render(image, toBitmap: &pixels, rowBytes: cols * 16, bounds: bounds,
+                                     format: .RGBAf, colorSpace: colorSpace)
+                return Pass(index: fixture.at, samples: pixels.map { SIMD3($0.x, $0.y, $0.z) },
+                            cameraOnly: cameraOnly.contains(fixture.name))
+            }
         }
         self.init(passes: passes, materialCells: cells.all, wallCells: cells.wall)
     }

@@ -374,7 +374,7 @@ func runStageTest() -> Never {
         st.finish = false
         st.sway = false
         // A bright marker on black isolates the projected room from the camera and matte.
-        let plate = st.bg[0].extent
+        let plate = st.plateExtent
         let patch = CIImage(color: .white).cropped(to: plate.insetBy(dx: plate.width * 0.46, dy: plate.height * 0.46))
         let wall = CIImage(color: .black).cropped(to: plate)
         st.bg = Array(repeating: wall, count: st.bg.count)

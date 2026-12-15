@@ -9,6 +9,7 @@ final class MetalMatteHistory {
         ? true : UserDefaults.standard.bool(forKey: "MetalMatteHistory")
     let device: MTLDevice
     let queue: MTLCommandQueue
+    let library: MTLLibrary?
     private let cache: CVMetalTextureCache
     private lazy var context = CIContext(mtlCommandQueue: queue, options: [.workingColorSpace: linearSpace])
     private let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
@@ -34,6 +35,7 @@ final class MetalMatteHistory {
         queue = q
         cache = cvCache
         let lib = sharedLibrary ?? (try? dev.makeLibrary(source: MetalEdgeShader.source, options: nil))
+        library = lib
         if let lib,
            let fDown = lib.makeFunction(name: "guideDown"),
            let fBlur = lib.makeFunction(name: "guideBlur"),
@@ -109,6 +111,25 @@ final class MetalMatteHistory {
     func resetRescueHistory() {
         hasWarpedRescue = false
         lastRescueVersion = 0
+    }
+
+    func flushCaches() {
+        CVMetalTextureCacheFlush(cache, 0)
+        context.clearCaches()
+    }
+
+    func releaseTransientResources() {
+        flushPending()
+        lastCommandBuffer = nil
+        tempGuide.removeAll()
+        tempSize = .zero
+        flowTex = nil
+        rescueBufs.removeAll()
+        rescueSize = .zero
+        rescueSlot = 0
+        hasWarpedRescue = false
+        lastRescueVersion = 0
+        flushCaches()
     }
 
     private(set) var lastCommandBuffer: MTLCommandBuffer?

@@ -76,6 +76,29 @@ final class ForegroundRescue {
         depth.load(wait: true)
     }
 
+    /// Begin reloading the near-field depth model asynchronously when capture resumes from idle.
+    func warmUpAsync() {
+        depth.load(wait: false)
+    }
+
+    /// Return unused pooled rescue mask IOSurfaces back to the OS.
+    func flushPools() {
+        if let pool { CVPixelBufferPoolFlush(pool, .excessBuffers) }
+        if let pool256 { CVPixelBufferPoolFlush(pool256, .excessBuffers) }
+    }
+
+    /// Release cached rescue masks, pool buffers, and the idle CoreML depth model.
+    func releaseIdleMemory() {
+        reset()
+        flushPools()
+        depth.requestUnload()
+        depthQueue.async { [weak self] in
+            self?.depth.releaseScratchBuffers()
+        }
+    }
+
+    var depthModelReady: Bool { depth.ready }
+
     /// Start current-frame near-field depth prediction asynchronously on GPU so it overlaps
     /// completely with Vision's ANE person segmentation (~11.7 ms hidden behind ~26 ms ANE).
     func startDepth(camera: CVPixelBuffer) -> DepthTask? {

@@ -19,6 +19,8 @@ final class NearFieldDepth {
     private var model: MLModel?
     private var loading = false
     private var failed = false
+    private var shouldBeLoaded = false
+    private var loadGeneration: UInt64 = 0
     private var scaledPB: CVPixelBuffer?
     private var vImageTemp: UnsafeMutableRawPointer?
     private var vImageTempSize = 0
@@ -58,15 +60,38 @@ final class NearFieldDepth {
         return nil
     }
 
+    /// Drop the compiled MLModel immediately and invalidate any in-flight load.
+    func requestUnload() {
+        lock.withLock {
+            shouldBeLoaded = false
+            loadGeneration &+= 1
+            model = nil
+        }
+    }
+
+    /// Release CPU/IOSurface resize scratch buffers on the caller's prediction queue when unloaded.
+    func releaseScratchBuffers() {
+        let unloaded = lock.withLock { !shouldBeLoaded && model == nil }
+        guard unloaded else { return }
+        scaledPB = nil
+        if let ptr = vImageTemp {
+            free(ptr)
+            vImageTemp = nil
+            vImageTempSize = 0
+        }
+    }
+
     /// Load and warm up DepthAnythingV2SmallF16 on CPU+GPU so it runs in ~11.7 ms
     /// in parallel with Apple Vision's ANE person segmentation (zero ANE contention).
     func load(wait: Bool = false) {
-        let shouldStart: Bool = lock.withLock {
-            if model != nil || loading || failed { return false }
+        let startGen: UInt64? = lock.withLock {
+            shouldBeLoaded = true
+            if model != nil || loading || failed { return nil }
             loading = true
-            return true
+            loadGeneration &+= 1
+            return loadGeneration
         }
-        if !shouldStart {
+        guard let gen = startGen else {
             if wait { loadQueue.sync {} }
             return
         }
@@ -103,9 +128,15 @@ final class NearFieldDepth {
                         "image": MLFeatureValue(pixelBuffer: warmPB)
                     ]))
                 }
-                self.lock.withLock { self.model = m }
-                logLine(String(format: "near-field depth: ready in %.2f s on GPU (%@)",
-                               CACurrentMediaTime() - t0, url.lastPathComponent))
+                let kept: Bool = self.lock.withLock {
+                    guard self.shouldBeLoaded, self.loadGeneration == gen else { return false }
+                    self.model = m
+                    return true
+                }
+                if kept {
+                    logLine(String(format: "near-field depth: ready in %.2f s on GPU (%@)",
+                                   CACurrentMediaTime() - t0, url.lastPathComponent))
+                }
             } catch {
                 self.lock.withLock { self.failed = true }
                 logLine("near-field depth: load failed: \(error)")

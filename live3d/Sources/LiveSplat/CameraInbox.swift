@@ -72,6 +72,14 @@ final class CameraInbox {
         sealed.wait()
     }
 
+    /// Run cleanup on the matte worker queue once drained and only while capture stays inactive.
+    func performWhenInactive(_ work: @escaping () -> Void) {
+        worker.async {
+            let inactive = self.lock.withLock { !self.active && self.waiting == nil }
+            if inactive { work() }
+        }
+    }
+
     private func complete(through id: UInt64) {
         let ready: [() -> Void] = lock.withLock {
             completed = max(completed, id)

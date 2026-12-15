@@ -29,11 +29,13 @@ extension Engine {
                                 replacement.applyRoomReference(sameCamera: cameraID == self.cameraID)
                                 current.sx.recipeFileWatch?.cancel()
                                 current.sx.recipeDirectoryWatch?.cancel()
+                                current.releaseIdleMemory()
                             } else {
                                 replacement.roomExposure.reset(trimEV: RoomBrightnessPreference.read(cameraID: self.cameraID))
                             }
                             replacement.watchRecipes(in: replacement.directory, queue: self.queue)
                             self.stage = replacement
+                            self.flushRoomSwitchCaches()
                             logLine("room: switched to \(directory.lastPathComponent)")
                             completion(true)
                         }

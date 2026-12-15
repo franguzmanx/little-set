@@ -74,10 +74,14 @@ final class BufPool {
         return b
     }
     /// Draw the image into a fresh buffer and give it back as an image that owns that buffer.
-    func keep(_ im: CIImage, _ bounds: CGRect, _ space: CGColorSpace?) -> CIImage? {
+    func keep(_ im: CIImage, _ bounds: CGRect, _ space: CGColorSpace?, context: CIContext? = nil) -> CIImage? {
         guard let b = make() else { return nil }
-        ciContext.render(im, to: b, bounds: bounds, colorSpace: space)
+        (context ?? ciContext).render(im, to: b, bounds: bounds, colorSpace: space)
         return CIImage(cvPixelBuffer: b, options: [.colorSpace: space ?? NSNull()])
+    }
+    /// Return any unused pooled IOSurfaces back to the OS immediately.
+    func flush() {
+        if let pool { CVPixelBufferPoolFlush(pool, .excessBuffers) }
     }
 }
 
