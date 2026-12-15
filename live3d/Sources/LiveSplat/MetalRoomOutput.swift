@@ -52,20 +52,46 @@ final class MetalRoomOutput {
         let vignette: Float
     }
 
+    /// Exact 19-tap normalized 1D separable Gaussian impulse weights matching
+    /// Core Image's `applyingGaussianBlur(sigma: 4.5)` on a 65x65 impulse.
+    static let seedBlurWeights: [Float] = [
+        0.08848794, 0.08637286, 0.080113955, 0.07087668, 0.059610654,
+        0.04782665, 0.03649588, 0.026481634, 0.018485345, 0.012129322,
+        0.007640178, 0.0045215175, 0.0027193853, 0.0014716515, 0.00069198647,
+        0.0002367322, 7.418958e-05, 7.418958e-06, 0.0,
+    ]
+
+    /// Conservative sensor-pixel bounding box (x, y, width, height) covering every
+    /// pixel that can satisfy `writeEdge`'s head test for `face`.
+    static func hairSampleRect(for face: SIMD4<Float>, width: Int, height: Int) -> SIMD4<Int32> {
+        guard face.z > 0, width > 0, height > 0 else { return .zero }
+        let fw = max(Double(face.z), 1.0)
+        let fh = max(Double(face.w), 1.0)
+        let minX = max(0, Int(floor(Double(face.x) - 1.35 * fw)) - 2)
+        let maxX = min(width, Int(ceil(Double(face.x) + 1.35 * fw)) + 2)
+        let minY = max(0, Int(floor(Double(face.y) - 0.65 * fh)) - 2)
+        let maxY = min(height, Int(ceil(Double(face.y) + 1.70 * fh)) + 2)
+        guard maxX > minX, maxY > minY else { return .zero }
+        return SIMD4(Int32(minX), Int32(minY), Int32(maxX - minX), Int32(maxY - minY))
+    }
+
     private let device: MTLDevice
-    private let queue: MTLCommandQueue
+    let queue: MTLCommandQueue
+    let library: MTLLibrary
     private lazy var context = CIContext(mtlCommandQueue: queue, options: [.workingColorSpace: linearSpace, .cacheIntermediates: false])
     private let cameraInput: MetalCameraInput?
     private var loggedInput = false
     private let pipelines: [String: MTLComputePipelineState]
     private var cachedRoom: CIImage?
+    private var cachedDepthToken: CIImage?
     private var cachedGradeKey: GradeKey?
     private let gradedRoom: MTLTexture
     private var viewCubeID: ObjectIdentifier?
     private var viewCubeTex: MTLTexture?
     private let dummyCube: MTLTexture
     private let scalarSpace = CGColorSpace(name: CGColorSpace.extendedLinearGray)!
-    private let shadowField, receiverDepth: MTLTexture
+    private let shadowField: MTLTexture
+    private(set) var receiverDepth: MTLTexture?
     private let clearTex: MTLTexture
     private let atlases: [MTLTexture]
     private var cachedAtlases: [CIImage?] = [nil, nil]
@@ -73,11 +99,15 @@ final class MetalRoomOutput {
     private var memoryGeneration: Int?
     private var memory: (CVPixelBuffer, CVMetalTexture, MTLTexture)?
     private let historyPool: BufPool
-    private let inputs: [MTLTexture]
+    private(set) var inputs: [MTLTexture?]
     private let subject, lines: MTLTexture
     private let hairSupport: MTLTexture
     private var hairBackdrop, previousHairBackdrop: MTLTexture
-    private var hairSamples, previousHairSamples: MTLBuffer
+    private let hairDummy: MTLBuffer
+    private(set) var hairSamples: MTLBuffer?
+    private(set) var previousHairSamples: MTLBuffer?
+    private var hairRect = SIMD4<Int32>.zero
+    private var previousHairRect = SIMD4<Int32>.zero
     private var hairFrame: UInt32 = 0
     private var hairHistoryValid = false
     private var seeds: [MTLTexture] = []
@@ -87,9 +117,9 @@ final class MetalRoomOutput {
     private var seedTilesCapacity = 0
     private let flags: MTLBuffer
     private let tileFlags: MTLBuffer
-    private let weights: [Float]
     private let cache: CVMetalTextureCache
     private let width, height: Int
+    private let sensorWidth, sensorHeight: Int
     private let block = MTLSize(width: 16, height: 16, depth: 1)
     private let halfBlock = MTLSize(width: 8, height: 8, depth: 1)
     private let single = MTLSize(width: 1, height: 1, depth: 1)
@@ -100,7 +130,7 @@ final class MetalRoomOutput {
         let size = cameraSize ?? CGSize(width: width, height: height)
         let sensorWidth = Int(size.width), sensorHeight = Int(size.height)
         self.cameraSize = size
-        guard let gpu = sharedQueue?.device ?? MTLCreateSystemDefaultDevice(),
+        guard let gpu = sharedQueue?.device ?? sharedLibrary?.device ?? MTLCreateSystemDefaultDevice(),
               let q = sharedQueue ?? gpu.makeCommandQueue() else { return nil }
         var cvCache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(nil, nil, gpu, nil, &cvCache) == kCVReturnSuccess, let cvCache else { return nil }
@@ -109,13 +139,21 @@ final class MetalRoomOutput {
         historyPool = BufPool(sensorWidth, sensorHeight)
         self.width = width
         self.height = height
+        self.sensorWidth = sensorWidth
+        self.sensorHeight = sensorHeight
         queue = q
         do {
-            let library = try sharedLibrary ?? gpu.makeLibrary(source: MetalEdgeShader.source, options: nil)
-            cameraInput = MetalCameraInput.requested ? MetalCameraInput(library: library) : nil
+            let lib: MTLLibrary
+            if let sharedLibrary, sharedLibrary.device === gpu {
+                lib = sharedLibrary
+            } else {
+                lib = try gpu.makeLibrary(source: MetalEdgeShader.source, options: nil)
+            }
+            library = lib
+            cameraInput = MetalCameraInput.requested ? MetalCameraInput(library: lib) : nil
             var result = [String: MTLComputePipelineState]()
             for name in ["clearCount", "gradeRoom", "mark", "neighbours", "seedNeighbours", "ridge", "sampleHairBackdrop", "support", "blurSeed", "edges", "placeSubject", "recordBackground"] {
-                guard let function = library.makeFunction(name: name) else { return nil }
+                guard let function = lib.makeFunction(name: name) else { return nil }
                 result[name] = try gpu.makeComputePipelineState(function: function)
             }
             pipelines = result
@@ -129,30 +167,27 @@ final class MetalRoomOutput {
             d.usage = [.shaderRead, .shaderWrite, .renderTarget]
             return gpu.makeTexture(descriptor: d)
         }
-        inputs = (0..<5).compactMap { index in
-            let display = index == 0 || index == 3
-            return texture(.rgba16Float, display ? width : sensorWidth, display ? height : sensorHeight)
-        }
-        guard inputs.count == 5,
+        guard let roomInput = texture(.rgba16Float, width, height),
+              let personInput = texture(.rgba16Float, sensorWidth, sensorHeight),
               let field = texture(.r16Float, (width+7)/8, (height+7)/8),
-              let depth = texture(.r16Float, width, height),
               let graded = texture(.rgba16Float, width, height),
               let ridge = texture(.rg16Float, sensorWidth, sensorHeight),
               let backdrop = texture(.rgba16Float, (sensorWidth + 7) / 8, (sensorHeight + 7) / 8),
               let support = texture(.rg16Float, backdrop.width, backdrop.height),
               let previousBackdrop = texture(.rgba16Float, backdrop.width, backdrop.height),
-              let samples = gpu.makeBuffer(length: sensorWidth * sensorHeight * 12, options: .storageModePrivate),
-              let previousSamples = gpu.makeBuffer(length: samples.length, options: .storageModePrivate),
+              let dummyHair = gpu.makeBuffer(length: 16, options: .storageModePrivate),
               let subject = texture(.rgba16Float, sensorWidth, sensorHeight) else { return nil }
+        inputs = [roomInput, personInput, nil, nil, nil]
         shadowField = field
-        receiverDepth = depth
+        receiverDepth = nil
         gradedRoom = graded
         lines = ridge
         hairSupport = support
         hairBackdrop = backdrop
         previousHairBackdrop = previousBackdrop
-        hairSamples = samples
-        previousHairSamples = previousSamples
+        hairDummy = dummyHair
+        hairSamples = nil
+        previousHairSamples = nil
         self.subject = subject
         let n = ((sensorWidth + 15) / 16) * ((sensorHeight + 15) / 16)
         counts = (0..<3).compactMap { _ in gpu.makeBuffer(length: 12, options: .storageModePrivate) }
@@ -182,18 +217,45 @@ final class MetalRoomOutput {
         dCube.replace(region: MTLRegionMake3D(0, 0, 0, 1, 1, 1), mipmapLevel: 0, slice: 0, withBytes: &one, bytesPerRow: 16, bytesPerImage: 16)
         dummyCube = dCube
 
-        // Match the platform's separable Gaussian once, outside the frame loop.
-        let side = 65, mid = side / 2, bounds = CGRect(x: 0, y: 0, width: side, height: side)
-        var impulse = [Float](repeating: 0, count: side * side)
-        impulse[mid * side + mid] = 1
-        let image = impulse.withUnsafeBytes { CIImage(bitmapData: Data($0), bytesPerRow: side * 4, size: bounds.size, format: .Rf, colorSpace: nil) }
-        let ci = CIContext(mtlCommandQueue: q, options: [.workingColorSpace: linearSpace, .cacheIntermediates: false])
-        ci.render(image.clampedToExtent().applyingGaussianBlur(sigma: 4.5), toBitmap: &impulse, rowBytes: side * 4, bounds: bounds, format: .Rf, colorSpace: nil)
-        let row = (0...18).map { impulse[mid * side + mid + $0] }
-        let sum = row.reduce(0, +) * 2 - row[0]
-        weights = row.map { $0 / sum }
-
         guard ensureSeeds(width: (width + 1) / 2, height: (height + 1) / 2) else { return nil }
+    }
+
+    private func makePrivateTexture(_ format: MTLPixelFormat, width w: Int, height h: Int) -> MTLTexture? {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+        d.storageMode = .private
+        d.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        return device.makeTexture(descriptor: d)
+    }
+
+    private func ensureInput(_ index: Int) -> MTLTexture? {
+        if let existing = inputs[index] { return existing }
+        let display = index == 0 || index == 3
+        guard let created = makePrivateTexture(.rgba16Float,
+                                               width: display ? width : sensorWidth,
+                                               height: display ? height : sensorHeight) else { return nil }
+        inputs[index] = created
+        return created
+    }
+
+    private func ensureReceiverDepth() -> MTLTexture? {
+        if let existing = receiverDepth { return existing }
+        guard let created = makePrivateTexture(.r16Float, width: width, height: height) else { return nil }
+        receiverDepth = created
+        return created
+    }
+
+    private func ensureHairSamples(pixelCount: Int) -> (buffer: MTLBuffer, needsClear: Bool)? {
+        let needBytes = pixelCount * 12
+        if let existing = hairSamples, existing.length >= needBytes {
+            return (existing, false)
+        }
+        let fullBytes = sensorWidth * sensorHeight * 12
+        let target = needBytes + needBytes / 4
+        let aligned = ((target + 4095) / 4096) * 4096
+        let length = max(16, min(fullBytes, aligned))
+        guard let buf = device.makeBuffer(length: length, options: .storageModePrivate) else { return nil }
+        hairSamples = buf
+        return (buf, true)
     }
 
     private func ensureSeeds(width w: Int, height h: Int) -> Bool {
@@ -233,6 +295,7 @@ final class MetalRoomOutput {
 
     func flushRoomSwitchCaches() {
         cachedRoom = nil
+        cachedDepthToken = nil
         cachedGradeKey = nil
         CVMetalTextureCacheFlush(cache, 0)
         context.clearCaches()
@@ -240,8 +303,14 @@ final class MetalRoomOutput {
 
     func releaseIdleResources() {
         cachedRoom = nil
+        cachedDepthToken = nil
         cachedGradeKey = nil
         cachedAtlases = [nil, nil]
+        receiverDepth = nil
+        hairSamples = nil
+        previousHairSamples = nil
+        hairRect = .zero
+        previousHairRect = .zero
         memory = nil
         memoryOwner = nil
         memoryGeneration = nil
@@ -315,9 +384,12 @@ final class MetalRoomOutput {
             }
         }
 
+        guard let roomInput = inputs[0], let personInput = inputs[1] else { return false }
+
         var roomArgs = [SIMD4<Float>](repeating: .zero, count: 9)
         var needsGrade = false
         var activeCube: MTLTexture = dummyCube
+        var activeDepth: MTLTexture = receiverDepth ?? clearTex
         if let f = inFrame.recipe {
             let cubeID: ObjectIdentifier?
             if case let .cube(id, size, data) = f.view {
@@ -343,15 +415,18 @@ final class MetalRoomOutput {
                 cachedAtlases[i] = im
             }
             if let shadow = f.shadow {
+                guard let depth = ensureReceiverDepth() else { return false }
+                activeDepth = depth
                 context.render(shadow.field, to: shadowField, commandBuffer: cb, bounds: shadow.field.extent, colorSpace: scalarSpace)
                 roomArgs[6].z = 1
                 roomArgs[6].w = Float(shadow.subject)
+                if f.token == nil || cachedDepthToken !== f.token {
+                    context.render(shadow.depth, to: depth, commandBuffer: cb, bounds: display, colorSpace: scalarSpace)
+                    cachedDepthToken = f.token
+                }
             }
             if f.token == nil || cachedRoom !== f.token {
-                if let shadow = f.shadow {
-                    context.render(shadow.depth, to: receiverDepth, commandBuffer: cb, bounds: display, colorSpace: scalarSpace)
-                }
-                context.render(f.image, to: inputs[0], commandBuffer: cb, bounds: display, colorSpace: linearSpace)
+                context.render(f.image, to: roomInput, commandBuffer: cb, bounds: display, colorSpace: linearSpace)
                 cachedRoom = f.token
                 cachedGradeKey = nil
             }
@@ -369,23 +444,51 @@ final class MetalRoomOutput {
             }
         } else {
             cachedRoom = nil
+            cachedDepthToken = nil
             cachedGradeKey = nil
         }
 
-        let preparedCam = inFrame.camera.flatMap { cameraInput?.prepare($0, width: inputs[1].width, height: inputs[1].height, cache: cache, on: device) }
+        let preparedCam = inFrame.camera.flatMap { cameraInput?.prepare($0, width: personInput.width, height: personInput.height, cache: cache, on: device) }
         let directCam = preparedCam != nil
         if directCam && !loggedInput { logLine("MetalCameraInput: direct BGRA surface"); loggedInput = true }
-        let maskTex = directMaskTex ?? inputs[2]
-        let frontTex = inFrame.foregroundEmpty ? clearTex : inputs[3]
-        let histTex = previousWall?.2 ?? (inFrame.historyEmpty ? clearTex : inputs[4])
+        let maskTex: MTLTexture
+        if let directMaskTex {
+            maskTex = directMaskTex
+        } else {
+            guard let fallbackMask = ensureInput(2) else { return false }
+            maskTex = fallbackMask
+        }
+        let frontTex: MTLTexture
+        if inFrame.foregroundEmpty {
+            frontTex = clearTex
+        } else {
+            guard let fg = ensureInput(3) else { return false }
+            frontTex = fg
+        }
+        let histTex: MTLTexture
+        if let wall = previousWall {
+            histTex = wall.2
+        } else if inFrame.historyEmpty {
+            histTex = clearTex
+        } else {
+            guard let hist = ensureInput(4) else { return false }
+            histTex = hist
+        }
 
-        for (idx, (im, tex)) in zip([inFrame.room, inFrame.person, inFrame.mask, inFrame.foreground, inFrame.history], inputs).enumerated() {
-            if idx == 0 && inFrame.recipe != nil { continue }
-            if idx == 1 && directCam { continue }
-            if idx == 2 && directMaskTex != nil { continue }
-            if idx == 3 && inFrame.foregroundEmpty { continue }
-            if idx == 4 && (previousWall != nil || inFrame.historyEmpty) { continue }
-            context.render(im, to: tex, commandBuffer: cb, bounds: im.extent, colorSpace: linearSpace)
+        if inFrame.recipe == nil {
+            context.render(inFrame.room, to: roomInput, commandBuffer: cb, bounds: inFrame.room.extent, colorSpace: linearSpace)
+        }
+        if !directCam {
+            context.render(inFrame.person, to: personInput, commandBuffer: cb, bounds: inFrame.person.extent, colorSpace: linearSpace)
+        }
+        if directMaskTex == nil {
+            context.render(inFrame.mask, to: maskTex, commandBuffer: cb, bounds: inFrame.mask.extent, colorSpace: linearSpace)
+        }
+        if !inFrame.foregroundEmpty {
+            context.render(inFrame.foreground, to: frontTex, commandBuffer: cb, bounds: inFrame.foreground.extent, colorSpace: linearSpace)
+        }
+        if previousWall == nil && !inFrame.historyEmpty {
+            context.render(inFrame.history, to: histTex, commandBuffer: cb, bounds: inFrame.history.extent, colorSpace: linearSpace)
         }
         if let (inside, outside) = inFrame.preparedSeeds {
             let sx = CGFloat(seedSize.x) / ext.width, sy = CGFloat(seedSize.y) / ext.height
@@ -396,6 +499,34 @@ final class MetalRoomOutput {
             }
         }
 
+        let face = inFrame.sensorFace ?? .zero
+        var head = SIMD4<Float>(Float(face.midX), Float(face.midY), Float(face.width), Float(face.height))
+        var currHairRect = Self.hairSampleRect(for: head, width: sensorWidth, height: sensorHeight)
+        let nextHairFrame = max(2, hairFrame &+ (hairHistoryValid ? 1 : 2))
+        var activePrevHairRect = (hairHistoryValid && nextHairFrame != 2) ? previousHairRect : SIMD4<Int32>.zero
+
+        var curHairBuf = hairDummy
+        var clearCurrentHair = false
+        if currHairRect.z > 0 && currHairRect.w > 0 {
+            guard let alloc = ensureHairSamples(pixelCount: Int(currHairRect.z) * Int(currHairRect.w)) else { return false }
+            curHairBuf = alloc.buffer
+            clearCurrentHair = alloc.needsClear
+        }
+        let prevHairBuf = (activePrevHairRect.z > 0 && activePrevHairRect.w > 0) ? (previousHairSamples ?? hairDummy) : hairDummy
+        let clearOnWrap = nextHairFrame == 2
+        let needClearCurrent = (clearCurrentHair || clearOnWrap) && hairSamples != nil
+        let needClearPrevious = clearOnWrap && previousHairSamples != nil
+        if needClearCurrent || needClearPrevious {
+            guard let blit = cb.makeBlitCommandEncoder() else { return false }
+            if needClearCurrent, let buf = hairSamples {
+                blit.fill(buffer: buf, range: 0..<buf.length, value: 0)
+            }
+            if needClearPrevious, let prevBuf = previousHairSamples {
+                blit.fill(buffer: prevBuf, range: 0..<prevBuf.length, value: 0)
+            }
+            blit.endEncoding()
+        }
+
         guard let e = cb.makeComputeCommandEncoder() else { return false }
         let grid = MTLSize(width: (subject.width + 15) / 16, height: (subject.height + 15) / 16, depth: 1)
         let seedGrid = MTLSize(width: (seedSize.x + 7) / 8, height: (seedSize.y + 7) / 8, depth: 1)
@@ -403,13 +534,13 @@ final class MetalRoomOutput {
 
         roomArgs.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 9) }
         if needsGrade {
-            e.setTextures([inputs[0], activeCube, gradedRoom, shadowField, receiverDepth], range: 0..<5)
+            e.setTextures([roomInput, activeCube, gradedRoom, shadowField, activeDepth], range: 0..<5)
             kernel("gradeRoom")
             e.dispatchThreads(MTLSize(width: width, height: height, depth: 1), threadsPerThreadgroup: block)
             e.memoryBarrier(resources: [gradedRoom])
         }
 
-        let roomTex = inFrame.recipe != nil ? gradedRoom : inputs[0]
+        let roomTex = inFrame.recipe != nil ? gradedRoom : roomInput
         kernel("clearCount")
         for b in counts {
             e.setBuffer(b, offset: 0, index: 0)
@@ -431,21 +562,21 @@ final class MetalRoomOutput {
         var affine = SIMD4(Float(placement.a), Float(placement.d), Float(placement.tx), Float(placement.ty))
         e.setBytes(&affine, length: MemoryLayout.size(ofValue: affine), index: 10)
 
-        // Skip a stamp when history breaks. The mark pass clears every
-        // stamp at startup and on wrap, including pixels outside edge tiles.
-        hairFrame = max(2, hairFrame &+ (hairHistoryValid ? 1 : 2))
-        e.setBuffer(hairSamples, offset: 0, index: 15)
-        e.setBuffer(previousHairSamples, offset: 0, index: 17)
+        // Skip a stamp when history breaks. Newly allocated buffers and frame==2 wraps
+        // are zeroed by blit fill before compute.
+        hairFrame = nextHairFrame
+        e.setBuffer(curHairBuf, offset: 0, index: 15)
+        e.setBuffer(prevHairBuf, offset: 0, index: 17)
         e.setBytes(&hairFrame, length: MemoryLayout<UInt32>.size, index: 16)
+        e.setBytes(&currHairRect, length: MemoryLayout.size(ofValue: currHairRect), index: 18)
+        e.setBytes(&activePrevHairRect, length: MemoryLayout.size(ofValue: activePrevHairRect), index: 19)
 
         // 1. Classify tiles from alpha only (zero photo read, zero subject write!).
         kernel("mark")
         e.dispatchThreadgroups(grid, threadsPerThreadgroup: block)
-        e.memoryBarrier(resources: [flags, hairSamples, previousHairSamples])
+        e.memoryBarrier(resources: [flags])
 
         // 2. Build sparse tile lists and tileFlags (covered, edge, near<=8, pure-interior).
-        let face = inFrame.sensorFace ?? .zero
-        var head = SIMD4<Float>(Float(face.midX), Float(face.midY), Float(face.width), Float(face.height))
         e.setBytes(&head, length: MemoryLayout.size(ofValue: head), index: 14)
         e.setBuffer(counts[0], offset: 0, index: 0)
         e.setBuffer(tiles[0], offset: 0, index: 1)
@@ -469,13 +600,13 @@ final class MetalRoomOutput {
         // 3. Convert BGRA camera -> linear inputs[1] (sparsely on non-record frames!).
         if let (_, camSrc, camLut) = preparedCam, let cameraInput {
             let sparseFlags = freshWall == nil ? tileFlags : nil
-            cameraInput.encode(source: camSrc, lut: camLut, to: inputs[1], encoder: e,
+            cameraInput.encode(source: camSrc, lut: camLut, to: personInput, encoder: e,
                                tileFlags: sparseFlags, gridDims: SIMD2(UInt32(grid.width), UInt32(grid.height)))
-            e.memoryBarrier(resources: [inputs[1]])
+            e.memoryBarrier(resources: [personInput])
         }
 
         // Bind full texture set for ridge/support/blurSeed/edges.
-        e.setTextures([roomTex, inputs[1], maskTex, seeds[0], seeds[1], frontTex, histTex, subject, lines], range: 0..<9)
+        e.setTextures([roomTex, personInput, maskTex, seeds[0], seeds[1], frontTex, histTex, subject, lines], range: 0..<9)
         e.setBytes(&dims4, length: MemoryLayout.size(ofValue: dims4), index: 6)
 
         func work(_ name: String, _ list: Int, _ threads: MTLSize) {
@@ -494,7 +625,7 @@ final class MetalRoomOutput {
             e.setBuffer(tiles[2], offset: 0, index: 5)
             e.setTextures([seeds[0], seeds[1]], range: 9..<11)
             work("support", 2, halfBlock)
-            weights.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 7) }
+            Self.seedBlurWeights.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 7) }
             for i in 0...1 {
                 let s = 2 * i, t = 2 - s
                 var axis = UInt32(i)
@@ -518,7 +649,7 @@ final class MetalRoomOutput {
 
         e.memoryBarrier(resources: [subject])
         e.setTexture(subject, index: 1)
-        e.setTexture(inputs[1], index: 2)
+        e.setTexture(personInput, index: 2)
         e.setTexture(dst, index: 7)
         var placeDims = SIMD4<UInt32>(UInt32(grid.width), UInt32(grid.height), inFrame.foregroundEmpty ? 1 : 0, 0)
         e.setBytes(&placeDims, length: MemoryLayout.size(ofValue: placeDims), index: 6)
@@ -531,7 +662,7 @@ final class MetalRoomOutput {
         let camKeep = preparedCam?.0
         let camPBKeep = inFrame.camera
         cb.addCompletedHandler { buffer in
-            withExtendedLifetime((cv, pb, maskKeep, camKeep, camPBKeep, inFrame, previousWall, updated)) {
+            withExtendedLifetime((cv, pb, maskKeep, camKeep, camPBKeep, inFrame, previousWall, updated, curHairBuf, prevHairBuf)) {
                 let image = updated.map { CIImage(cvPixelBuffer: $0.0, options: [.colorSpace: linearSpace]).oriented(.downMirrored) }
                 if buffer.status == .completed { gpuTime?((buffer.gpuEndTime - buffer.gpuStartTime) * 1000) }
                 completed(buffer.status == .completed, image)
@@ -539,8 +670,10 @@ final class MetalRoomOutput {
         }
         cb.commit()
         committed = true
+        hairRect = currHairRect
         swap(&hairBackdrop, &previousHairBackdrop)
         swap(&hairSamples, &previousHairSamples)
+        swap(&hairRect, &previousHairRect)
         hairHistoryValid = face.width > 0
         if let updated, let record = inFrame.record {
             // A hand can need this particular observation before our completion

@@ -27,14 +27,19 @@ final class MetalMatteHistory {
     private let block = MTLSize(width: 16, height: 16, depth: 1)
 
     init?(queue sharedQueue: MTLCommandQueue? = nil, library sharedLibrary: MTLLibrary? = nil) {
-        guard let dev = sharedQueue?.device ?? MTLCreateSystemDefaultDevice(),
+        guard let dev = sharedQueue?.device ?? sharedLibrary?.device ?? MTLCreateSystemDefaultDevice(),
               let q = sharedQueue ?? dev.makeCommandQueue() else { return nil }
         var cvCache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(nil, nil, dev, nil, &cvCache) == kCVReturnSuccess, let cvCache else { return nil }
         device = dev
         queue = q
         cache = cvCache
-        let lib = sharedLibrary ?? (try? dev.makeLibrary(source: MetalEdgeShader.source, options: nil))
+        let lib: MTLLibrary?
+        if let sharedLibrary, sharedLibrary.device === dev {
+            lib = sharedLibrary
+        } else {
+            lib = try? dev.makeLibrary(source: MetalEdgeShader.source, options: nil)
+        }
         library = lib
         if let lib,
            let fDown = lib.makeFunction(name: "guideDown"),

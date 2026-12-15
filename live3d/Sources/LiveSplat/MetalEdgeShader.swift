@@ -510,8 +510,6 @@ struct HairSample {
 kernel void mark(Tex alpha [[texture(2)]],
                  device uint *flags [[buffer(3)]], constant float4 &maskParams [[buffer(11)]],
                  constant uint2 &photoDims [[buffer(12)]],
-                 device HairSample *samples [[buffer(15)]], constant uint &frame [[buffer(16)]],
-                 device HairSample *previous [[buffer(17)]],
                  uint tid [[thread_index_in_threadgroup]],
                  uint2 group [[threadgroup_position_in_grid]], uint2 p [[thread_position_in_grid]]) {
     threadgroup atomic_uint covered, open;
@@ -521,10 +519,6 @@ kernel void mark(Tex alpha [[texture(2)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (p.x < photoDims.x && p.y < photoDims.y) {
-        if (frame == 2) {
-            samples[p.y * photoDims.x + p.x].frame = 0;
-            previous[p.y * photoDims.x + p.x].frame = 0;
-        }
         SampledTex alphaS = makeMaskSize(alpha, float2(photoDims), maskParams);
         float2 q = float2(p) + .5;
         float a = at(alphaS, q).r;
@@ -902,16 +896,25 @@ float4 fitHair(HairFit fit, float noise, float gain) {
     return value;
 }
 
+inline bool loadHairSample(device const HairSample *buf, int4 rect, int2 p, uint expectFrame, thread HairSample &out) {
+    int2 rel = p - rect.xy;
+    if (rel.x < 0 || rel.y < 0 || rel.x >= rect.z || rel.y >= rect.w) return false;
+    HairSample s = buf[uint(rel.y) * uint(rect.z) + uint(rel.x)];
+    if (s.frame != expectFrame) return false;
+    out = s;
+    return true;
+}
+
 // Match observed strands before compositing the new room. Marginalize over
 // small displacements: a single winning sample can jump between two curls.
 void writeEdge(texture2d<float, access::write> output, device HairSample *samples,
                device const HairSample *previous,
-               uint frame, uint2 p, float4 subject, Tex photo, float2 line, float4 face,
+               uint frame, int4 currRect, int4 prevRect,
+               uint2 p, float4 subject, Tex photo, float2 line, float4 face,
                float support, float backdropConfidence, float textureSupport, float seam) {
     float2 q = float2(p) + .5;
     float2 offset = (q - face.xy) / max(face.zw, float2(1));
     if (face.z > 0 && abs(offset.x) < 1.35 && offset.y > -.65 && offset.y < 1.7) {
-        uint index = p.y * output.get_width() + p.x;
         float head = smoothstep(-.46, -.21, offset.y) * (1.0 - smoothstep(1.0, 1.35, abs(offset.x)))
             * (1.0 - smoothstep(1.35, 1.7, offset.y));
         // Trust an optical solve at a missing tip or beside the cheek.
@@ -947,8 +950,8 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
                     int2 displacement = 2 * shift - clamp(shift, int2(-3), int2(3));
                     int2 atPixel = int2(p) + displacement;
                     if (any(atPixel < 0) || any(atPixel >= size)) continue;
-                    HairSample old = previous[atPixel.y * size.x + atPixel.x];
-                    if (old.frame != frame - 1) continue;
+                    HairSample old;
+                    if (!loadHairSample(previous, prevRect, atPixel, frame - 1, old)) continue;
                     float4 camera = float4(old.camera) / 255.0;
                     float3 delta = observed.rgb - camera.rgb;
                     float distance = float(x*x + y*y) / float(radius * radius);
@@ -986,9 +989,10 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
         // A matte flash can fill a stationary gap. Compare the camera
         // patch too: a moving lock can cross a pixel of the same color.
         // Save the unfiltered observation so a second frame confirms it.
-        if (subject.a > .35 && previous[index].frame == frame - 1) {
-            float4 camera = float4(previous[index].camera) / 255.0;
-            float4 prior = float4(previous[index].subject) / 255.0;
+        HairSample centerOld;
+        if (subject.a > .35 && loadHairSample(previous, prevRect, int2(p), frame - 1, centerOld)) {
+            float4 camera = float4(centerOld.camera) / 255.0;
+            float4 prior = float4(centerOld.subject) / 255.0;
             float increase = subject.a - max(camera.a, prior.a);
             float change = high(abs(observed.rgb - camera.rgb));
             if (increase > .35 && change < .06) {
@@ -996,8 +1000,8 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
                 const int2 taps[] = {int2(-3, 0), int2(3, 0), int2(0, -3), int2(0, 3)};
                 for (int i = 0; i < 4; i++) {
                     int2 atPixel = clamp(int2(p) + taps[i], int2(0), size - 1);
-                    HairSample old = previous[atPixel.y * size.x + atPixel.x];
-                    if (old.frame != frame - 1) continue;
+                    HairSample old;
+                    if (!loadHairSample(previous, prevRect, atPixel, frame - 1, old)) continue;
                     float3 now = sqrt(saturate(rgbAt(photo, float2(atPixel) + .5)));
                     change = max(change, high(abs(now - float3(old.camera.rgb) / 255.0)));
                 }
@@ -1006,7 +1010,10 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
             }
         }
         float4 encoded = float4(sqrt(saturate(subject.rgb)), saturate(subject.a));
-        samples[index] = HairSample{frame, uchar4(round(observed * 255.0)), uchar4(round(encoded * 255.0))};
+        int2 rel = int2(p) - currRect.xy;
+        if (rel.x >= 0 && rel.y >= 0 && rel.x < currRect.z && rel.y < currRect.w) {
+            samples[uint(rel.y) * uint(currRect.z) + uint(rel.x)] = HairSample{frame, uchar4(round(observed * 255.0)), uchar4(round(encoded * 255.0))};
+        }
         // Restore small-scale contrast once, outside the history loop.
         float narrow = max(max(flank(photo, q, float2(3, 0)), flank(photo, q, float2(0, 3))),
                            max(flank(photo, q, float2(2, 2)), flank(photo, q, float2(2, -2)))) - L(photo, q);
@@ -1032,6 +1039,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
                   constant float4 &face [[buffer(14)]], device HairSample *samples [[buffer(15)]],
                   device const HairSample *previous [[buffer(17)]],
                   constant uint &frame [[buffer(16)]],
+                  constant int4 &currHairRect [[buffer(18)]], constant int4 &prevHairRect [[buffer(19)]],
                   device const uint2 *tiles [[buffer(1)]], constant float4 &maskParams [[buffer(11)]],
                   uint2 tile [[threadgroup_position_in_grid]],
                   uint2 local [[thread_position_in_threadgroup]]) {
@@ -1100,7 +1108,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float4 hair = float4(0);
         if (backdrop.a > .001)
             hair = resolveHair(hair, photo, lines, q, here, backdrop);
-        writeEdge(output, samples, previous, frame, p, hair * (1.0 - seam), photo, here, face,
+        writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam), photo, here, face,
                   support, backdrop.a, localSupport.g, seam);
         return;
     }
@@ -1128,7 +1136,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     if (nativeA < .995 && backdrop.a > .001)
         subject = resolveHair(subject, photo, lines, q, here, backdrop);
     seam *= smoothstep(.001, .12, backdrop.a);
-    writeEdge(output, samples, previous, frame, p, subject * (1.0 - seam), photo, here, face,
+    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject * (1.0 - seam), photo, here, face,
               support, backdrop.a, localSupport.g, seam);
 }
 
