@@ -113,6 +113,7 @@ struct PresenterMatte {
     private var handCells = [Int]()
     private var handSeen = -1000
     private(set) var handSupport: CIImage?
+    private(set) var depthTrigger: DepthGate.TriggerReason?
     private var mainFace: CGRect?
     private var mainSeen = -1
     private let others = OtherPeople()
@@ -349,7 +350,8 @@ struct PresenterMatte {
     private mutating func rearGuard(matte: CVPixelBuffer, weakCells: [Int], coverage: [UInt8],
                            rescued: [Bool]?, labels: [Int], areas: [Int], primary: Int, frame: Int,
                            depth: [Float], width: Int, height: Int, output: CGSize,
-                           rejectedShoulder: inout CIImage?) -> CIImage? {
+                           rejectedShoulder: inout CIImage?,
+                           substantial: inout Bool) -> CIImage? {
         guard let face = mainFace, frame - mainSeen <= 30, face.width > 0,
               width == ForegroundRescue.depthWorkWidth, height == ForegroundRescue.depthWorkHeight,
               depth.count == width * height else { return nil }
@@ -434,6 +436,17 @@ struct PresenterMatte {
             if !hasActiveBystander(at: frame) { clearView = (frame, matte, depth, cut) }
             return nil
         }
+        var substantialFragments = 0
+        if fragments && !shoulder && hasFragments {
+            for i in weakCells where !margin[i] && coverage[i] >= 32 {
+                let x = CGFloat(i % columns) + 0.5
+                if abs(x - center) > radius && disparity(i) < fragmentCut {
+                    substantialFragments += 1
+                    if substantialFragments >= 24 { break }
+                }
+            }
+        }
+        substantial = shoulder || left || right || substantialFragments >= 24
 
         // Open the distant region, then grow it back two samples short. The
         // complement keeps the native edge and all nearer fingers and objects.
@@ -502,12 +515,67 @@ struct PresenterMatte {
             .cropped(to: bounds)
     }
 
+    /// Pure uncertainty detector for `LS_DEPTH_MODE=gated`.
+    /// Fires on active bystanders, detached foreground islands, broad soft shoulder patches
+    /// (possible chair/cushion bleed), or scattered weak cells outside the primary silhouette.
+    static func detectUncertainty(hasActiveBystander: Bool, labels: [Int], areas: [Int], primary: Int,
+                                  coverage: [UInt8], weakCells: [Int], mainFace: CGRect?,
+                                  mainFresh: Bool, columns: Int, rows: Int) -> DepthGate.TriggerReason? {
+        if hasActiveBystander {
+            return .multiPerson
+        }
+        for id in 1..<areas.count where id != primary && areas[id] >= 8 {
+            return .detachedIsland
+        }
+        guard mainFresh, let face = mainFace, face.width > 0,
+              labels.count == columns * rows, coverage.count == columns * rows else {
+            return nil
+        }
+        let center = face.midX * CGFloat(columns)
+        let radius = face.width * CGFloat(columns)
+        let halfFace = max(4, Int(radius * face.height * CGFloat(rows) / 2))
+        let shoulderTop = face.minY + face.height * 0.55
+        let soft: ClosedRange<UInt8> = 32...215
+        var shoulderSides = SIMD2<Int>.zero
+        for i in columns..<(coverage.count - columns) where soft.contains(coverage[i]) {
+            let column = i % columns
+            guard column > 0, column < columns - 1,
+                  soft.contains(coverage[i - 1]), soft.contains(coverage[i + 1]),
+                  soft.contains(coverage[i - columns]), soft.contains(coverage[i + columns]) else { continue }
+            let dx = CGFloat(column) + 0.5 - center
+            let y = CGFloat(i / columns) + 0.5
+            guard y > shoulderTop * CGFloat(rows), abs(dx) > radius * 0.7,
+                  abs(dx) < radius * 1.8 else { continue }
+            shoulderSides[dx < 0 ? 0 : 1] += 1
+        }
+        let minimumPatch = max(16, halfFace / 10)
+        if max(shoulderSides.x, shoulderSides.y) >= minimumPatch {
+            return .weakFarPatch
+        }
+        if !weakCells.isEmpty {
+            let attached = labels.map { $0 == primary }
+            let margin = ForegroundRescue.dilateBinary(attached, w: columns, h: rows, radius: 1)
+            var outsideWeak = 0
+            for i in weakCells where !margin[i] && coverage[i] >= 32 {
+                let x = CGFloat(i % columns) + 0.5
+                if abs(x - center) > radius {
+                    outsideWeak += 1
+                    if outsideWeak >= 24 { return .weakFarPatch }
+                }
+            }
+        }
+        return nil
+    }
+
     mutating func selection(in matte: CVPixelBuffer, rescue: CVPixelBuffer? = nil,
                             depth: [Float]? = nil, depthWidth: Int = ForegroundRescue.depthWorkWidth,
                             depthHeight: Int = ForegroundRescue.depthWorkHeight,
                             camera: CVPixelBuffer, frame: Int,
-                            output: CGSize = CGSize(width: W, height: H)) -> Selection? {
+                            output: CGSize = CGSize(width: W, height: H),
+                            trackUncertainty: Bool = false,
+                            onDemandDepth: ((DepthGate.TriggerReason) -> [Float]?)? = nil) -> Selection? {
         crossingMilliseconds = 0
+        depthTrigger = nil
         guard CVPixelBufferGetPixelFormatType(matte) == kCVPixelFormatType_OneComponent8 else { return nil }
         CVPixelBufferLockBaseAddress(matte, .readOnly)
         guard let pixels = CVPixelBufferGetBaseAddress(matte)?.assumingMemoryBound(to: UInt8.self) else {
@@ -538,7 +606,7 @@ struct PresenterMatte {
                 coverage[y*columns+x] = value
                 if value >= threshold {
                     labels[y*columns+x] = -1
-                } else if value >= 2 && depth != nil {
+                } else if value >= 2 && (depth != nil || trackUncertainty) {
                     weakCells.append(y*columns+x)
                 }
             }
@@ -603,12 +671,33 @@ struct PresenterMatte {
             let id = labels[y*columns+x]
             if id > 0 { primary = id }
         }
+        let recentBystander = frame - farSeen <= 30 || frame - rearHumanSeen <= 30 || !neighbors.isEmpty
+        if trackUncertainty {
+            depthTrigger = Self.detectUncertainty(
+                hasActiveBystander: recentBystander,
+                labels: labels,
+                areas: areas,
+                primary: primary,
+                coverage: coverage,
+                weakCells: weakCells,
+                mainFace: mainFace,
+                mainFresh: frame - mainSeen <= 30,
+                columns: columns,
+                rows: rows
+            )
+        }
+        var activeDepth = depth
+        if activeDepth == nil, let preTrigger = depthTrigger, let onDemandDepth {
+            activeDepth = onDemandDepth(preTrigger)
+        }
         var rejectedShoulder: CIImage?
-        let guardImage = depth.flatMap {
+        var substantialRearGuard = false
+        let guardImage = activeDepth.flatMap {
             rearGuard(matte: matte, weakCells: weakCells, coverage: coverage, rescued: rescued,
                       labels: labels, areas: areas, primary: primary, frame: frame,
                       depth: $0, width: depthWidth, height: depthHeight, output: output,
-                      rejectedShoulder: &rejectedShoulder)
+                      rejectedShoulder: &rejectedShoulder,
+                      substantial: &substantialRearGuard)
         }
         var keep = Set<Int>()
         // If the presenter leaves, do not promote a much smaller figure at the back.
@@ -672,6 +761,7 @@ struct PresenterMatte {
         let seatFootprint: CGRect? = noOtherFace ? previous.map { p in
             CGRect(x: p.minX, y: p.minY, width: p.width, height: max(p.height, CGFloat(rows) - p.minY))
         } : nil
+        var usedNearFieldDetached = false
         for id in indices where !keep.contains(id) {
             let insideSeat: Bool
             if let seatFootprint {
@@ -682,21 +772,33 @@ struct PresenterMatte {
                 insideSeat = false
             }
             let nearFieldHeld: Bool
-            if noOtherFace, let depth, areas[id] >= 8, areas[id] <= max(120, areas[primary] / 2) {
+            if noOtherFace, let activeDepth, areas[id] >= 8, areas[id] <= max(120, areas[primary] / 2) {
                 nearFieldHeld = Self.isNearFieldDetachedForeground(
                     componentID: id, primaryID: primary, labels: labels,
                     columns: columns, rows: rows,
-                    depth: depth, depthWidth: depthWidth, depthHeight: depthHeight
+                    depth: activeDepth, depthWidth: depthWidth, depthHeight: depthHeight
                 )
             } else {
                 nearFieldHeld = false
             }
+            if nearFieldHeld { usedNearFieldDetached = true }
             guard recent[id] >= max(4, areas[id] / 4) || insideSeat || nearFieldHeld else { continue }
             let containsOther = rejected.contains { box in
                 let center = CGPoint(x:box.midX*CGFloat(columns),y:box.midY*CGFloat(rows))
                 return bounds[id].contains(center)
             }
             if !containsOther { keep.insert(id) }
+        }
+        if trackUncertainty && activeDepth != nil {
+            if recentBystander {
+                depthTrigger = .multiPerson
+            } else if usedNearFieldDetached {
+                depthTrigger = .detachedIsland
+            } else if substantialRearGuard {
+                depthTrigger = .weakFarPatch
+            } else {
+                depthTrigger = nil
+            }
         }
         if keep.count > 1, noOtherFace {
             let keptArea = keep.reduce(0) { $0 + areas[$1] }

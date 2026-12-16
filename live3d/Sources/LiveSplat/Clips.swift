@@ -916,6 +916,7 @@ func runClip() -> Never {
                 engine.queue.sync {
                     engine.roomOrientation.lock()
                     engine.stage?.applyOrientation(engine.roomOrientation)
+                    engine.foregroundRescue.resetFrameTelemetry()
                     if opt["roomcheck"] == "1" { measuringShown = true }
                 }
                 tClip = CACurrentMediaTime()
@@ -974,6 +975,9 @@ func runClip() -> Never {
             res["input_to_output_ms"] = latency
         }
         if !opticsTrace.isEmpty { res["opticsTrace"] = opticsTrace }
+        let depthTelemetry = engine.foregroundRescue.depthTelemetry().jsonDictionary()
+        for (k, v) in depthTelemetry { res[k] = v }
+        engine.foregroundRescue.logTelemetrySummary()
         let js = (try? JSONSerialization.data(withJSONObject: res, options: [.prettyPrinted, .sortedKeys])) ?? Data()
         try? js.write(to: outURL.appendingPathComponent("replay.json"))
         print(String(data: js, encoding: .utf8) ?? "")

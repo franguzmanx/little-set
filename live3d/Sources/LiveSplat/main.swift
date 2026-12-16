@@ -2533,6 +2533,7 @@ final class LiveDepth {
     private var last: (im: CIImage, pose: HeadPose?)?        // the result before, for smoothing over time
     var follow = true
     init?() {
+        guard DepthMode.current != .off else { return nil }
         guard let url = Bundle.main.url(forResource: "DepthAnythingV2SmallF16", withExtension: "mlmodelc"),
               let m = try? MLModel(contentsOf: url, configuration: MLModelConfiguration()),
               let vm = try? VNCoreMLModel(for: m) else { return nil }
@@ -3677,7 +3678,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         var depthTask: ForegroundRescue.DepthTask?
         if renderRoom, stage != nil {
-            if !UIShot.active { depthTask = foregroundRescue.startDepth(camera: pb) }
+            if !UIShot.active { depthTask = foregroundRescue.startDepth(camera: pb, at: pts, frame: ordinal, waitForLoad: clipReplay != nil) }
             let startVision = frameMeter?.threadSystemTime()
             defer { frameMeter?.finish("Vision caller", since:startVision) }
             // Change ownership only after the new request returns this camera frame's mask.
@@ -3888,13 +3889,23 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // instead of letting PresenterMatte drop the presenter's shoulder as a detached island.
         let bystanderActive = hidesOthers && presenter.hasActiveBystander(at: frameCount)
         let rescueState: ForegroundRescue.MaskState?
-        let depthMap = fine == nil ? nil : depthTask?.wait()
+        var depthMap = fine == nil ? nil : depthTask?.wait()
+        let trackDepthUncertainty = foregroundRescue.depthMode == .gated
         if let st = stage, fine != nil, !bystanderActive, !UIShot.active {
-            foregroundRescue.submit(camera: pb, personMask: maskPB, faceBox: st.lensFace,
-                                    rejectedFaces: [], hasCurrentDepth: depthMap != nil, at: pts)
+            let syncTrigger = foregroundRescue.submit(
+                camera: pb, personMask: maskPB, faceBox: st.lensFace,
+                rejectedFaces: [], hasCurrentDepth: depthMap != nil,
+                at: pts, frame: frameCount, waitForGatedReplay: clipReplay != nil
+            )
+            if depthMap == nil, let syncTrigger, trackDepthUncertainty {
+                depthMap = foregroundRescue.wakeAndPredictSync(
+                    reason: syncTrigger, camera: pb, at: pts, frame: frameCount,
+                    waitForLoad: clipReplay != nil
+                )
+            }
             if let depthMap {
                 rescueState = foregroundRescue.composeSync(personMask: maskPB, depth: depthMap,
-                                                           faceBox: st.lensFace, at: pts)
+                                                           faceBox: st.lensFace, at: pts, frame: frameCount)
             } else {
                 rescueState = foregroundRescue.currentMaskState(at: pts)
             }
@@ -3906,7 +3917,23 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             let rescue = rescuePB.map { CIImage(cvPixelBuffer: $0, options: [.colorSpace: NSNull()]) }
             probe("rescue", rescue ?? CIImage.black.cropped(to: mask.extent))
         }
-        let selection = hidesOthers ? fine.flatMap { presenter.selection(in: $0, rescue: rescuePB, depth: depthMap, camera: pb, frame: frameCount) } : nil
+        var wokeInPresenter = false
+        let selection = hidesOthers ? fine.flatMap {
+            presenter.selection(
+                in: $0, rescue: rescuePB, depth: depthMap, camera: pb, frame: frameCount,
+                trackUncertainty: trackDepthUncertainty,
+                onDemandDepth: trackDepthUncertainty && depthMap == nil ? { reason in
+                    wokeInPresenter = true
+                    return self.foregroundRescue.wakeAndPredictSync(
+                        reason: reason, camera: pb, at: pts, frame: self.frameCount,
+                        waitForLoad: clipReplay != nil
+                    )
+                } : nil
+            )
+        } : nil
+        if trackDepthUncertainty, !wokeInPresenter, let trigger = presenter.depthTrigger {
+            foregroundRescue.noteGateTrigger(trigger, at: pts, frame: frameCount)
+        }
         // Stabilize native coverage only. Ownership is a current-frame decision:
         // remembering it briefly brings the rear person's hair and shirt back after a crossing.
         if let st = stage, fine != nil, steady {
@@ -4451,6 +4478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        engine.foregroundRescue.logTelemetrySummary()
         uiModel?.cancelRoomCreation()
         CrashDiagnostics.shared.markCleanExit()
     }

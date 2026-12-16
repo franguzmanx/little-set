@@ -1,4 +1,4 @@
-// Near-field monocular disparity on CPU+GPU for held-object separation.
+// Near-field monocular disparity for held-object separation and rear-guard suppression.
 // Source: DepthAnything/Depth-Anything-V2 & apple/coreml-depth-anything-v2-small
 //         (https://github.com/DepthAnything/Depth-Anything-V2, https://huggingface.co/apple/coreml-depth-anything-v2-small)
 // Author: Lihe Yang et al. (Depth Anything Authors) / Apple CoreML conversion
@@ -9,12 +9,189 @@ import CoreVideo
 import Foundation
 import QuartzCore
 
+/// Runtime policy for near-field monocular depth (`LS_DEPTH_MODE` / `LSDepthMode`).
+/// Defaults to `.gated` (GATED v2 lazy wake + hysteresis return to sleep).
+enum DepthMode: String, Equatable, Sendable {
+    case on
+    case off
+    case gated
+
+    static let envKey = "LS_DEPTH_MODE"
+    static let defaultsKey = "LSDepthMode"
+    static let defaultMode: DepthMode = .gated
+
+    static func parse(_ raw: String?) -> DepthMode {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return defaultMode
+        }
+        switch trimmed {
+        case "off", "0", "false", "disabled", "none":
+            return .off
+        case "gated", "lazy", "auto", "conditional":
+            return .gated
+        case "on", "1", "true", "enabled", "always":
+            return .on
+        default:
+            return defaultMode
+        }
+    }
+
+    static func resolve(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> DepthMode {
+        let envRaw = environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let envRaw, !envRaw.isEmpty {
+            return parse(envRaw)
+        }
+        let defRaw = defaults.string(forKey: defaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let defRaw, !defRaw.isEmpty {
+            return parse(defRaw)
+        }
+        return defaultMode
+    }
+
+    static var current: DepthMode {
+        resolve()
+    }
+}
+
+/// Cooldown state machine for `LS_DEPTH_MODE=gated`.
+/// Keeps near-field depth asleep (0 predictions) on clean single-presenter frames and
+/// wakes it for `cooldownSeconds` whenever Vision segmentation or presenter selection
+/// reports uncertainty (held object/accessory deficit, enclosed face hole, multiple people,
+/// detached island, or weak far shoulder/background patch).
+struct DepthGate: Equatable, Sendable {
+    enum TriggerReason: String, Equatable, Sendable {
+        case fgDeficit = "fg-deficit"
+        case faceHole = "face-hole"
+        case multiPerson = "multi-person"
+        case detachedIsland = "detached-island"
+        case weakFarPatch = "weak-far-patch"
+    }
+
+    let cooldownSeconds: Double
+    private(set) var activeUntil: Double = -.infinity
+    private(set) var lastTriggerTime: Double = -.infinity
+    private(set) var lastReason: TriggerReason?
+    private(set) var triggerCount: Int = 0
+    private(set) var wakeCount: Int = 0
+    private(set) var sleepCount: Int = 0
+    private(set) var isAwake: Bool = false
+    private(set) var reasonCounts: [TriggerReason: Int] = [:]
+
+    init(cooldownSeconds: Double = 1.0) {
+        self.cooldownSeconds = max(0, cooldownSeconds)
+    }
+
+    mutating func reset() {
+        activeUntil = -.infinity
+        lastTriggerTime = -.infinity
+        lastReason = nil
+        triggerCount = 0
+        wakeCount = 0
+        sleepCount = 0
+        isAwake = false
+        reasonCounts.removeAll()
+    }
+
+    /// Record an uncertainty trigger at `now` (seconds).
+    /// Returns `true` when the gate transitions from inactive to active.
+    @discardableResult
+    mutating func trigger(_ reason: TriggerReason, at now: Double) -> Bool {
+        guard now.isFinite else { return false }
+        let wasActive = isActive(at: now)
+        lastTriggerTime = now
+        activeUntil = now + cooldownSeconds
+        lastReason = reason
+        triggerCount += 1
+        reasonCounts[reason, default: 0] += 1
+        if !wasActive {
+            wakeCount += 1
+            isAwake = true
+        }
+        return !wasActive
+    }
+
+    /// Check whether the gate is active at `now` and record an awake -> asleep transition
+    /// once the cooldown expires.
+    mutating func checkActive(at now: Double) -> (active: Bool, wentToSleep: Bool) {
+        let active = isActive(at: now)
+        if !active && isAwake {
+            isAwake = false
+            sleepCount += 1
+            return (false, true)
+        }
+        return (active, false)
+    }
+
+    func isActive(at now: Double) -> Bool {
+        guard now.isFinite, activeUntil.isFinite else { return false }
+        if lastTriggerTime.isFinite && now < lastTriggerTime - 0.5 {
+            return false
+        }
+        return now <= activeUntil
+    }
+}
+
 final class NearFieldDepth {
     static let modelFile = "DepthAnythingV2SmallF16"
     static let inputWidth = 518
     static let inputHeight = 392
     private static let inputFeatureName = "image"
     private static let outputFeatureName = "depth"
+
+    enum ComputeMode: String, Equatable, Sendable {
+        case gpu
+        case ane
+        case all
+
+        var mlComputeUnits: MLComputeUnits {
+            switch self {
+            case .gpu: return .cpuAndGPU
+            case .ane: return .cpuAndNeuralEngine
+            case .all: return .all
+            }
+        }
+
+        var logLabel: String {
+            switch self {
+            case .gpu: return "GPU"
+            case .ane: return "ANE"
+            case .all: return "ALL"
+            }
+        }
+    }
+
+    static let computeEnvKey = "LS_DEPTH_COMPUTE"
+    static let computeDefaultsKey = "LSDepthCompute"
+    static let defaultComputeMode: ComputeMode = .gpu
+
+    static func resolveComputeMode(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> ComputeMode {
+        let envRaw = environment[computeEnvKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let defRaw = defaults.string(forKey: computeDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let raw = (envRaw?.isEmpty == false ? envRaw : nil)
+            ?? (defRaw?.isEmpty == false ? defRaw : nil)
+        guard let raw else { return defaultComputeMode }
+        switch raw {
+        case "gpu", "cpuandgpu", "cpu_and_gpu":
+            return .gpu
+        case "ane", "neural", "cpuandneuralengine", "cpu_and_neural_engine":
+            return .ane
+        case "all":
+            return .all
+        default:
+            return defaultComputeMode
+        }
+    }
 
     private final class ImageFeatureProvider: NSObject, MLFeatureProvider {
         let featureNames: Set<String> = [NearFieldDepth.inputFeatureName]
@@ -29,6 +206,8 @@ final class NearFieldDepth {
         }
     }
 
+    let mode: DepthMode
+    let computeMode: ComputeMode
     private let lock = NSLock()
     private let loadQueue = DispatchQueue(label: "near-field-depth.load", qos: .utility)
     private var model: MLModel?
@@ -36,6 +215,10 @@ final class NearFieldDepth {
     private var failed = false
     private var shouldBeLoaded = false
     private var loadGeneration: UInt64 = 0
+    private var loggedMode = false
+    private var _loadAttempts = 0
+    private var _predictionCount = 0
+    private var _loadDurationMs: Double?
     private var scaledPB: CVPixelBuffer?
     private var inputProvider: ImageFeatureProvider?
     private var outputBackingPB: CVPixelBuffer?
@@ -51,16 +234,62 @@ final class NearFieldDepth {
     private var vImageTempSize = 0
     private(set) var lastMs: Double = 0
 
+    init(
+        mode: DepthMode = .current,
+        computeMode: ComputeMode = NearFieldDepth.resolveComputeMode()
+    ) {
+        self.mode = mode
+        self.computeMode = computeMode
+    }
+
+    var isDisabled: Bool { mode == .off }
+
     var ready: Bool {
         lock.withLock { model != nil }
+    }
+
+    var loadAttempts: Int {
+        lock.withLock { _loadAttempts }
+    }
+
+    var predictionCount: Int {
+        lock.withLock { _predictionCount }
+    }
+
+    var loadDurationMs: Double? {
+        lock.withLock { _loadDurationMs }
     }
 
     var isUsingOutputBacking: Bool {
         predictionOptions != nil
     }
 
+    var hasAllocatedBuffers: Bool {
+        lock.withLock {
+            model != nil || scaledPB != nil || outputBackingPB != nil
+                || outputBackingArray != nil || vImageTemp != nil
+        }
+    }
+
     deinit {
         if let ptr = vImageTemp { free(ptr) }
+    }
+
+    func logModeOnce() {
+        let shouldLog: Bool = lock.withLock {
+            if loggedMode { return false }
+            loggedMode = true
+            return true
+        }
+        guard shouldLog else { return }
+        switch mode {
+        case .off:
+            logLine("near-field depth: disabled (LS_DEPTH_MODE=off)")
+        case .gated:
+            logLine("near-field depth: gated lazy mode (LS_DEPTH_MODE=gated, compute=\(computeMode.logLabel))")
+        case .on:
+            break
+        }
     }
 
     /// Locate DepthAnythingV2SmallF16.{mlmodelc,mlpackage} without hardcoded user paths.
@@ -98,25 +327,40 @@ final class NearFieldDepth {
         }
     }
 
-    /// Release CPU/IOSurface resize scratch buffers on the caller's prediction queue when unloaded.
+    /// Release CPU/IOSurface resize and output-backing scratch buffers on the caller's prediction queue when unloaded.
     func releaseScratchBuffers() {
         let unloaded = lock.withLock { !shouldBeLoaded && model == nil }
         guard unloaded else { return }
-        scaledPB = nil
-        if let ptr = vImageTemp {
-            free(ptr)
-            vImageTemp = nil
-            vImageTempSize = 0
+        lock.withLock {
+            scaledPB = nil
+            inputProvider = nil
+            outputBackingPB = nil
+            outputBackingArray = nil
+            predictionOptions = nil
+            outputBackingConfigured = false
+            disparityBuffers = [[], []]
+            disparitySlot = 0
+            if let ptr = vImageTemp {
+                free(ptr)
+                vImageTemp = nil
+                vImageTempSize = 0
+            }
         }
     }
 
-    /// Load and warm up DepthAnythingV2SmallF16 on CPU+GPU so it runs in ~11.7 ms
-    /// in parallel with Apple Vision's ANE person segmentation (zero ANE contention).
+    /// Load and warm up DepthAnythingV2SmallF16 using the configured compute units
+    /// (`LS_DEPTH_COMPUTE` / `LSDepthCompute`, default `.gpu` = `.cpuAndGPU` for zero
+    /// ANE contention with Vision person segmentation and clean cushion/object parity).
     func load(wait: Bool = false) {
+        if mode == .off {
+            logModeOnce()
+            return
+        }
         let startGen: UInt64? = lock.withLock {
             shouldBeLoaded = true
             if model != nil || loading || failed { return nil }
             loading = true
+            _loadAttempts += 1
             loadGeneration &+= 1
             return loadGeneration
         }
@@ -146,7 +390,7 @@ final class NearFieldDepth {
                     }
                 }
                 let cfg = MLModelConfiguration()
-                cfg.computeUnits = .cpuAndGPU
+                cfg.computeUnits = self.computeMode.mlComputeUnits
                 let m = try MLModel(contentsOf: url, configuration: cfg)
                 var warmPB: CVPixelBuffer?
                 let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
@@ -157,14 +401,16 @@ final class NearFieldDepth {
                         "image": MLFeatureValue(pixelBuffer: warmPB)
                     ]))
                 }
+                let loadMs = (CACurrentMediaTime() - t0) * 1000.0
                 let kept: Bool = self.lock.withLock {
                     guard self.shouldBeLoaded, self.loadGeneration == gen else { return false }
                     self.model = m
+                    self._loadDurationMs = loadMs
                     return true
                 }
                 if kept {
-                    logLine(String(format: "near-field depth: ready in %.2f s on GPU (%@)",
-                                   CACurrentMediaTime() - t0, url.lastPathComponent))
+                    logLine(String(format: "near-field depth: ready in %.2f s on %@ (%@)",
+                                   loadMs / 1000.0, self.computeMode.logLabel, url.lastPathComponent))
                 }
             } catch {
                 self.lock.withLock { self.failed = true }
@@ -175,8 +421,12 @@ final class NearFieldDepth {
     }
 
     /// Predict relative disparity (`0..1`, higher = closer) resized to `(outWidth, outHeight)` top-down.
-    /// Resizes input on CPU via vImage and runs Core ML inference on CPU+GPU (`.cpuAndGPU`).
+    /// Resizes input on CPU via vImage and runs Core ML inference with reusable output backings.
     func predict(camera: CVPixelBuffer, outWidth: Int, outHeight: Int) -> [Float]? {
+        if mode == .off {
+            logModeOnce()
+            return nil
+        }
         guard let m = lock.withLock({ model }) else {
             load(wait: false)
             return nil
@@ -244,6 +494,7 @@ final class NearFieldDepth {
         guard let depthPB = result.featureValue(for: Self.outputFeatureName)?.imageBufferValue else { return nil }
 
         lastMs = (CACurrentMediaTime() - t0) * 1000.0
+        lock.withLock { _predictionCount += 1 }
         let sw = CVPixelBufferGetWidth(depthPB)
         guard sw > 0 else { return nil }
         let xTable = xIndices(sourceWidth: sw, outputWidth: outWidth)

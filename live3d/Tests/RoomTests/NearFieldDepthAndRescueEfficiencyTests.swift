@@ -410,7 +410,7 @@ final class NearFieldDepthAndRescueEfficiencyTests: XCTestCase {
             return
         }
 
-        let depth = NearFieldDepth()
+        let depth = NearFieldDepth(mode: .on, computeMode: .gpu)
         depth.load(wait: true)
         XCTAssertTrue(depth.ready, "NearFieldDepth should load when DEPTH_MODEL is valid")
 
@@ -477,7 +477,7 @@ final class NearFieldDepthAndRescueEfficiencyTests: XCTestCase {
     }
 
     func testComposeSyncReusesScratchWithoutExclusivityConflict() throws {
-        let rescue = ForegroundRescue()
+        let rescue = ForegroundRescue(mode: .on, computeMode: .gpu)
         let maskPB = try XCTUnwrap(makePixelBuffer(width: 512, height: 512, format: kCVPixelFormatType_OneComponent8))
         CVPixelBufferLockBaseAddress(maskPB, [])
         if let base = CVPixelBufferGetBaseAddress(maskPB)?.assumingMemoryBound(to: UInt8.self) {

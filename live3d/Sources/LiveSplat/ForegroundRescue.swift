@@ -7,6 +7,7 @@
 import Foundation
 import CoreVideo
 import CoreImage
+import QuartzCore
 import Vision
 
 final class ForegroundRescue {
@@ -15,6 +16,67 @@ final class ForegroundRescue {
     static let depthWorkWidth = 256
     static let depthWorkHeight = 256
     private static let zeroMask256 = [UInt8](repeating: 0, count: depthWorkWidth * depthWorkHeight)
+
+    /// Minimum strong (`>= 128`) rescued pixels at 256x256 required to sustain `LS_DEPTH_MODE=gated`
+    /// while awake (prevents 1-pixel edge/feather self-latching after a held object leaves frame).
+    static let gatedSustainedRescueMinPixels = 40
+    /// Minimum strong (`>= 128`) face-hole pixels at 256x256 required to wake depth.
+    static let gatedFaceHoleMinPixels = 16
+
+    static let fgProbeIdleHzEnvKey = "LS_FG_PROBE_IDLE_HZ"
+    static let fgProbeIdleHzDefaultsKey = "LSFgProbeHz"
+    static let defaultFgProbeIdleHz: Double = 16.7
+
+    static func resolveFgProbeIdleHz(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> Double {
+        if let raw = environment[fgProbeIdleHzEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let v = Double(raw), v.isFinite, v > 0 {
+            return v
+        }
+        if let raw = defaults.object(forKey: fgProbeIdleHzDefaultsKey) {
+            if let v = raw as? Double, v.isFinite, v > 0 { return v }
+            if let s = raw as? String,
+               let v = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+               v.isFinite, v > 0 {
+                return v
+            }
+        }
+        return defaultFgProbeIdleHz
+    }
+
+    struct DepthTelemetry: Equatable, Sendable {
+        let depthMode: String
+        let computeMode: String
+        let fgProbeIdleHz: Double
+        let modelLoaded: Bool
+        let loadMs: Double?
+        let framesTotal: Int
+        let framesActive: Int
+        let framesSlept: Int
+        let wakeCount: Int
+        let sleepCount: Int
+        let firstWakeMs: Double?
+        let triggerReasons: [String: Int]
+
+        func jsonDictionary() -> [String: Any] {
+            [
+                "depth_mode": depthMode,
+                "depth_compute": computeMode,
+                "fg_probe_idle_hz": fgProbeIdleHz,
+                "depth_model_loaded": modelLoaded,
+                "depth_load_ms": loadMs.map { (($0 * 10.0).rounded() / 10.0) } ?? NSNull(),
+                "depth_frames_total": framesTotal,
+                "depth_frames_active": framesActive,
+                "depth_frames_slept": framesSlept,
+                "depth_wake_count": wakeCount,
+                "depth_sleep_count": sleepCount,
+                "depth_first_wake_ms": firstWakeMs.map { (($0 * 10.0).rounded() / 10.0) } ?? NSNull(),
+                "depth_trigger_reasons": triggerReasons
+            ]
+        }
+    }
 
     struct XIndexTableCache {
         private var sourceWidth = 0
@@ -93,18 +155,33 @@ final class ForegroundRescue {
         var fgAlpha512: [UInt8] = []
         var alphaXCache = XIndexTableCache()
         var labelsXCache = XIndexTableCache()
+        var legacyDownXCache = XIndexTableCache()
         var personXCache = XIndexTableCache()
     }
 
+    let depthMode: DepthMode
+    let fgProbeIdleHz: Double
     private let queue = DispatchQueue(label: "foreground-rescue", qos: .userInitiated)
     private let depthQueue = DispatchQueue(label: "foreground-rescue.depth", qos: .userInitiated)
-    private let depth = NearFieldDepth()
+    private let depth: NearFieldDepth
     private let lock = NSLock()
     private let composeLock = NSLock()
     private var composePersonXCache = XIndexTableCache()
     private var composePerson256: [UInt8] = []
     private var composeScratch = ComposeScratch()
     private let workerScratch = WorkerScratch()
+    private var depthGate: DepthGate
+    private var framesTotal = 0
+    private var framesActive = 0
+    private var framesSlept = 0
+    private var firstWakeMs: Double?
+    private var pendingWakeWallStart: Double?
+    private var pendingWakeNumber: Int = 0
+    private var pendingWakeReason: DepthGate.TriggerReason?
+    private var pendingWakeFrame: Int = 0
+    private var pendingWakePts: Double = 0
+    private var lastDepthFrameIndex: Int = -1
+    private var lastDepthFrameSlept = false
     private var busy = false
     private var generation = 0
     private var latestBuffer: CVPixelBuffer?
@@ -138,7 +215,16 @@ final class ForegroundRescue {
         }
     }
 
-    init() {
+    init(
+        mode: DepthMode = .current,
+        computeMode: NearFieldDepth.ComputeMode = NearFieldDepth.resolveComputeMode(),
+        gateCooldown: Double = 1.0,
+        fgProbeIdleHz: Double = ForegroundRescue.resolveFgProbeIdleHz()
+    ) {
+        self.depthMode = mode
+        self.fgProbeIdleHz = fgProbeIdleHz
+        self.depth = NearFieldDepth(mode: mode, computeMode: computeMode)
+        self.depthGate = DepthGate(cooldownSeconds: gateCooldown)
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_OneComponent8,
             kCVPixelBufferWidthKey as String: Self.maskWidth,
@@ -147,24 +233,132 @@ final class ForegroundRescue {
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
         CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
-        let attrs256: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_OneComponent8,
-            kCVPixelBufferWidthKey as String: Self.depthWorkWidth,
-            kCVPixelBufferHeightKey as String: Self.depthWorkHeight,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
-        ]
-        CVPixelBufferPoolCreate(nil, nil, attrs256 as CFDictionary, &pool256)
+        if mode != .off {
+            let attrs256: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_OneComponent8,
+                kCVPixelBufferWidthKey as String: Self.depthWorkWidth,
+                kCVPixelBufferHeightKey as String: Self.depthWorkHeight,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            CVPixelBufferPoolCreate(nil, nil, attrs256 as CFDictionary, &pool256)
+        }
     }
 
-    /// Pre-load and warm up the GPU near-field depth model (used before clip replay pre-roll).
+    var depthReady: Bool { depth.ready }
+    var depthComputeMode: NearFieldDepth.ComputeMode { depth.computeMode }
+    var depthLoadAttempts: Int { depth.loadAttempts }
+    var depthPredictionCount: Int { depth.predictionCount }
+    var depthHasAllocatedBuffers: Bool { depth.hasAllocatedBuffers || pool256 != nil }
+    func isDepthGateActive(at now: Double) -> Bool { lock.withLock { depthGate.isActive(at: now) } }
+    var depthGateTriggerCount: Int { lock.withLock { depthGate.triggerCount } }
+    var depthGateWakeCount: Int { lock.withLock { depthGate.wakeCount } }
+    var depthGateSleepCount: Int { lock.withLock { depthGate.sleepCount } }
+    var depthGateLastReason: DepthGate.TriggerReason? { lock.withLock { depthGate.lastReason } }
+
+    /// Target interval between Vision foreground-instance probes when idle vs ramped.
+    /// Defaults to full-rate `minInterval` (`0.060 s` ~16.7 Hz) to prevent hand/cushion wake lag,
+    /// while still supporting lower idle probe rates via `LS_FG_PROBE_IDLE_HZ` / `LSFgProbeHz`.
+    func fgProbeInterval(active: Bool, lowPowerMode: Bool) -> Double {
+        let fastInterval = lowPowerMode ? 0.14 : Self.minInterval
+        guard depthMode == .gated, !active, fgProbeIdleHz < 16.0 else {
+            return fastInterval
+        }
+        return max(fastInterval, 1.0 / fgProbeIdleHz)
+    }
+
+    /// Snapshot of structured depth telemetry for replay.json and session-end logs.
+    func depthTelemetry() -> DepthTelemetry {
+        let modelLoaded = depth.ready
+        let loadMs = depth.loadDurationMs
+        let computeLabel = depth.computeMode.rawValue
+        return lock.withLock {
+            var reasons: [String: Int] = [:]
+            for (k, v) in depthGate.reasonCounts {
+                reasons[k.rawValue] = v
+            }
+            return DepthTelemetry(
+                depthMode: depthMode.rawValue,
+                computeMode: computeLabel,
+                fgProbeIdleHz: fgProbeIdleHz,
+                modelLoaded: modelLoaded,
+                loadMs: loadMs,
+                framesTotal: framesTotal,
+                framesActive: framesActive,
+                framesSlept: framesSlept,
+                wakeCount: depthGate.wakeCount,
+                sleepCount: depthGate.sleepCount,
+                firstWakeMs: firstWakeMs,
+                triggerReasons: reasons
+            )
+        }
+    }
+
+    /// Reset per-frame active/slept counters right after replay pre-roll finishes
+    /// so telemetry reflects the actual clip frames.
+    func resetFrameTelemetry() {
+        lock.withLock {
+            framesTotal = 0
+            framesActive = 0
+            framesSlept = 0
+            lastDepthFrameIndex = -1
+            lastDepthFrameSlept = false
+        }
+    }
+
+    /// Emit one structured JSON summary line to live.log at replay or session end.
+    func logTelemetrySummary() {
+        let dict = depthTelemetry().jsonDictionary()
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            logLine("near-field depth telemetry: \(json)")
+        }
+    }
+
+    /// Record an uncertainty signal for `LS_DEPTH_MODE=gated` and hold depth active for its cooldown window.
+    @discardableResult
+    func noteGateTrigger(_ reason: DepthGate.TriggerReason, at now: Double, frame: Int = 0) -> Bool {
+        guard depthMode == .gated else { return false }
+        let timestamp = now.isFinite ? now : CACurrentMediaTime()
+        let wallNow = CACurrentMediaTime()
+        let (woke, wakeNum): (Bool, Int) = lock.withLock {
+            let w = depthGate.trigger(reason, at: timestamp)
+            if w {
+                pendingWakeWallStart = wallNow
+                pendingWakeNumber = depthGate.wakeCount
+                pendingWakeReason = reason
+                pendingWakeFrame = frame
+                pendingWakePts = timestamp
+            }
+            return (w, depthGate.wakeCount)
+        }
+        if woke {
+            logLine(String(format: "near-field depth: wake #%d reason=%@ frame=%d pts=%.3fs",
+                           wakeNum, reason.rawValue, frame, timestamp))
+        }
+        return woke
+    }
+
+    /// Pre-load and warm up the near-field depth model (used before clip replay pre-roll).
+    /// In `off` and `gated` modes, never eagerly loads the model.
     func warmUp() {
-        depth.load(wait: true)
+        switch depthMode {
+        case .on:
+            depth.load(wait: true)
+        case .off, .gated:
+            depth.logModeOnce()
+        }
     }
 
     /// Begin reloading the near-field depth model asynchronously when capture resumes from idle.
+    /// In `off` and `gated` modes, never eagerly loads the model.
     func warmUpAsync() {
-        depth.load(wait: false)
+        switch depthMode {
+        case .on:
+            depth.load(wait: false)
+        case .off, .gated:
+            depth.logModeOnce()
+        }
     }
 
     /// Return unused pooled rescue mask IOSurfaces back to the OS.
@@ -185,23 +379,162 @@ final class ForegroundRescue {
 
     var depthModelReady: Bool { depth.ready }
 
-    /// Start current-frame near-field depth prediction asynchronously on GPU so it overlaps
-    /// completely with Vision's ANE person segmentation (~11.7 ms hidden behind ~26 ms ANE).
-    func startDepth(camera: CVPixelBuffer) -> DepthTask? {
-        if !depth.ready {
-            depth.load(wait: false)
+    /// Start current-frame near-field depth prediction asynchronously when active.
+    func startDepth(camera: CVPixelBuffer, at now: Double = CACurrentMediaTime(),
+                    frame: Int = 0, waitForLoad: Bool = false) -> DepthTask? {
+        let timestamp = now.isFinite ? now : CACurrentMediaTime()
+        switch depthMode {
+        case .off:
+            depth.logModeOnce()
+            lock.withLock {
+                framesTotal += 1
+                framesSlept += 1
+                lastDepthFrameIndex = frame
+                lastDepthFrameSlept = true
+            }
             return nil
+        case .gated:
+            depth.logModeOnce()
+            let (active, wentToSleep, sleepNum): (Bool, Bool, Int) = lock.withLock {
+                let r = depthGate.checkActive(at: timestamp)
+                return (r.active, r.wentToSleep, depthGate.sleepCount)
+            }
+            if wentToSleep {
+                logLine(String(format: "near-field depth: sleep #%d frame=%d pts=%.3fs",
+                               sleepNum, frame, timestamp))
+            }
+            guard active else {
+                lock.withLock {
+                    framesTotal += 1
+                    framesSlept += 1
+                    lastDepthFrameIndex = frame
+                    lastDepthFrameSlept = true
+                }
+                return nil
+            }
+            if !depth.ready {
+                depth.load(wait: waitForLoad)
+                if !depth.ready {
+                    lock.withLock {
+                        framesTotal += 1
+                        framesSlept += 1
+                        lastDepthFrameIndex = frame
+                        lastDepthFrameSlept = true
+                    }
+                    return nil
+                }
+            }
+        case .on:
+            if !depth.ready {
+                depth.load(wait: false)
+                lock.withLock {
+                    framesTotal += 1
+                    framesSlept += 1
+                    lastDepthFrameIndex = frame
+                    lastDepthFrameSlept = true
+                }
+                return nil
+            }
+        }
+        lock.withLock {
+            framesTotal += 1
+            framesActive += 1
+            lastDepthFrameIndex = frame
+            lastDepthFrameSlept = false
         }
         let task = DepthTask()
         task.group.enter()
         depthQueue.async { [weak self] in
             defer { task.group.leave() }
             guard let self else { return }
-            task.result = self.depth.predict(camera: camera,
-                                             outWidth: Self.depthWorkWidth,
-                                             outHeight: Self.depthWorkHeight)
+            let map = self.depth.predict(camera: camera,
+                                         outWidth: Self.depthWorkWidth,
+                                         outHeight: Self.depthWorkHeight)
+            task.result = map
+            if map != nil {
+                self.finishPendingWakeLatencyIfNeeded()
+            }
         }
         return task
+    }
+
+    /// Synchronously wake `LS_DEPTH_MODE=gated` and run near-field depth on the CURRENT frame
+    /// so sudden detached hands (`hair_curls`), cushion bleeds (`chair_desk`), or held cups
+    /// (`phone_or_cup`) are protected on frame 0 of the event without waiting for the next frame.
+    func wakeAndPredictSync(reason: DepthGate.TriggerReason, camera: CVPixelBuffer,
+                            at now: Double, frame: Int = 0, waitForLoad: Bool = false) -> [Float]? {
+        guard depthMode == .gated else { return nil }
+        let timestamp = now.isFinite ? now : CACurrentMediaTime()
+        let wallStart = CACurrentMediaTime()
+        let (woke, wakeNum): (Bool, Int) = lock.withLock {
+            let w = depthGate.trigger(reason, at: timestamp)
+            if w {
+                pendingWakeWallStart = wallStart
+                pendingWakeNumber = depthGate.wakeCount
+                pendingWakeReason = reason
+                pendingWakeFrame = frame
+                pendingWakePts = timestamp
+            }
+            return (w, depthGate.wakeCount)
+        }
+        if !depth.ready {
+            depth.load(wait: waitForLoad)
+            guard depth.ready else {
+                if woke {
+                    logLine(String(format: "near-field depth: wake #%d reason=%@ frame=%d pts=%.3fs (loading async)",
+                                   wakeNum, reason.rawValue, frame, timestamp))
+                }
+                return nil
+            }
+        }
+        var map: [Float]?
+        depthQueue.sync {
+            map = self.depth.predict(camera: camera,
+                                     outWidth: Self.depthWorkWidth,
+                                     outHeight: Self.depthWorkHeight)
+        }
+        guard let map else { return nil }
+        lock.withLock {
+            if lastDepthFrameIndex == frame && lastDepthFrameSlept && framesSlept > 0 {
+                framesSlept -= 1
+                framesActive += 1
+                lastDepthFrameSlept = false
+            }
+        }
+        let wakeMs = (CACurrentMediaTime() - wallStart) * 1000.0
+        let logged: (Int, String, Int, Double, Double)? = lock.withLock {
+            guard pendingWakeWallStart != nil else { return nil }
+            let ms = (CACurrentMediaTime() - (pendingWakeWallStart ?? wallStart)) * 1000.0
+            if firstWakeMs == nil { firstWakeMs = ms }
+            let info = (pendingWakeNumber, (pendingWakeReason ?? reason).rawValue, pendingWakeFrame, pendingWakePts, ms)
+            pendingWakeWallStart = nil
+            pendingWakeReason = nil
+            return info
+        }
+        if let info = logged {
+            logLine(String(format: "near-field depth: wake #%d reason=%@ frame=%d pts=%.3fs latency=%.1fms",
+                           info.0, info.1, info.2, info.3, info.4))
+        } else if woke {
+            logLine(String(format: "near-field depth: wake #%d reason=%@ frame=%d pts=%.3fs latency=%.1fms",
+                           wakeNum, reason.rawValue, frame, timestamp, wakeMs))
+        }
+        return map
+    }
+
+    private func finishPendingWakeLatencyIfNeeded() {
+        let logged: (Int, String, Int, Double, Double)? = lock.withLock {
+            guard let start = pendingWakeWallStart else { return nil }
+            let ms = (CACurrentMediaTime() - start) * 1000.0
+            if firstWakeMs == nil { firstWakeMs = ms }
+            let info = (pendingWakeNumber, pendingWakeReason?.rawValue ?? "unknown", pendingWakeFrame, pendingWakePts, ms)
+            pendingWakeWallStart = nil
+            pendingWakeReason = nil
+            return info
+        }
+        if let info = logged {
+            logLine(String(format: "near-field depth: wake #%d ready reason=%@ frame=%d pts=%.3fs latency=%.1fms",
+                           info.0, info.1, info.2, info.3, info.4))
+        }
     }
 
     func reset() {
@@ -213,6 +546,15 @@ final class ForegroundRescue {
             latestFgAlpha256 = nil
             latestFgLabels256 = nil
             latestFgTime = -Double.infinity
+            depthGate.reset()
+            framesTotal = 0
+            framesActive = 0
+            framesSlept = 0
+            firstWakeMs = nil
+            pendingWakeWallStart = nil
+            pendingWakeReason = nil
+            lastDepthFrameIndex = -1
+            lastDepthFrameSlept = false
         }
     }
 
@@ -232,16 +574,47 @@ final class ForegroundRescue {
     /// Schedule an asynchronous Vision foreground-instance pass (off the render loop).
     /// When `hasCurrentDepth` is true, caches `256x256` fgAlpha/labels for zero-lag synchronous
     /// fusion with current-frame depth + personMask; otherwise falls back to legacy Vision-only rescue.
+    /// In `LS_DEPTH_MODE=gated` deterministic replay (`waitForGatedReplay: true` while asleep),
+    /// runs synchronously when due and returns any newly detected trigger reason for immediate wake.
+    @discardableResult
     func submit(camera: CVPixelBuffer, personMask: CVPixelBuffer, faceBox: CGRect?,
-                rejectedFaces: [CGRect], hasCurrentDepth: Bool = false, at now: Double) {
-        let interval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.14 : Self.minInterval
+                rejectedFaces: [CGRect], hasCurrentDepth: Bool = false,
+                at now: Double, frame: Int = 0, waitForGatedReplay: Bool = false) -> DepthGate.TriggerReason? {
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let myGen: Int? = lock.withLock {
-            guard !busy, now - lastSubmittedAt >= interval else { return nil }
+            let probeActive = hasCurrentDepth
+                || depthGate.isActive(at: now)
+                || (latestBuffer != nil && (now - latestTime) <= Self.maxAge)
+            let interval = fgProbeInterval(active: probeActive, lowPowerMode: lowPower)
+            let due = (now < lastSubmittedAt - 0.5) || (now - lastSubmittedAt >= interval)
+            guard !busy, due else { return nil }
             busy = true
             lastSubmittedAt = now
             return generation
         }
-        guard let myGen else { return }
+        guard let myGen else { return nil }
+        if waitForGatedReplay && depthMode == .gated && !hasCurrentDepth {
+            var syncTrigger: DepthGate.TriggerReason?
+            queue.sync {
+                defer { self.lock.withLock { self.busy = false } }
+                let legacy = self.runLegacyVision(camera: camera, personMask: personMask,
+                                                  faceBox: faceBox, rejectedFaces: rejectedFaces,
+                                                  at: now, frame: frame, noteTrigger: false)
+                syncTrigger = legacy.trigger
+                self.lock.withLock {
+                    guard self.generation == myGen else { return }
+                    self.latestBuffer = legacy.buffer
+                    if legacy.buffer != nil {
+                        self.latestVersion &+= 1
+                        if self.latestVersion == 0 { self.latestVersion = 1 }
+                        self.latestTime = now
+                    } else {
+                        self.latestTime = -Double.infinity
+                    }
+                }
+            }
+            return syncTrigger
+        }
         queue.async { [weak self] in
             guard let self else { return }
             defer { self.lock.withLock { self.busy = false } }
@@ -255,12 +628,13 @@ final class ForegroundRescue {
                     }
                 }
             } else {
-                let result = self.runLegacyVision(camera: camera, personMask: personMask,
-                                                  faceBox: faceBox, rejectedFaces: rejectedFaces)
+                let legacy = self.runLegacyVision(camera: camera, personMask: personMask,
+                                                  faceBox: faceBox, rejectedFaces: rejectedFaces,
+                                                  at: now, frame: frame, noteTrigger: true)
                 self.lock.withLock {
                     guard self.generation == myGen else { return }
-                    self.latestBuffer = result
-                    if result != nil {
+                    self.latestBuffer = legacy.buffer
+                    if legacy.buffer != nil {
                         self.latestVersion &+= 1
                         if self.latestVersion == 0 { self.latestVersion = 1 }
                         self.latestTime = now
@@ -270,12 +644,28 @@ final class ForegroundRescue {
                 }
             }
         }
+        return nil
+    }
+
+    /// True only when a rescue mask contains a genuine foreground object/deficit cluster
+    /// (strong alpha `>= 128` covering at least `gatedSustainedRescueMinPixels`), preventing
+    /// 1-pixel edge/feather self-latching in `LS_DEPTH_MODE=gated`.
+    static func hasSubstantialRescue(_ rescueBytes: [UInt8], width: Int, height: Int) -> Bool {
+        guard width > 0, height > 0, rescueBytes.count == width * height else { return false }
+        let scale = max(1, width / 256)
+        let threshold = gatedSustainedRescueMinPixels * scale * scale
+        var strong = 0
+        for v in rescueBytes where v >= 128 {
+            strong += 1
+            if strong >= threshold { return true }
+        }
+        return false
     }
 
     /// Synchronous zero-lag rescue fusion (~0.6 ms CPU at 256x256) using the EXACT current-frame
     /// `personMask` + current-frame `depth` + latest cached async Vision foreground-instance map.
     func composeSync(personMask: CVPixelBuffer, depth depthMap: [Float],
-                     faceBox: CGRect?, at now: Double) -> MaskState? {
+                     faceBox: CGRect?, at now: Double, frame: Int = 0) -> MaskState? {
         let w = Self.depthWorkWidth, h = Self.depthWorkHeight
         guard depthMap.count == w * h else { return nil }
         let (fgAlpha, fgLabels): ([UInt8], [UInt8]) = lock.withLock {
@@ -285,7 +675,7 @@ final class ForegroundRescue {
             }
             return (Self.zeroMask256, Self.zeroMask256)
         }
-        let pb: CVPixelBuffer? = composeLock.withLock {
+        let (pb, substantial): (CVPixelBuffer?, Bool) = composeLock.withLock {
             Self.downsamplePersonMask(personMask, width: w, height: h,
                                       xTableCache: &composePersonXCache,
                                       into: &composePerson256)
@@ -298,10 +688,15 @@ final class ForegroundRescue {
                 faceBox: faceBox,
                 scratch: &composeScratch
             )
-            guard composeScratch.out.contains(where: { $0 >= 16 }) else { return nil }
-            return makePixelBuffer(from: composeScratch.out, width: w, height: h, use256: true)
+            guard composeScratch.out.contains(where: { $0 >= 16 }) else { return (nil, false) }
+            let isSubstantial = depthMode == .gated
+                && Self.hasSubstantialRescue(composeScratch.out, width: w, height: h)
+            return (makePixelBuffer(from: composeScratch.out, width: w, height: h, use256: true), isSubstantial)
         }
         guard let pb else { return nil }
+        if substantial {
+            noteGateTrigger(.fgDeficit, at: now, frame: frame)
+        }
         let ver: UInt64 = lock.withLock {
             latestVersion &+= 1
             if latestVersion == 0 { latestVersion = 1 }
@@ -336,14 +731,16 @@ final class ForegroundRescue {
     }
 
     private func runLegacyVision(camera: CVPixelBuffer, personMask: CVPixelBuffer,
-                                 faceBox: CGRect?, rejectedFaces: [CGRect]) -> CVPixelBuffer? {
+                                 faceBox: CGRect?, rejectedFaces: [CGRect],
+                                 at now: Double, frame: Int = 0,
+                                 noteTrigger: Bool = true) -> (buffer: CVPixelBuffer?, trigger: DepthGate.TriggerReason?) {
         let iw = Self.maskWidth, ih = Self.maskHeight
         let req = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: camera, options: [:])
         guard (try? handler.perform([req])) != nil,
-              let obs = req.results?.first, !obs.allInstances.isEmpty else { return nil }
+              let obs = req.results?.first, !obs.allInstances.isEmpty else { return (nil, nil) }
         let instPB = obs.instanceMask
-        guard CVPixelBufferGetWidth(instPB) == iw, CVPixelBufferGetHeight(instPB) == ih else { return nil }
+        guard CVPixelBufferGetWidth(instPB) == iw, CVPixelBufferGetHeight(instPB) == ih else { return (nil, nil) }
 
         Self.downsamplePersonMask(personMask, width: iw, height: ih,
                                   xTableCache: &workerScratch.personXCache,
@@ -352,13 +749,32 @@ final class ForegroundRescue {
         let selection = Self.selectInstances(labels: workerScratch.labels512, personMask: workerScratch.person512,
                                              width: iw, height: ih,
                                              faceBox: faceBox, rejectedFaces: rejectedFaces)
-        guard !selection.allKept.isEmpty else { return nil }
+        guard !selection.allKept.isEmpty else { return (nil, nil) }
 
         let keptIndexSet = IndexSet(selection.allKept)
-        guard let softPB = try? obs.generateMask(forInstances: keptIndexSet) else { return nil }
+        guard let softPB = try? obs.generateMask(forInstances: keptIndexSet) else { return (nil, nil) }
         Self.readAlphaAsUInt8(softPB, width: iw, height: ih,
                               xTableCache: &workerScratch.alphaXCache,
                               into: &workerScratch.fgAlpha512)
+
+        if depthMode == .gated {
+            let w = Self.depthWorkWidth, h = Self.depthWorkHeight
+            let slot = workerScratch.alphaSlot
+            workerScratch.alphaSlot = 1 - slot
+            Self.downsampleUInt8(workerScratch.fgAlpha512, srcW: iw, srcH: ih, dstW: w, dstH: h,
+                                 xTableCache: &workerScratch.legacyDownXCache,
+                                 into: &workerScratch.alpha256[slot])
+            Self.downsampleUInt8(workerScratch.labels512, srcW: iw, srcH: ih, dstW: w, dstH: h,
+                                 xTableCache: &workerScratch.labelsXCache,
+                                 into: &workerScratch.labels256[slot])
+            let a256 = workerScratch.alpha256[slot]
+            let l256 = workerScratch.labels256[slot]
+            lock.withLock {
+                self.latestFgAlpha256 = a256
+                self.latestFgLabels256 = l256
+                self.latestFgTime = now
+            }
+        }
 
         let rescueBytes = Self.composeRescueMask(fgAlpha: workerScratch.fgAlpha512,
                                                  labels: workerScratch.labels512,
@@ -366,8 +782,108 @@ final class ForegroundRescue {
                                                  width: iw, height: ih,
                                                  faceBox: faceBox,
                                                  attachedInstances: selection.attachedObjects)
-        guard rescueBytes.contains(where: { $0 >= 16 }) else { return nil }
-        return makePixelBuffer(from: rescueBytes, width: iw, height: ih, use256: false)
+        var trigger: DepthGate.TriggerReason?
+        if depthMode == .gated {
+            trigger = Self.detectUncertaintyTrigger(fgAlpha: workerScratch.fgAlpha512,
+                                                    labels: workerScratch.labels512,
+                                                    personMask: workerScratch.person512,
+                                                    width: iw, height: ih,
+                                                    faceBox: faceBox,
+                                                    rejectedFaces: rejectedFaces,
+                                                    attachedInstances: selection.attachedObjects,
+                                                    rescueBytes: rescueBytes)
+            if noteTrigger, let trigger {
+                noteGateTrigger(trigger, at: now, frame: frame)
+            }
+        }
+        guard rescueBytes.contains(where: { $0 >= 16 }) else { return (nil, trigger) }
+        return (makePixelBuffer(from: rescueBytes, width: iw, height: ih, use256: false), trigger)
+    }
+
+    /// Detect genuine Vision foreground/person uncertainty for `LS_DEPTH_MODE=gated`
+    /// without firing on bare open hands, separated fingers, hair rims (Rule 4),
+    /// stationary background room objects, or 1-pixel noise specks.
+    static func detectUncertaintyTrigger(fgAlpha: [UInt8], labels: [UInt8], personMask: [UInt8],
+                                         width: Int, height: Int, faceBox: CGRect?,
+                                         rejectedFaces: [CGRect] = [],
+                                         attachedInstances: Set<Int> = [],
+                                         rescueBytes: [UInt8]? = nil) -> DepthGate.TriggerReason? {
+        let count = width * height
+        guard fgAlpha.count == count, labels.count == count, personMask.count == count,
+              width > 0, height > 0 else { return nil }
+        let scale = max(1, width / 256)
+        let rescue = rescueBytes ?? composeRescueMask(fgAlpha: fgAlpha,
+                                                      labels: labels,
+                                                      personMask: personMask,
+                                                      width: width, height: height,
+                                                      faceBox: faceBox,
+                                                      attachedInstances: attachedInstances)
+        var fgDeficitStrong = 0
+        var faceHoleStrong = 0
+        let fgThreshold = gatedSustainedRescueMinPixels * scale * scale
+        let holeThreshold = gatedFaceHoleMinPixels * scale * scale
+        for i in 0..<count where rescue[i] >= 128 {
+            if fgAlpha[i] >= 170 {
+                fgDeficitStrong += 1
+                if fgDeficitStrong >= fgThreshold { return .fgDeficit }
+            } else {
+                faceHoleStrong += 1
+                if faceHoleStrong >= holeThreshold { return .faceHole }
+            }
+        }
+        // Detect thick non-person foreground deficits belonging to kept foreground instances
+        // (e.g. dark sweater forearm/sleeve dipping translucent in bottom-left, or wide held
+        // object outside the core chest band), strictly excluding thin <= 12 px hand/finger/hair
+        // rims (Rule 4) and opaque-zero background chairs/wall objects outside the presenter span.
+        let rejectedIDs = rejectedInstanceIDs(labels: labels, width: width, height: height,
+                                              rejectedFaces: rejectedFaces)
+        var rowLeft = [Int](repeating: width, count: height)
+        var rowRight = [Int](repeating: -1, count: height)
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width where personMask[row + x] >= 140 {
+                if x < rowLeft[y] { rowLeft[y] = x }
+                if x > rowRight[y] { rowRight[y] = x }
+            }
+        }
+        var deficit = [Bool](repeating: false, count: count)
+        var anyCandidate = false
+        for y in 0..<height {
+            let row = y * width
+            let rl = rowLeft[y], rr = rowRight[y]
+            for x in 0..<width {
+                let i = row + x
+                guard fgAlpha[i] >= 180, personMask[i] < 160 else { continue }
+                let id = Int(labels[i])
+                if id > 0 && rejectedIDs.contains(id) { continue }
+                let insideSpan = rl <= x && x <= rr
+                let translucentBodyOrObject = personMask[i] >= 24
+                let compactAttached = id > 0 && attachedInstances.contains(id)
+                if insideSpan || translucentBodyOrObject || compactAttached {
+                    deficit[i] = true
+                    anyCandidate = true
+                }
+            }
+        }
+        guard anyCandidate else { return nil }
+        let rErode = max(3, 3 * scale)
+        let core = filterComponents(erodeBinary(deficit, w: width, h: height, radius: rErode, clampBottom: true),
+                                    w: width, h: height, minArea: 120 * scale * scale)
+        guard core.contains(true) else { return nil }
+        let touchRadius = max(4, 4 * scale)
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let i = row + x
+                guard core[i] else { continue }
+                let touches = (x >= touchRadius && personMask[i - touchRadius] >= 140)
+                    || (x + touchRadius < width && personMask[i + touchRadius] >= 140)
+                    || (y >= touchRadius && personMask[i - touchRadius * width] >= 140)
+                    || (y + touchRadius < height && personMask[i + touchRadius * width] >= 140)
+                if touches { return .fgDeficit }
+            }
+        }
+        return nil
     }
 
     static func nearestXIndices(sourceWidth: Int, outputWidth: Int) -> [Int] {
