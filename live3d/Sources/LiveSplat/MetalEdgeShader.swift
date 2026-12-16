@@ -418,6 +418,13 @@ float4 encodeOutput(float3 rgb) {
     float3 c = max(rgb, 0.0f);
     return float4(select(12.92f * c, 1.055f * pow(c, float3(1.0f / 2.4f)) - .055f, c > .0031308f), 1.0f);
 }
+// Apple CoreVideo ITU-R BT.709 (1-1-1) display-referred transfer curve matches
+// the HDTV ICC gamma (502/256 = 1.9609375) used by VTPixelTransferSession,
+// AVSampleBufferDisplayLayer, and CoreMediaIO.
+inline float3 encodeOutputRec709(float3 rgb) {
+    float3 c = clamp(rgb, 0.0f, 1.0f);
+    return select(float3(0.0f), pow(max(c, float3(1e-12f)), float3(256.0f / 502.0f)), c > 0.0f);
+}
 
 float3 sensorNoise(Tex atlas, float2 p, float y) {
     float band = clamp((1.055 * pow(max(y, 0.0), 1.0 / 2.4) - .055 - .28) / .22, 0.0, 2.0), f = fract(band);
@@ -1193,13 +1200,10 @@ float4 sampleHairEdge(Tex subject, Tex photo, float2 c, float4 face, float scale
     return mix(fg, edge, blend);
 }
 
-kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
-                         constant float4 &face [[buffer(14)]],
-                         Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
-                         device const uint *tileFlags [[buffer(13)]], constant uint4 &placeDims [[buffer(6)]],
-                         constant float4 *params [[buffer(9)]], constant float4 &placement [[buffer(10)]],
-                         texture2d<float,access::write> output [[texture(7)]], uint2 p [[thread_position_in_grid]]) {
-    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
+inline float3 placePixelRGB(Tex room, Tex subject, Tex photo, float4 face,
+                            Tex front, Tex prior, Tex grain,
+                            device const uint *tileFlags, uint4 placeDims,
+                            constant float4 *params, float4 placement, uint2 p) {
     float2 q = float2(p) + 0.5f;
     float2 c = (q - placement.zw) / placement.xy;
     float2 camSize = float2(photo.get_width(), photo.get_height());
@@ -1218,7 +1222,50 @@ kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Te
         float4 f = at(front, q);
         rgb = f.rgb + (1.0f - f.a) * rgb;
     }
+    return rgb;
+}
+
+kernel void placeSubject(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
+                         constant float4 &face [[buffer(14)]],
+                         Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
+                         device const uint *tileFlags [[buffer(13)]], constant uint4 &placeDims [[buffer(6)]],
+                         constant float4 *params [[buffer(9)]], constant float4 &placement [[buffer(10)]],
+                         texture2d<float,access::write> output [[texture(7)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= output.get_width() || p.y >= output.get_height()) return;
+    float3 rgb = placePixelRGB(room, subject, photo, face, front, prior, grain,
+                               tileFlags, placeDims, params, placement, p);
     output.write(encodeOutput(rgb), uint2(p.x, output.get_height() - 1 - p.y));
+}
+
+kernel void placeSubjectNV12(Tex room [[texture(0)]], Tex subject [[texture(1)]], Tex photo [[texture(2)]],
+                             constant float4 &face [[buffer(14)]],
+                             Tex front [[texture(5)]], Tex prior [[texture(14)]], Tex grain [[texture(15)]],
+                             device const uint *tileFlags [[buffer(13)]], constant uint4 &placeDims [[buffer(6)]],
+                             constant float4 *params [[buffer(9)]], constant float4 &placement [[buffer(10)]],
+                             texture2d<float,access::write> outY [[texture(7)]],
+                             texture2d<float,access::write> outCbCr [[texture(8)]],
+                             uint2 p [[thread_position_in_grid]],
+                             uint2 tid [[thread_position_in_threadgroup]]) {
+    threadgroup float2 tgCbCr[16][16];
+    uint w = outY.get_width(), h = outY.get_height();
+    bool inBounds = p.x < w && p.y < h;
+    if (inBounds) {
+        float3 rgb = placePixelRGB(room, subject, photo, face, front, prior, grain,
+                                   tileFlags, placeDims, params, placement, p);
+        float3 c = encodeOutputRec709(rgb);
+        float yPrime = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+        float yCode = clamp((16.0f + 219.0f * yPrime) / 255.0f, 16.0f / 255.0f, 235.0f / 255.0f);
+        float cbCode = clamp((128.0f + 224.0f * ((c.b - yPrime) / 1.8556f)) / 255.0f, 16.0f / 255.0f, 240.0f / 255.0f);
+        float crCode = clamp((128.0f + 224.0f * ((c.r - yPrime) / 1.5748f)) / 255.0f, 16.0f / 255.0f, 240.0f / 255.0f);
+        outY.write(float4(yCode, 0.0f, 0.0f, 1.0f), uint2(p.x, h - 1u - p.y));
+        tgCbCr[tid.y][tid.x] = float2(cbCode, crCode);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (inBounds && ((tid.x & 1u) == 0u) && ((tid.y & 1u) == 0u)) {
+        float2 avg = 0.25f * (tgCbCr[tid.y][tid.x] + tgCbCr[tid.y][tid.x + 1u]
+                            + tgCbCr[tid.y + 1u][tid.x] + tgCbCr[tid.y + 1u][tid.x + 1u]);
+        outCbCr.write(float4(avg.x, avg.y, 0.0f, 1.0f), uint2(p.x >> 1u, (h - 1u - p.y) >> 1u));
+    }
 }
 kernel void recordBackground(Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
                              Tex past [[texture(6)]], texture2d<float, access::write> dst [[texture(7)]],

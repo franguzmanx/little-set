@@ -41,6 +41,20 @@ struct BoundaryInputs {
 final class MetalRoomOutput {
     static let requested = UserDefaults.standard.object(forKey: "MetalPipeline") == nil
         ? true : UserDefaults.standard.bool(forKey: "MetalPipeline")
+    static func directNV12Enabled(
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        if let raw = env["LS_DIRECT_NV12"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !raw.isEmpty {
+            return raw != "0" && raw != "false" && raw != "no" && raw != "off"
+        }
+        if defaults.object(forKey: "LSDirectNV12") != nil {
+            return defaults.bool(forKey: "LSDirectNV12")
+        }
+        return true
+    }
+    static let directNV12Requested = directNV12Enabled()
     private struct GradeKey: Equatable {
         let token: ObjectIdentifier
         let viewMode: Int
@@ -152,7 +166,7 @@ final class MetalRoomOutput {
             library = lib
             cameraInput = MetalCameraInput.requested ? MetalCameraInput(library: lib) : nil
             var result = [String: MTLComputePipelineState]()
-            for name in ["clearCount", "gradeRoom", "mark", "neighbours", "seedNeighbours", "ridge", "sampleHairBackdrop", "support", "blurSeed", "edges", "placeSubject", "recordBackground"] {
+            for name in ["clearCount", "gradeRoom", "mark", "neighbours", "seedNeighbours", "ridge", "sampleHairBackdrop", "support", "blurSeed", "edges", "placeSubject", "placeSubjectNV12", "recordBackground"] {
                 guard let function = lib.makeFunction(name: name) else { return nil }
                 result[name] = try gpu.makeComputePipelineState(function: function)
             }
@@ -324,9 +338,37 @@ final class MetalRoomOutput {
                 existingCommandBuffer: MTLCommandBuffer? = nil,
                 gpuTime: ((Double) -> Void)? = nil,
                 completed: @escaping (Bool, CIImage?) -> Void) -> Bool {
-        var cv: CVMetalTexture?
-        guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, width, height, 0, &cv) == kCVReturnSuccess,
-              let cv, let dst = CVMetalTextureGetTexture(cv) else {
+        enum OutputTarget {
+            case bgra(CVMetalTexture, MTLTexture)
+            case nv12(CVMetalTexture, MTLTexture, CVMetalTexture, MTLTexture)
+        }
+        let target: OutputTarget
+        switch CVPixelBufferGetPixelFormatType(pb) {
+        case kCVPixelFormatType_32BGRA:
+            var cv: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, width, height, 0, &cv) == kCVReturnSuccess,
+                  let cv, let dst = CVMetalTextureGetTexture(cv) else {
+                if let existing = existingCommandBuffer, existing.status == .notEnqueued { existing.commit() }
+                return false
+            }
+            target = .bgra(cv, dst)
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            guard width % 2 == 0, height % 2 == 0, CVPixelBufferGetPlaneCount(pb) == 2 else {
+                if let existing = existingCommandBuffer, existing.status == .notEnqueued { existing.commit() }
+                return false
+            }
+            var cvY: CVMetalTexture?
+            var cvCbCr: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .r8Unorm, width, height, 0, &cvY) == kCVReturnSuccess,
+                  let cvY, let dstY = CVMetalTextureGetTexture(cvY),
+                  CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .rg8Unorm, width / 2, height / 2, 1, &cvCbCr) == kCVReturnSuccess,
+                  let cvCbCr, let dstCbCr = CVMetalTextureGetTexture(cvCbCr) else {
+                if let existing = existingCommandBuffer, existing.status == .notEnqueued { existing.commit() }
+                return false
+            }
+            VirtualCam.tagNV12Rec709(pb)
+            target = .nv12(cvY, dstY, cvCbCr, dstCbCr)
+        default:
             if let existing = existingCommandBuffer, existing.status == .notEnqueued { existing.commit() }
             return false
         }
@@ -650,11 +692,20 @@ final class MetalRoomOutput {
         e.memoryBarrier(resources: [subject])
         e.setTexture(subject, index: 1)
         e.setTexture(personInput, index: 2)
-        e.setTexture(dst, index: 7)
         var placeDims = SIMD4<UInt32>(UInt32(grid.width), UInt32(grid.height), inFrame.foregroundEmpty ? 1 : 0, 0)
         e.setBytes(&placeDims, length: MemoryLayout.size(ofValue: placeDims), index: 6)
-        kernel("placeSubject")
-        e.dispatchThreads(MTLSize(width: width, height: height, depth: 1), threadsPerThreadgroup: block)
+        switch target {
+        case .bgra(_, let dst):
+            e.setTexture(dst, index: 7)
+            kernel("placeSubject")
+            e.dispatchThreads(MTLSize(width: width, height: height, depth: 1), threadsPerThreadgroup: block)
+        case .nv12(_, let dstY, _, let dstCbCr):
+            e.setTexture(dstY, index: 7)
+            e.setTexture(dstCbCr, index: 8)
+            kernel("placeSubjectNV12")
+            let outGrid = MTLSize(width: (width + 15) / 16, height: (height + 15) / 16, depth: 1)
+            e.dispatchThreadgroups(outGrid, threadsPerThreadgroup: block)
+        }
         e.endEncoding()
 
         let updated = freshWall
@@ -662,7 +713,7 @@ final class MetalRoomOutput {
         let camKeep = preparedCam?.0
         let camPBKeep = inFrame.camera
         cb.addCompletedHandler { buffer in
-            withExtendedLifetime((cv, pb, maskKeep, camKeep, camPBKeep, inFrame, previousWall, updated, curHairBuf, prevHairBuf)) {
+            withExtendedLifetime((target, pb, maskKeep, camKeep, camPBKeep, inFrame, previousWall, updated, curHairBuf, prevHairBuf)) {
                 let image = updated.map { CIImage(cvPixelBuffer: $0.0, options: [.colorSpace: linearSpace]).oriented(.downMirrored) }
                 if buffer.status == .completed { gpuTime?((buffer.gpuEndTime - buffer.gpuStartTime) * 1000) }
                 completed(buffer.status == .completed, image)

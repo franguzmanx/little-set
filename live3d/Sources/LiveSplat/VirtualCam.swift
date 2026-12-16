@@ -31,6 +31,9 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
     private var nv12Pool: CVPixelBufferPool?
     private var nv12PoolSize = SIMD2<Int>.zero
     private var nv12Format: CMVideoFormatDescription?
+    private var bgraTransfer: VTPixelTransferSession?
+    private var bgraPool: CVPixelBufferPool?
+    private var bgraPoolSize = SIMD2<Int>.zero
     private let stateLock = NSLock()
     private var status = "sin instalar", unlockedValue = false
     private var sawActivationChange = false
@@ -599,6 +602,107 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         return copy
     }
 
+    static func tagNV12Rec709(_ pb: CVPixelBuffer) {
+        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    }
+
+    static func makeNV12FormatDescription(width: Int, height: Int) -> CMVideoFormatDescription? {
+        let ext: [CFString: Any] = [
+            kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+            kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+        ]
+        var format: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault,
+                                       codecType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                       width: Int32(width), height: Int32(height),
+                                       extensions: ext as CFDictionary,
+                                       formatDescriptionOut: &format)
+        return format
+    }
+
+    static func makeBGRABuffer(from src: CVPixelBuffer, transfer: inout VTPixelTransferSession?,
+                               pool: inout CVPixelBufferPool?, poolSize: inout SIMD2<Int>) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
+        guard w > 0, h > 0 else { return nil }
+        if CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_32BGRA { return src }
+        if transfer == nil {
+            VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &transfer)
+            if let t = transfer {
+                VTSessionSetProperty(t, key: kVTPixelTransferPropertyKey_DestinationColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+                VTSessionSetProperty(t, key: kVTPixelTransferPropertyKey_DestinationTransferFunction, value: kCVImageBufferTransferFunction_sRGB)
+            }
+        }
+        let want = SIMD2(w, h)
+        if pool == nil || poolSize != want {
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            ]
+            pool = nil
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool)
+            poolSize = want
+        }
+        guard let t = transfer, let p = pool else { return nil }
+        var dst: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, p, &dst) == kCVReturnSuccess, let dst else { return nil }
+        if let sRGB = CGColorSpace(name: CGColorSpace.sRGB) {
+            CVBufferSetAttachment(dst, kCVImageBufferCGColorSpaceKey, sRGB, .shouldPropagate)
+        }
+        CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        guard VTPixelTransferSessionTransferImage(t, from: src, to: dst) == noErr else { return nil }
+        return dst
+    }
+
+    static func makeBGRASample(from sb: CMSampleBuffer, transfer: inout VTPixelTransferSession?,
+                               pool: inout CVPixelBufferPool?, poolSize: inout SIMD2<Int>) -> CMSampleBuffer? {
+        guard let src = CMSampleBufferGetImageBuffer(sb) else { return nil }
+        if CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_32BGRA {
+            return sampleForSink(sb)
+        }
+        guard let dst = makeBGRABuffer(from: src, transfer: &transfer, pool: &pool, poolSize: &poolSize) else { return nil }
+        var fmt: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: dst, formatDescriptionOut: &fmt) == noErr,
+              let fmt else { return nil }
+        var timing = CMSampleTimingInfo(
+            duration: CMSampleBufferGetDuration(sb),
+            presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sb),
+            decodeTimeStamp: CMSampleBufferGetDecodeTimeStamp(sb)
+        )
+        var out: CMSampleBuffer?
+        guard CMSampleBufferCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: dst, dataReady: true,
+                                                 makeDataReadyCallback: nil, refcon: nil, formatDescription: fmt,
+                                                 sampleTiming: &timing, sampleBufferOut: &out) == noErr else { return nil }
+        return out
+    }
+
+    final class BGRAConverter {
+        private var transfer: VTPixelTransferSession?
+        private var pool: CVPixelBufferPool?
+        private var poolSize = SIMD2<Int>.zero
+
+        func convert(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+            VirtualCam.makeBGRABuffer(from: src, transfer: &transfer, pool: &pool, poolSize: &poolSize)
+        }
+
+        func releaseBuffers() {
+            if let pool {
+                CVPixelBufferPoolFlush(pool, .excessBuffers)
+            }
+            pool = nil
+            poolSize = .zero
+            if let transfer {
+                VTPixelTransferSessionInvalidate(transfer)
+            }
+            transfer = nil
+        }
+    }
+
     /// Convert directly into the installed sink, including a legacy 720p
     /// extension that is still running while an upgrade is pending.
     static func makeNV12Sample(from sb: CMSampleBuffer, transfer: inout VTPixelTransferSession?,
@@ -631,24 +735,12 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             pool = nil
             CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool)
             poolSize = want
-            let ext: [CFString: Any] = [
-                kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
-                kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_ITU_R_709_2,
-                kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
-            ]
-            format = nil
-            CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault,
-                                           codecType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                                           width: Int32(w), height: Int32(h),
-                                           extensions: ext as CFDictionary,
-                                           formatDescriptionOut: &format)
+            format = makeNV12FormatDescription(width: w, height: h)
         }
         guard let t = transfer, let p = pool, let fmt = format else { return nil }
         var dst: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, p, &dst) == kCVReturnSuccess, let dst else { return nil }
-        CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        tagNV12Rec709(dst)
         guard VTPixelTransferSessionTransferImage(t, from: src, to: dst) == noErr else { return nil }
         var timing = CMSampleTimingInfo(
             duration: CMSampleBufferGetDuration(sb),
@@ -712,7 +804,9 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
                                                  poolSize: &nv12PoolSize, format: &nv12Format, target: sinkSize) else { return false }
             prepared = nv12
         } else {
-            prepared = Self.sampleForSink(sb)
+            guard let bgra = Self.makeBGRASample(from: sb, transfer: &bgraTransfer, pool: &bgraPool,
+                                                 poolSize: &bgraPoolSize) else { return false }
+            prepared = bgra
         }
         let retained = Unmanaged.passRetained(prepared)
         guard CMSimpleQueueEnqueue(q, element: retained.toOpaque()) == 0 else {
@@ -721,7 +815,7 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
         }
         return true
     }
-    /// Flush and release the VideoToolbox NV12 transfer session and pixel buffer pool when idle.
+    /// Flush and release the VideoToolbox transfer sessions and pixel buffer pools when idle.
     func releaseTransferBuffers() {
         if let pool = nv12Pool {
             CVPixelBufferPoolFlush(pool, .excessBuffers)
@@ -733,6 +827,15 @@ final class VirtualCam: NSObject, OSSystemExtensionRequestDelegate {
             VTPixelTransferSessionInvalidate(transfer)
         }
         nv12Transfer = nil
+        if let pool = bgraPool {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+        }
+        bgraPool = nil
+        bgraPoolSize = .zero
+        if let transfer = bgraTransfer {
+            VTPixelTransferSessionInvalidate(transfer)
+        }
+        bgraTransfer = nil
     }
     func stop() {
         if queue != nil { CMIODeviceStopStream(device, stream); queue = nil }

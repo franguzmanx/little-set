@@ -3153,6 +3153,10 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
     var pool: CVPixelBufferPool?
+    private var nv12Pool: CVPixelBufferPool?
+    private var nv12Format: CMVideoFormatDescription?
+    private var nv12FormatSize = SIMD2<Int>.zero
+    private var replayBGRAConverter: VirtualCam.BGRAConverter?
     let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     // Test hooks (Synth.swift feeds made-up frames and reads these). All nil in the normal app.
     var onReplayVision: ((Double, CVPixelBuffer, String) -> Void)?
@@ -3212,69 +3216,132 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var metalFailed = false
     private var announcedMetal = false
 
-    func present(_ image: CIImage, like source: CMSampleBuffer) {
+    private func makeBGRABuffer() -> CVPixelBuffer? {
         if pool == nil {
             let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey: Int(W),
                                           kCVPixelBufferHeightKey: Int(H), kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
             CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
         }
         var out: CVPixelBuffer?
-        guard let pool = pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let pb = out else { return }
+        guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess else { return nil }
+        return out
+    }
+
+    private func makeNV12Buffer() -> CVPixelBuffer? {
+        if nv12Pool == nil {
+            let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                          kCVPixelBufferWidthKey: Int(W), kCVPixelBufferHeightKey: Int(H),
+                                          kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &nv12Pool)
+        }
+        var out: CVPixelBuffer?
+        guard let nv12Pool, CVPixelBufferPoolCreatePixelBuffer(nil, nv12Pool, &out) == kCVReturnSuccess else { return nil }
+        return out
+    }
+
+    func present(_ image: CIImage, like source: CMSampleBuffer) {
+        let useMetal = MetalRoomOutput.requested
+        let boundaryInputs = useMetal && !metalFailed && metalOutput != nil ? stage?.takeBoundaryInputs() : nil
+        let liveOutput = previewRenderer != nil || clockedOutput
+        let useDirectNV12 = liveOutput && MetalRoomOutput.directNV12Requested && boundaryInputs != nil && Int(W) % 2 == 0 && Int(H) % 2 == 0
+        guard let pb = useDirectNV12 ? makeNV12Buffer() : makeBGRABuffer() else { return }
         frameMeter?.outputBegins(pts: CMSampleBufferGetPresentationTimeStamp(source).seconds)
         let index = submittedOutput
-        if MetalRoomOutput.requested {
+        if useMetal {
             submittedOutput += 1
             pendingGPU = true
             awaitingOutput.enter()
         }
-        if MetalRoomOutput.requested, let inputs = stage?.takeBoundaryInputs(), !metalFailed, let metalOutput {
+        if let inputs = boundaryInputs, let metalOutput {
             let generation = renderGeneration
             let pendingMatteCB = loadedMetalMatte?.takePendingCommandBuffer()
             let timing: ((Double) -> Void)? = onReplayGPU.map { record in
                 { ms in self.queue.async { if ms > 0 { record(ms) } } }
             }
-            let submitted = metalOutput.submit(inputs, into:pb, existingCommandBuffer: pendingMatteCB, gpuTime: timing) { ok, history in
+            let submitted = metalOutput.submit(inputs, into: pb, existingCommandBuffer: pendingMatteCB, gpuTime: timing) { ok, history in
                 self.queue.async {
                     self.outputReady(index) {
                         if let generation, !self.cameraInbox.isCurrent(generation) { return }
                         if ok, let history { inputs.record?.completed(history) }
+                        var delivered = pb
                         if !ok {
                             self.metalFailed = true
                             logLine("Metal command failed; using the reference renderer")
-                            ciContext.render(image, to: pb, bounds: CGRect(x:0,y:0,width:W,height:H), colorSpace:self.sRGB)
+                            let fallback = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA ? pb : self.makeBGRABuffer()
+                            guard let fallback else { return }
+                            ciContext.render(image, to: fallback, bounds: CGRect(x: 0, y: 0, width: W, height: H), colorSpace: self.sRGB)
+                            delivered = fallback
                         }
-                        self.publish(pb, source)
+                        self.publish(delivered, source)
                     }
                 }
             }
             if submitted {
-                if !announcedMetal { announcedMetal = true; logLine("MetalPipeline: sparse boundary to output surface") }
+                if !announcedMetal {
+                    announcedMetal = true
+                    logLine(useDirectNV12 ? "MetalPipeline: sparse boundary to direct 420v NV12 surface"
+                                          : "MetalPipeline: sparse boundary to output surface")
+                }
                 return
             }
             metalFailed = true
             logLine("Metal submission unavailable; using the reference renderer")
         }
-        let startRender=frameMeter?.threadSystemTime()
-        ciContext.render(image, to: pb, bounds: CGRect(x: 0, y: 0, width: W, height: H), colorSpace: sRGB)
-        frameMeter?.finish("CI output",since:startRender)
-        if MetalRoomOutput.requested {
-            outputReady(index) { self.publish(pb, source) }
+        let fallbackPB: CVPixelBuffer
+        if CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA {
+            fallbackPB = pb
         } else {
-            publish(pb, source)
+            guard let bgra = makeBGRABuffer() else {
+                if useMetal { outputReady(index) {} }
+                return
+            }
+            fallbackPB = bgra
+        }
+        let startRender = frameMeter?.threadSystemTime()
+        ciContext.render(image, to: fallbackPB, bounds: CGRect(x: 0, y: 0, width: W, height: H), colorSpace: sRGB)
+        frameMeter?.finish("CI output", since: startRender)
+        if useMetal {
+            outputReady(index) { self.publish(fallbackPB, source) }
+        } else {
+            publish(fallbackPB, source)
         }
     }
     private func publish(_ pb: CVPixelBuffer, _ source: CMSampleBuffer) {
-        // say what these numbers are: without the tag the screen takes them as its own wide colour and skin comes out too saturated
-        CVBufferSetAttachment(pb, kCVImageBufferCGColorSpaceKey, sRGB, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        let isNV12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         var fmt: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fmt)
+        if isNV12 {
+            VirtualCam.tagNV12Rec709(pb)
+            let size = SIMD2(CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
+            if nv12Format == nil || nv12FormatSize != size {
+                nv12Format = VirtualCam.makeNV12FormatDescription(width: size.x, height: size.y)
+                nv12FormatSize = size
+            }
+            fmt = nv12Format
+        } else {
+            // say what these numbers are: without the tag the screen takes them as its own wide colour and skin comes out too saturated
+            CVBufferSetAttachment(pb, kCVImageBufferCGColorSpaceKey, sRGB, .shouldPropagate)
+            CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fmt)
+        }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(source), decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
         guard let f = fmt, CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: f, sampleTiming: &timing, sampleBufferOut: &sb) == noErr, let buf = sb else { return }
         frameMeter?.surfaceReady(pts: timing.presentationTimeStamp.seconds)
-        onPresent?(pb, timing.presentationTimeStamp)
+        if let onPresent {
+            let presentPB: CVPixelBuffer
+            if isNV12, previewRenderer == nil {
+                let converter = replayBGRAConverter ?? {
+                    let c = VirtualCam.BGRAConverter()
+                    replayBGRAConverter = c
+                    return c
+                }()
+                presentPB = converter.convert(pb) ?? pb
+            } else {
+                presentPB = pb
+            }
+            onPresent(presentPB, timing.presentationTimeStamp)
+        }
         if clockedOutput {
             playout.offer(buf, nextFit: wasRenderingRoom ? stage?.nextLensTime ?? .infinity : .infinity,
                           fitCost: stage?.lastLensCost ?? 0)
@@ -3372,6 +3439,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         awaitingOutput.notify(queue: queue) { [weak self] in
             guard let self, self.idleReclaim.isCurrent(generation), !self.session.isRunning else { return }
             if let p = self.pool { CVPixelBufferPoolFlush(p, .excessBuffers) }
+            if let p = self.nv12Pool { CVPixelBufferPoolFlush(p, .excessBuffers) }
             self.mattePool.flush()
             self.smallPool.flush()
             self.matteR16Pool.flush()
@@ -3420,6 +3488,14 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 CVPixelBufferPoolFlush(p, .excessBuffers)
                 self.pool = nil
             }
+            if let p = self.nv12Pool {
+                CVPixelBufferPoolFlush(p, .excessBuffers)
+                self.nv12Pool = nil
+            }
+            self.nv12Format = nil
+            self.nv12FormatSize = .zero
+            self.replayBGRAConverter?.releaseBuffers()
+            self.replayBGRAConverter = nil
             self.mattePool.flush()
             self.smallPool.flush()
             self.matteR16Pool.flush()
