@@ -8,7 +8,7 @@ final class BacklitRimTests: XCTestCase {
     // well inside the subject. All values are synthetic linear light.
     private func samples(wall: Float, subject: Float, room: Float, rim: Float = 0.9,
                          interiorDetail: Float? = nil, useMetal: Bool = false,
-                         edgeProfile: [Float]? = nil) throws -> [Float] {
+                         edgeProfile: [Float]? = nil, headAlpha: Float? = nil) throws -> [Float] {
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.linearSRGB))
         let extent = CGRect(x: 0, y: 0, width: 128, height: 48)
         func strip(_ value: (Int) -> Float) -> CIImage {
@@ -19,7 +19,11 @@ final class BacklitRimTests: XCTestCase {
                         format: .RGBAf, colorSpace: space)
             }
         }
-        let mask = strip { $0 < 48 ? 0 : 1 }
+        let firstPixel = headAlpha == nil ? 48 : 49
+        let mask = strip { x in
+            if x == firstPixel { return headAlpha ?? 1 }
+            return x < firstPixel ? 0 : 1
+        }
         let photo = strip { x in
             if x < 48 { return wall }
             if let edgeProfile, edgeProfile.indices.contains(x - 48) { return edgeProfile[x - 48] }
@@ -35,13 +39,16 @@ final class BacklitRimTests: XCTestCase {
         if useMetal {
             let output = try XCTUnwrap(MetalRoomOutput(width: 128, height: 48))
             let buffer = try XCTUnwrap(BufPool(128, 48, kCVPixelFormatType_32BGRA).make())
-            let complete = expectation(description: "Metal boundary frame")
-            let inputs = try XCTUnwrap(edge.metalInputs)
-            XCTAssertTrue(output.submit(inputs, into: buffer) { ok, _ in
-                XCTAssertTrue(ok)
-                complete.fulfill()
-            })
-            wait(for: [complete], timeout: 5)
+            var inputs = try XCTUnwrap(edge.metalInputs)
+            if headAlpha != nil { inputs.sensorFace = CGRect(x: 48, y: 8, width: 36, height: 32) }
+            for _ in 0..<(headAlpha == nil ? 1 : 12) {
+                let complete = expectation(description: "Metal boundary frame")
+                XCTAssertTrue(output.submit(inputs, into: buffer) { ok, _ in
+                    XCTAssertTrue(ok)
+                    complete.fulfill()
+                })
+                wait(for: [complete], timeout: 5)
+            }
             let display = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
             result = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: display])
         }
@@ -50,6 +57,22 @@ final class BacklitRimTests: XCTestCase {
         context.render(result, toBitmap: &pixels, rowBytes: 128 * 16, bounds: extent,
                        format: .RGBAf, colorSpace: space)
         return [32, 49, 75, 97].map { pixels[(24 * 128 + $0) * 4] }
+    }
+
+    func testTemporalHairRecoveryKeepsTheWallOutOfNearOpaqueEdges() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal hardware unavailable")
+        // The camera records half hair and half wall. Vision overstates coverage.
+        // Keep the head stationary so matches accumulate in the hair history.
+        for alpha: Float in [0.85, 0.97, 0.994] {
+            // The middle tone distinguishes half coverage from both bare room and solid hair.
+            for room: Float in [0.06, 0.18, 0.90] {
+                let result = try samples(wall: 0.90, subject: 0.04, room: room, rim: 0.47,
+                                         useMetal: true, edgeProfile: [0.90, 0.47], headAlpha: alpha)
+                XCTAssertEqual(result[1], (room + 0.04) / 2, accuracy: 0.025, "alpha=\(alpha), room=\(room)")
+                XCTAssertEqual(result[2], 0.04, accuracy: 0.005)
+                XCTAssertEqual(result[3], 0.47, accuracy: 0.01)
+            }
+        }
     }
 
     func testDarkerSetReducesOnlyTheBacklitRim() throws {

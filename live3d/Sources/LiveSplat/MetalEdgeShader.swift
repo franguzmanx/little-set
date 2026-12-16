@@ -917,7 +917,7 @@ inline bool loadHairSample(device const HairSample *buf, int4 rect, int2 p, uint
 void writeEdge(texture2d<float, access::write> output, device HairSample *samples,
                device const HairSample *previous,
                uint frame, int4 currRect, int4 prevRect,
-               uint2 p, float4 subject, Tex photo, float2 line, float4 face,
+               uint2 p, float4 subject, float3 room, Tex photo, float2 line, float4 face,
                float support, float backdropConfidence, float textureSupport, float seam) {
     float2 q = float2(p) + .5;
     float2 offset = (q - face.xy) / max(face.zw, float2(1));
@@ -989,9 +989,13 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
             keep *= mix(.88, 1.0, evidence);
             // Fade straight wall features that survive the camera match.
             keep *= 1.0 - .32 * seam * (1.0 - textureSupport);
+            // Recover opaque coverage without feeding the photographed wall
+            // back into history. At unit alpha the current optical composite
+            // is the upper bound on the light a mixed camera pixel can supply.
+            float3 recovered = min(rgbAt(photo, q), subject.rgb + (1.0 - subject.a) * room);
             subject = mix(subject, prior, keep);
             float opaque = smoothstep(.70, .995, line.g) * anchor;
-            subject = mix(subject, float4(rgbAt(photo, q), 1), opaque * .22);
+            subject = mix(subject, float4(recovered, 1), opaque * .22);
         }
         // A matte flash can fill a stationary gap. Compare the camera
         // patch too: a moving lock can cross a pixel of the same color.
@@ -1175,7 +1179,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float4 hair = float4(0);
         if (backdrop.a > .001)
             hair = resolveHair(hair, photo, lines, q, here, backdrop);
-        writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam) * (1.0 - roomMatch), photo, here, face,
+        writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam) * (1.0 - roomMatch), float3(0), photo, here, face,
                   support, backdrop.a, localSupport.g, seam);
         return;
     }
@@ -1198,12 +1202,13 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     float4 wideOut = (nativeA > 0.01f && nativeA < 0.985f && min(inSample.a, outSample.a) < 0.065f)
         ? widenSeed(outer, seedCoord, outSample, at(photoS, q).rgb)
         : outSample;
-    float4 subject = boundary(roomPixel(room, prior, grain, placed, params), photoS, alphaS,
+    float4 background = roomPixel(room, prior, grain, placed, params);
+    float4 subject = boundary(background, photoS, alphaS,
                               inSample, outSample, wideOut, clear, traced, q);
     if (nativeA < .995 && backdrop.a > .001)
         subject = resolveHair(subject, photo, lines, q, here, backdrop);
     seam *= smoothstep(.001, .12, backdrop.a);
-    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject * (1.0 - seam) * (1.0 - roomMatch), photo, here, face,
+    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject * (1.0 - seam) * (1.0 - roomMatch), background.rgb, photo, here, face,
               support, backdrop.a, localSupport.g, seam);
 }
 
