@@ -1057,6 +1057,66 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     SampledTex alphaS = makeMask(alpha, photo, maskParams);
     float2 q = float2(p) + 0.5;
     float nativeA = at(alphaS, q).r;
+    // A moving silhouette may temporarily include stationary room texture.
+    // Verify the actual camera samples against the recorded empty room before
+    // either edge reconstruction or the hair solver can promote those lines.
+    float4 clear = at(history, q);
+    float roomMatch = 0;
+    if (nativeA < .995 && clear.a > .40) {
+        float3 current = sqrt(max(rgbAt(photo, q), float3(0)));
+        float3 empty = sqrt(max(clear.rgb / clear.a, float3(0)));
+        float error = high(abs(current - empty));
+        if (error < .1) {
+            float agreement = 0, texture = 0;
+            const float2 offsets[4] = {float2(4, 0), float2(-4, 0), float2(0, 4), float2(0, -4)};
+            for (int k = 0; k < 4; k++) {
+                float2 pos = q + offsets[k];
+                float4 old = at(history, pos);
+                float3 now = sqrt(max(rgbAt(photo, pos), float3(0)));
+                float3 ref = sqrt(max(old.rgb / max(old.a, .001), float3(0)));
+                float match = step(.40, old.a) * (1.0 - smoothstep(.055, .11, high(abs(now - ref))));
+                agreement += match;
+                texture = max(texture, match * high(abs(ref - empty)));
+            }
+            // A flat surface with a small color change can be a blurred
+            // finger. Trust weaker matches only for a shared texture.
+            float soft = 1.0 - smoothstep(.50, .75, nativeA);
+            float detail = smoothstep(.015, .065, texture);
+            float tolerance = mix(.038, .10, max(detail, soft));
+            float confidence = max(soft, smoothstep(.1, 1.75, agreement));
+            roomMatch = (1.0 - smoothstep(tolerance * .68, tolerance, error)) * confidence;
+        }
+    }
+    // A gap beside a moving silhouette can open where there was no
+    // clear view at the center. Demand several consistent room samples
+    // before discarding a partial pixel, with a tighter chroma test to
+    // distinguish motion-blurred foreground from a similar background.
+    bool weak = nativeA < .14;
+    bool uncovered = nativeA < .95 && clear.a < .75;
+    if ((weak || uncovered) && roomMatch < .25) {
+        float3 current = sqrt(max(rgbAt(photo, q), float3(0)));
+        float nearby = 0;
+        int rings = uncovered ? 3 : 1;
+        for (int r = 1; r <= rings; r++) {
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) {
+                    if (x == 0 && y == 0) continue;
+                    float4 old = at(history, q + float2(x, y) * (12.0 * r - 4.0));
+                    if (old.a < .25) continue;
+                    float3 delta = current - sqrt(max(old.rgb / old.a, float3(0)));
+                    float chroma = high(delta) + high(-delta);
+                    float error = max(high(abs(delta)), weak ? 0.0 : 1.45 * chroma);
+                    nearby += 1.0 - smoothstep(.055, .115, error);
+                }
+            }
+        }
+        float weight = weak ? smoothstep(.5, 2.0, nearby) : smoothstep(.25, 1.6, nearby);
+        roomMatch = max(roomMatch, weight * (1.0 - smoothstep(.80, .95, nativeA)));
+    }
+    if ((weak && roomMatch > .25) || roomMatch >= .999) {
+        output.write(float4(0), p);
+        return;
+    }
     float2 here = ridgeAt(lines, q);
     // Pool nearby observations of the wall, not nearby foreground.
     // A gap between locks should not cut a moving strand into pieces.
@@ -1115,7 +1175,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float4 hair = float4(0);
         if (backdrop.a > .001)
             hair = resolveHair(hair, photo, lines, q, here, backdrop);
-        writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam), photo, here, face,
+        writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam) * (1.0 - roomMatch), photo, here, face,
                   support, backdrop.a, localSupport.g, seam);
         return;
     }
@@ -1139,11 +1199,11 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         ? widenSeed(outer, seedCoord, outSample, at(photoS, q).rgb)
         : outSample;
     float4 subject = boundary(roomPixel(room, prior, grain, placed, params), photoS, alphaS,
-                              inSample, outSample, wideOut, at(history, q), traced, q);
+                              inSample, outSample, wideOut, clear, traced, q);
     if (nativeA < .995 && backdrop.a > .001)
         subject = resolveHair(subject, photo, lines, q, here, backdrop);
     seam *= smoothstep(.001, .12, backdrop.a);
-    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject * (1.0 - seam), photo, here, face,
+    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject * (1.0 - seam) * (1.0 - roomMatch), photo, here, face,
               support, backdrop.a, localSupport.g, seam);
 }
 
@@ -1277,7 +1337,7 @@ kernel void recordBackground(Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
     float2 q = float2(p) + 0.5f;
     float4 prev = at(past, q);
     float3 old = prev.rgb / max(prev.a, 0.001f);
-    float age = max(0.0f, prev.a - 0.02f);
+    float age = max(0.0f, prev.a - 0.012f);
     int2 tile = int2(p / 16);
     uint tf = tileFlags[tile.y * dims.x + tile.x];
     bool covered = (tf & 16u) != 0u;
@@ -1289,7 +1349,11 @@ kernel void recordBackground(Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
                 if (flags[ty * dims.x + tx] & 2u) { anyNear = true; break; }
         if (anyNear) {
             SampledTex alphaS = makeMask(alpha, photo, maskParams);
-            if (sampleMaskBorder(alphaS, q).r >= 0.015f) {
+            // Over several clear observations, allow a newly revealed gap to
+            // build its own reference before it is covered by a moving hand.
+            if (prev.a <= .51f) {
+                covered = sampleMaskBorder(alphaS, q).r >= .035f;
+            } else if (sampleMaskBorder(alphaS, q).r >= 0.015f) {
                 covered = true;
             } else {
                 for (int dy = -4; dy <= 4 && !covered; dy++)
@@ -1305,8 +1369,11 @@ kernel void recordBackground(Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
         float3 cam = at(photo, q).rgb;
         float3 delta = abs(sqrt(max(cam, float3(0.0f))) - sqrt(max(old, float3(0.0f))));
         float agrees = step(max(max(delta.r, delta.g), delta.b), 0.06f) * step(0.49f, prev.a);
-        age = mix(0.5f, 1.0f, agrees);
-        old = cam;
+        // One missed moving finger must not replace a verified reference.
+        if (prev.a <= .51f || agrees > 0.0f) {
+            age = mix(0.5f, 1.0f, agrees);
+            old = cam;
+        }
     }
     dst.write(float4(old * age, age), p);
 }

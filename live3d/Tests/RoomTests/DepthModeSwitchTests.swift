@@ -297,6 +297,116 @@ final class DepthModeSwitchTests: XCTestCase {
         XCTAssertEqual(multiPresenter.depthTrigger, .multiPerson)
     }
 
+    // The same camera samples are visible through the moving fingers.
+    // Only the hand and the optional object differ from the clear view.
+    private func waveBackground(holdingObject: Bool = false) throws -> BackgroundEvidence.Matches {
+        let camera = try makeBGRAFrame(width: 128, height: 72)
+        func paint(waving: Bool) throws {
+            CVPixelBufferLockBaseAddress(camera, [])
+            defer { CVPixelBufferUnlockBaseAddress(camera, []) }
+            let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(camera)).assumingMemoryBound(to: UInt32.self)
+            let stride = CVPixelBufferGetBytesPerRow(camera) / 4
+            for y in 0..<72 {
+                for x in 0..<128 {
+                    let finger = (84..<104).contains(x) && (x - 84) % 5 < 2 && (32..<48).contains(y)
+                    let palm = (84..<104).contains(x) && (48..<64).contains(y)
+                    let object = holdingObject && (54..<74).contains(x) && (40..<62).contains(y)
+                    let wall: UInt32 = x % 2 == 0 ? 0xff806040 : 0xffbbbbbb
+                    pixels[y * stride + x] = waving && (finger || palm || object) ? 0xfff9f8f7 : wall
+                }
+            }
+        }
+        var reference = BackgroundEvidence()
+        let clear = try makeMatte { x, y in
+            (44..<84).contains(x) && y >= 14 ? 255 : 0
+        }
+        try paint(waving: false)
+        for frame in 1...15 {
+            _ = reference.observe(camera: camera, matte: clear, frame: frame)
+        }
+        try paint(waving: true)
+        return try XCTUnwrap(reference.observe(camera: camera, matte: clear, frame: 16))
+    }
+
+    func testSoftWaveOverRecordedBackgroundDoesNotWakeRearGuard() throws {
+        let camera = try makeBGRAFrame()
+        let matte = try makeMatte { x, y in
+            if (44..<84).contains(x) && y >= 14 { return 255 }
+            if (84..<104).contains(x) && (32..<64).contains(y) {
+                return y >= 48 || (x - 84) % 5 < 2 ? 255 : 135
+            }
+            if (84..<104).contains(x) && (25..<32).contains(y) { return 120 }
+            return 0
+        }
+        let face = CGRect(x: 0.42, y: 0.22, width: 0.16, height: 0.26)
+        var presenter = PresenterMatte()
+        presenter.observe([face], frame: 1)
+        _ = presenter.selection(in: matte, camera: camera, frame: 1, trackUncertainty: true)
+        XCTAssertEqual(presenter.depthTrigger, .weakFarPatch)
+        _ = presenter.selection(in: matte, camera: camera, frame: 2,
+                                background: try waveBackground(), trackUncertainty: true)
+        XCTAssertNil(presenter.depthTrigger)
+    }
+
+    func testRaisedHandAndMugUseIndependentRescueEvidence() throws {
+        let face = CGRect(x: 0.42, y: 0.45, width: 0.16, height: 0.26)
+        for holdingObject in [false, true] {
+            let background = try waveBackground(holdingObject: holdingObject)
+            for side in [256, 512] {
+                var person = [UInt8](repeating: 0, count: side * side)
+                var fg = person
+                var depth = [Float](repeating: 0.1, count: person.count)
+                for i in person.indices {
+                    let x = (i % side) * 128 / side, y = (i / side) * 72 / side
+                    let body = (44..<84).contains(x) && y >= 14
+                    let hand = (84..<104).contains(x) && (32..<64).contains(y)
+                    let mug = holdingObject && (54..<74).contains(x) && (40..<62).contains(y)
+                    if body || hand {
+                        fg[i] = 255
+                        person[i] = body || y >= 48 || (x - 84) % 5 < 2 ? 255 : 0
+                        depth[i] = hand || mug ? 0.95 : 0.5
+                        if mug { person[i] = 65 }
+                    }
+                    // Vision merges a strip of room above the fingertips into the presenter.
+                    if (84..<104).contains(x) && (24..<32).contains(y) {
+                        person[i] = 80
+                        fg[i] = 255
+                        depth[i] = 0.95
+                    }
+                }
+                let labels: [UInt8] = fg.map { $0 == 0 ? 0 : 1 }
+                if !holdingObject {
+                    let withoutReference = ForegroundRescue.detectUncertaintyTrigger(
+                        fgAlpha: fg, labels: labels, personMask: person,
+                        width: side, height: side, faceBox: face)
+                    XCTAssertEqual(withoutReference, .fgDeficit)
+                }
+                var supported = fg
+                background.excludeStationary(&supported, width: side, height: side)
+                let legacy = ForegroundRescue.composeRescueMask(
+                    fgAlpha: supported, labels: labels, personMask: person, width: side, height: side,
+                    faceBox: face, attachedInstances: [])
+                let reason = ForegroundRescue.detectUncertaintyTrigger(
+                    fgAlpha: supported, labels: labels, personMask: person,
+                    width: side, height: side, faceBox: face, rescueBytes: legacy)
+                XCTAssertEqual(reason, holdingObject ? .fgDeficit : nil)
+                var scratch = ForegroundRescue.ComposeScratch()
+                ForegroundRescue.composeDepthAnchoredRescueMask(
+                    fgAlpha: fg, labels: labels, personMask: person, depth: depth,
+                    width: side, height: side, faceBox: face, background: background, scratch: &scratch)
+                for rescue in [legacy, scratch.out] {
+                    let changed = rescue.indices.filter { rescue[$0] > 0 && $0 % side >= 84 * side / 128 }
+                    XCTAssertEqual(changed.count, 0)
+                    if holdingObject {
+                        XCTAssertEqual(rescue[side * 3 / 4 * side + side / 2], 255)
+                    } else {
+                        XCTAssertFalse(rescue.contains { $0 != 0 })
+                    }
+                }
+            }
+        }
+    }
+
     func testRule5NaturalBlurFloorRemainsIndependentOfDepthMode() {
         let floor = CameraLensFit.naturalFloor(wallMetres: 3.80, zoomScale: 1.0)
         XCTAssertEqual(floor, 0.70, accuracy: 1e-6, "Rule 5: natural blur floor at 3.8 m / 1x must stay ~0.70 px")

@@ -457,6 +457,37 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
     }
 
+    func testRecordedRoomTextureAddsZeroPixelsBetweenMovingFingers() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
+        let w = 256, h = 192
+        func wall(_ x: Int, _ y: Int) -> SIMD4<Float> {
+            (x + y) % 15 < 5 ? SIMD4(0.07, 0.03, 0.02, 1) : SIMD4(0.83, 0.78, 0.74, 1)
+        }
+        func finger(_ x: Int, _ y: Int) -> Bool {
+            (44..<184).contains(x) && y < 140 && (y < 48 || (x - 44) % 36 < 16)
+        }
+        let clear = try makeImage(width: w, height: h, wall)
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(0.25, 0.25, 0.25, 1) }
+        let camera = try makeImage(width: w, height: h) { x, y in
+            finger(x, y) ? SIMD4(0.58, 0.28, 0.17, 1) : wall(x, y)
+        }
+        let matte = try makeImage(width: w, height: h) { x, y in
+            let alpha: Float = finger(x, y) ? 1 : (y < 155 ? 0.82 : 0)
+            return SIMD4(alpha, alpha, alpha, 1)
+        }
+        let out = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: matte,
+                                      frame: 0, useMetal: true, explicitHistory: clear)
+        var bleed = 0
+        for y in 52..<150 {
+            for x in 44..<184 where !finger(x, y) {
+                let c = rgb(out, width: w, x: x, y: y)
+                if max(abs(c.x - 0.25), abs(c.y - 0.25), abs(c.z - 0.25)) > 0.02 { bleed += 1 }
+            }
+        }
+        XCTAssertEqual(bleed, 0)
+    }
+
+
     // Reproduces fast-wave haze WITH recorded empty background history (both green studio
     // and neutral grey kitchen wall). Verifies empty gaps drop to room cleanly and 25%
     // motion-blurred finger streaks keep clean skin tone without green/grey wall bleed.

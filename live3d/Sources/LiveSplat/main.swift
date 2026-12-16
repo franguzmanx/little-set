@@ -2833,6 +2833,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let queue = DispatchQueue(label: "frames")
     var presenter = PresenterMatte()
     let foregroundRescue = ForegroundRescue()
+    private var backgroundEvidence = BackgroundEvidence()
     /// The owner's choice (Adjust). Off: everyone the camera cuts out stays in the picture, as in a call for two.
     static let hideOthersKey = "hidePeopleBehind"
     var hidesOthers = UserDefaults.standard.object(forKey: Engine.hideOthersKey) as? Bool ?? true {
@@ -3928,6 +3929,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lastSmallBuffer = nil
         presenter = PresenterMatte()
         foregroundRescue.reset()
+        backgroundEvidence = BackgroundEvidence()
         loadedMetalMatte?.resetRescueHistory()
         stage?.shake.clearDeferred()
         stage?.pauseCaptureReadings()
@@ -3945,6 +3947,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lastSmallBuffer = nil
         presenter = PresenterMatte()
         foregroundRescue.reset()
+        backgroundEvidence = BackgroundEvidence()
         loadedMetalMatte?.resetRescueHistory()
         stage?.shake.clearDeferred()
         stage?.lastCaptureTime = nil
@@ -4042,11 +4045,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let bystanderActive = hidesOthers && presenter.hasActiveBystander(at: frameCount)
         let rescueState: ForegroundRescue.MaskState?
         var depthMap = fine == nil ? nil : depthTask?.wait()
+        let background = fine == nil || bystanderActive ? nil
+            : backgroundEvidence.observe(camera: pb, matte: maskPB, frame: frameCount)
         let trackDepthUncertainty = foregroundRescue.depthMode == .gated
         if let st = stage, fine != nil, !bystanderActive, !UIShot.active {
             let syncTrigger = foregroundRescue.submit(
                 camera: pb, personMask: maskPB, faceBox: st.lensFace,
-                rejectedFaces: [], hasCurrentDepth: depthMap != nil,
+                rejectedFaces: [], background: background, hasCurrentDepth: depthMap != nil,
                 at: pts, frame: frameCount, waitForGatedReplay: clipReplay != nil
             )
             if depthMap == nil, let syncTrigger, trackDepthUncertainty {
@@ -4056,7 +4061,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 )
             }
             if let depthMap {
-                rescueState = foregroundRescue.composeSync(personMask: maskPB, depth: depthMap,
+                rescueState = foregroundRescue.composeSync(personMask: maskPB, depth: depthMap, background: background,
                                                            faceBox: st.lensFace, at: pts, frame: frameCount)
             } else {
                 rescueState = foregroundRescue.currentMaskState(at: pts)
@@ -4073,7 +4078,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let selection = hidesOthers ? fine.flatMap {
             presenter.selection(
                 in: $0, rescue: rescuePB, depth: depthMap, camera: pb, frame: frameCount,
-                trackUncertainty: trackDepthUncertainty,
+                background: background, trackUncertainty: trackDepthUncertainty,
                 onDemandDepth: trackDepthUncertainty && depthMap == nil ? { reason in
                     wokeInPresenter = true
                     return self.foregroundRescue.wakeAndPredictSync(

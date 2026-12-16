@@ -578,7 +578,7 @@ final class ForegroundRescue {
     /// runs synchronously when due and returns any newly detected trigger reason for immediate wake.
     @discardableResult
     func submit(camera: CVPixelBuffer, personMask: CVPixelBuffer, faceBox: CGRect?,
-                rejectedFaces: [CGRect], hasCurrentDepth: Bool = false,
+                rejectedFaces: [CGRect], background: BackgroundEvidence.Matches? = nil, hasCurrentDepth: Bool = false,
                 at now: Double, frame: Int = 0, waitForGatedReplay: Bool = false) -> DepthGate.TriggerReason? {
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let myGen: Int? = lock.withLock {
@@ -597,7 +597,7 @@ final class ForegroundRescue {
             var syncTrigger: DepthGate.TriggerReason?
             queue.sync {
                 defer { self.lock.withLock { self.busy = false } }
-                let legacy = self.runLegacyVision(camera: camera, personMask: personMask,
+                let legacy = self.runLegacyVision(camera: camera, personMask: personMask, background: background,
                                                   faceBox: faceBox, rejectedFaces: rejectedFaces,
                                                   at: now, frame: frame, noteTrigger: false)
                 syncTrigger = legacy.trigger
@@ -628,7 +628,7 @@ final class ForegroundRescue {
                     }
                 }
             } else {
-                let legacy = self.runLegacyVision(camera: camera, personMask: personMask,
+                let legacy = self.runLegacyVision(camera: camera, personMask: personMask, background: background,
                                                   faceBox: faceBox, rejectedFaces: rejectedFaces,
                                                   at: now, frame: frame, noteTrigger: true)
                 self.lock.withLock {
@@ -665,6 +665,7 @@ final class ForegroundRescue {
     /// Synchronous zero-lag rescue fusion (~0.6 ms CPU at 256x256) using the EXACT current-frame
     /// `personMask` + current-frame `depth` + latest cached async Vision foreground-instance map.
     func composeSync(personMask: CVPixelBuffer, depth depthMap: [Float],
+                     background: BackgroundEvidence.Matches? = nil,
                      faceBox: CGRect?, at now: Double, frame: Int = 0) -> MaskState? {
         let w = Self.depthWorkWidth, h = Self.depthWorkHeight
         guard depthMap.count == w * h else { return nil }
@@ -686,7 +687,7 @@ final class ForegroundRescue {
                 depth: depthMap,
                 width: w, height: h,
                 faceBox: faceBox,
-                scratch: &composeScratch
+                background: background, scratch: &composeScratch
             )
             guard composeScratch.out.contains(where: { $0 >= 16 }) else { return (nil, false) }
             let isSubstantial = depthMode == .gated
@@ -731,6 +732,7 @@ final class ForegroundRescue {
     }
 
     private func runLegacyVision(camera: CVPixelBuffer, personMask: CVPixelBuffer,
+                                 background: BackgroundEvidence.Matches?,
                                  faceBox: CGRect?, rejectedFaces: [CGRect],
                                  at now: Double, frame: Int = 0,
                                  noteTrigger: Bool = true) -> (buffer: CVPixelBuffer?, trigger: DepthGate.TriggerReason?) {
@@ -757,6 +759,7 @@ final class ForegroundRescue {
                               xTableCache: &workerScratch.alphaXCache,
                               into: &workerScratch.fgAlpha512)
 
+        background?.excludeStationary(&workerScratch.fgAlpha512, width: iw, height: ih)
         if depthMode == .gated {
             let w = Self.depthWorkWidth, h = Self.depthWorkHeight
             let slot = workerScratch.alphaSlot
@@ -1121,6 +1124,13 @@ final class ForegroundRescue {
         return InstanceSelection(primary: primary, attachedObjects: attached)
     }
 
+    // Four distant opaque samples can also surround a single weak pixel
+    // on a moving chin or finger. Require a real interior before feathering.
+    private static func openFaceHoles(_ holes: [Bool], width: Int, height: Int, scale: Int) -> [Bool] {
+        let core = erodeBinary(holes, w: width, h: height, radius: scale)
+        return dilateBinary(core, w: width, h: height, radius: scale - 1)
+    }
+
     /// Build the additive rescue mask (`0` where personMask is already sufficient, soft
     /// `fgAlpha` ONLY for thick missing blobs like over-ear headphones or translucent held
     /// phones/mugs). Thin 1-5 px silhouette rims, moving hand lag, finger gaps, chair
@@ -1308,6 +1318,10 @@ final class ForegroundRescue {
             }
         }
 
+        if anyFaceHole {
+            faceHoleRescued = openFaceHoles(faceHoleRescued, width: width, height: height, scale: scale)
+            anyFaceHole = faceHoleRescued.contains(true)
+        }
         guard anyHead || anyBody || anyFaceHole else { return out }
 
         // 3. Morphological opening (erode thin boundary rims -> reject small specks ->
@@ -1386,6 +1400,7 @@ final class ForegroundRescue {
     static func composeDepthAnchoredRescueMask(
         fgAlpha: [UInt8], labels: [UInt8], personMask: [UInt8], depth: [Float],
         width: Int, height: Int, faceBox: CGRect?, attachedInstances: Set<Int> = [],
+        background: BackgroundEvidence.Matches? = nil,
         scratch: inout ComposeScratch
     ) {
         let count = max(0, width * height)
@@ -1473,6 +1488,10 @@ final class ForegroundRescue {
         let maxDrop = max(Float(0.06), 0.16 * span)
         let scale = max(1, width / 256)
 
+        func isBackground(_ i: Int) -> Bool {
+            background?.contains(x: i % width, y: i / width, width: width, height: height) == true
+        }
+
         // 2. Dual-signal near-field candidate map (strictly no fgAlpha==0 flooding into shelves/armpits):
         //    - Path A: Vision foreground instance solid AND at/in front of presenter depth floor.
         //    - Path B1: Strictly closer than presenter's torso/face plane (catches objects with 0-lag
@@ -1480,7 +1499,7 @@ final class ForegroundRescue {
         Self.ensureCount(&scratch.nearCand, count: count, defaultValue: false)
         for i in 0..<count {
             let d = depth[i]
-            scratch.nearCand[i] = (fgAlpha[i] >= 145 && d >= dNearFloor) || d >= dStrongFront
+            scratch.nearCand[i] = ((fgAlpha[i] >= 145 && d >= dNearFloor) || d >= dStrongFront) && !isBackground(i)
         }
 
         // 3. Geodesic depth connectivity from solid presenter seeds (`personMask >= 240`).
@@ -1570,7 +1589,7 @@ final class ForegroundRescue {
                 let gy = y * gh / height
                 for x in haloX0...haloX1 {
                     let i = row + x
-                    guard fgAlpha[i] >= 170, personMask[i] < 175, depth[i] >= headDepthFloor else { continue }
+                    guard fgAlpha[i] >= 170, personMask[i] < 175, depth[i] >= headDepthFloor, !isBackground(i) else { continue }
                     if scratch.nearHead[gy * gw + (x * gw / width)] {
                         scratch.headDeficit[i] = true
                         anyHead = true
@@ -1610,6 +1629,10 @@ final class ForegroundRescue {
             }
         }
 
+        if anyFaceHole {
+            scratch.faceHoleRescued = openFaceHoles(scratch.faceHoleRescued, width: width, height: height, scale: scale)
+            anyFaceHole = scratch.faceHoleRescued.contains(true)
+        }
         let dExtremeFront = max(max(dFace, dP50) + 1.25 * span, max(dFace, dP50) + 0.22)
         guard anyHead || anyBody || anyFaceHole || dMax >= dExtremeFront else { return }
 
@@ -1644,7 +1667,12 @@ final class ForegroundRescue {
             // rErode = 2*scale (4 px at 512x512, 2 px at 256x256): kills <= 8 px finger/hair rims
             // (0 px changed on spread fingers & hair) while preserving thin clear bottles & lowered phones.
             let rErode = max(2, 2 * scale)
-            Self.erodeBinary(scratch.geoNear, w: width, h: height, radius: rErode, clampBottom: true,
+            // A nearly opaque palm is not a missing object. Only a substantial
+            // deficit can seed reconstruction, even when disparity is very high.
+            for i in 0..<count {
+                scratch.nearCand[i] = scratch.geoNear[i] && personMask[i] < 210
+            }
+            Self.erodeBinary(scratch.nearCand, w: width, h: height, radius: rErode, clampBottom: true,
                              tmp: &scratch.morphTmp, out: &scratch.morphOut)
             Self.filterComponents(scratch.morphOut, w: width, h: height, minArea: 22 * scale * scale,
                                   visited: &scratch.filterVisited, out: &scratch.filterOut,
@@ -1676,7 +1704,7 @@ final class ForegroundRescue {
 
             @inline(__always)
             func tryReconStep(_ n: Int, dist: Int, tip: Int, d0: Float) {
-                if scratch.rDist[n] >= 0 || personMask[n] >= 246 { return }
+                if scratch.rDist[n] >= 0 || personMask[n] >= 246 || isBackground(n) { return }
                 let dn = depth[n]
                 let nx = n % width
                 let awayFromSide = nx > 2 * scale && nx < width - 1 - 2 * scale
@@ -1829,13 +1857,13 @@ final class ForegroundRescue {
 
             @inline(__always)
             func tryVisitExtreme(_ n: Int) {
-                if !scratch.extVisited[n] && depth[n] >= dExtremeFront {
+                if !scratch.extVisited[n] && depth[n] >= dExtremeFront && !isBackground(n) {
                     scratch.extVisited[n] = true
                     scratch.extStack.append(n)
                 }
             }
 
-            for start in 0..<count where !scratch.extVisited[start] && depth[start] >= dExtremeFront {
+            for start in 0..<count where !scratch.extVisited[start] && depth[start] >= dExtremeFront && !isBackground(start) {
                 scratch.extStack.removeAll(keepingCapacity: true)
                 scratch.extComp.removeAll(keepingCapacity: true)
                 scratch.extVisited[start] = true
@@ -1910,6 +1938,7 @@ final class ForegroundRescue {
                 scratch.extComp.removeAll(keepingCapacity: true)
                 scratch.outVisited[start] = true
                 scratch.extStack.append(start)
+                var interiorSeeds = 0
                 var translucentCount = 0
                 var touchesSide = false
                 scratch.farSeeds.removeAll(keepingCapacity: true)
@@ -1919,7 +1948,16 @@ final class ForegroundRescue {
                     if x <= scale || x >= width - 1 - scale { touchesSide = true }
                     if personMask[idx] >= 80 { translucentCount += 1 }
                     let ds = Int(scratch.distFromSolid[idx])
-                    if ds >= 4 * scale || ds < 0 { scratch.farSeeds.append(idx) }
+                    if ds >= 4 * scale || ds < 0 {
+                        // An isolated one-sample line along the silhouette has
+                        // no interior, even if its disparity is extreme.
+                        if x > 0 && x + 1 < width && y > 0 && y + 1 < height,
+                           scratch.extAnchored[idx - 1], scratch.extAnchored[idx + 1],
+                           scratch.extAnchored[idx - width], scratch.extAnchored[idx + width] {
+                            interiorSeeds += 1
+                        }
+                        scratch.farSeeds.append(idx)
+                    }
                     if x > 0 { tryVisitOut(idx - 1) }
                     if x + 1 < width { tryVisitOut(idx + 1) }
                     if y > 0 { tryVisitOut(idx - width) }
@@ -1931,7 +1969,7 @@ final class ForegroundRescue {
                         scratch.bodyRescued[idx] = true
                         anyBodyRescued = true
                     }
-                } else if !touchesSide && scratch.farSeeds.count >= 12 * scale * scale {
+                } else if !touchesSide && interiorSeeds >= 12 * scale * scale {
                     // (b) Reconstruct thin protrusion strictly from farSeeds back down the neck
                     //     along decreasing distFromSolid (never wrapping around hand/finger rims).
                     Self.resetBuffer(&scratch.keepExt, count: count, value: false)

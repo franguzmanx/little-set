@@ -520,7 +520,8 @@ struct PresenterMatte {
     /// (possible chair/cushion bleed), or scattered weak cells outside the primary silhouette.
     static func detectUncertainty(hasActiveBystander: Bool, labels: [Int], areas: [Int], primary: Int,
                                   coverage: [UInt8], weakCells: [Int], mainFace: CGRect?,
-                                  mainFresh: Bool, columns: Int, rows: Int) -> DepthGate.TriggerReason? {
+                                  mainFresh: Bool, columns: Int, rows: Int,
+                                  background: BackgroundEvidence.Matches? = nil) -> DepthGate.TriggerReason? {
         if hasActiveBystander {
             return .multiPerson
         }
@@ -536,12 +537,17 @@ struct PresenterMatte {
         let halfFace = max(4, Int(radius * face.height * CGFloat(rows) / 2))
         let shoulderTop = face.minY + face.height * 0.55
         let soft: ClosedRange<UInt8> = 32...215
+        func uncertain(_ i: Int) -> Bool {
+            soft.contains(coverage[i]) && background?.contains(
+                x: i % columns, y: i / columns, width: columns, height: rows
+            ) != true
+        }
         var shoulderSides = SIMD2<Int>.zero
         for i in columns..<(coverage.count - columns) where soft.contains(coverage[i]) {
             let column = i % columns
             guard column > 0, column < columns - 1,
-                  soft.contains(coverage[i - 1]), soft.contains(coverage[i + 1]),
-                  soft.contains(coverage[i - columns]), soft.contains(coverage[i + columns]) else { continue }
+                  uncertain(i), uncertain(i - 1), uncertain(i + 1),
+                  uncertain(i - columns), uncertain(i + columns) else { continue }
             let dx = CGFloat(column) + 0.5 - center
             let y = CGFloat(i / columns) + 0.5
             guard y > shoulderTop * CGFloat(rows), abs(dx) > radius * 0.7,
@@ -558,7 +564,8 @@ struct PresenterMatte {
             var outsideWeak = 0
             for i in weakCells where !margin[i] && coverage[i] >= 32 {
                 let x = CGFloat(i % columns) + 0.5
-                if abs(x - center) > radius {
+                if abs(x - center) > radius,
+                   background?.contains(x: i % columns, y: i / columns, width: columns, height: rows) != true {
                     outsideWeak += 1
                     if outsideWeak >= 24 { return .weakFarPatch }
                 }
@@ -572,6 +579,7 @@ struct PresenterMatte {
                             depthHeight: Int = ForegroundRescue.depthWorkHeight,
                             camera: CVPixelBuffer, frame: Int,
                             output: CGSize = CGSize(width: W, height: H),
+                            background: BackgroundEvidence.Matches? = nil,
                             trackUncertainty: Bool = false,
                             onDemandDepth: ((DepthGate.TriggerReason) -> [Float]?)? = nil) -> Selection? {
         crossingMilliseconds = 0
@@ -683,7 +691,7 @@ struct PresenterMatte {
                 mainFace: mainFace,
                 mainFresh: frame - mainSeen <= 30,
                 columns: columns,
-                rows: rows
+                rows: rows, background: background
             )
         }
         var activeDepth = depth
