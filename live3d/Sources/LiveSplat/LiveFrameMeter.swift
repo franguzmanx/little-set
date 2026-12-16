@@ -13,6 +13,15 @@ final class LiveFrameMeter {
 
     let conditions = VisionConditions()
     var lastMatteMS = 0.0
+    private let paceLock = NSLock()
+    private var _paceFPS = 30.0
+    var paceFPS: Double {
+        get { paceLock.withLock { _paceFPS } }
+        set {
+            let normalized = (!newValue.isFinite || newValue <= 0 || newValue >= 30) ? 30.0 : max(1, newValue)
+            paceLock.withLock { _paceFPS = normalized }
+        }
+    }
     private var previous: Reading?
     private var lastFrame: Double?
     private var started = 0.0
@@ -200,7 +209,9 @@ final class LiveFrameMeter {
             latency.append(1000*(frame.delivered-frame.arrival))
         }
         defer { prior = frame }
-        guard let last = prior, frame.pts > last.pts, frame.delivered-last.delivered > 0.036,
+        let currentPace = paceFPS
+        let slowLimit = currentPace < 29.9 ? (1.0 / max(currentPace, 1) + 0.006) : 0.036
+        guard let last = prior, frame.pts > last.pts, frame.delivered-last.delivered > slowLimit,
               frame.output >= frame.dequeue, last.output >= last.dequeue else { return }
         let ms = 1000.0
         // The interval equals the arrival gap plus the change in service time.
@@ -287,8 +298,8 @@ final class LiveFrameMeter {
         logLine("frame system threads ms/frame: " + totals.map{String(format:"%@ %.2f",$0.key,$0.value)}.joined(separator:", ")
                 + String(format:", unobserved %.2f",systemMS-byThread.values.reduce(0,+)))
         logLine(String(format:"frame system CPU ms/frame: %@, unattributed %.2f",stageText,systemMS-measured.values.reduce(0,+)/1000/n))
-        logLine(String(format: "frame cost: frames %d, window %.2f s, %.2f fps, p95 %.2f ms, CPU user %.3f system %.3f ms/frame, GPU %@ ms/frame, energy %@ mJ/frame, matte %.2f ms",
+        logLine(String(format: "frame cost: frames %d, window %.2f s, %.2f fps, p95 %.2f ms, CPU user %.3f system %.3f ms/frame, GPU %@ ms/frame, energy %@ mJ/frame, matte %.2f ms, paceFps %.1f",
                        intervals.count, seconds, n / seconds, p95, Double(b.ri_user_time - a.ri_user_time) * scale,
-                       Double(b.ri_system_time - a.ri_system_time) * scale, gpu, energy, lastMatteMS))
+                       Double(b.ri_system_time - a.ri_system_time) * scale, gpu, energy, lastMatteMS, paceFPS))
     }
 }

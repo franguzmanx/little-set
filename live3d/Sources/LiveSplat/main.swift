@@ -3183,6 +3183,8 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if let k = env["MOGE_K"].flatMap({ Double($0) }) { stage?.strength3 = CGFloat(k) }
         if env["MOGE"] == "1" || flags.contains("--moge") { setLook3D(true, wait: env["MOGE_WAIT"] == "1") { logLine($0) } }
         if env["PROBE"] == "1" || flags.contains("--probe") { setMeasured(true, wait: env["MOGE_WAIT"] == "1") { logLine($0) } }
+        cadence.configure(env: env)
+        syncCadencePacing(at: CACurrentMediaTime(), applyDevice: false)
     }
     var modeText: String { stage?.look3D == true ? "3D light, MoGe-2 normals every \(mogeEvery) frames (\(moge.state), \(Int(moge.ms)) ms)"
         : (stage?.needsDepthShape == true ? "depth shape" : "no depth shape") + (stage?.follow3 == false ? ", not following the head" : "") }
@@ -3191,7 +3193,67 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// and the display layer presents it. A camera extension would consume the same buffer.
     private let frameMeter = UserDefaults.standard.bool(forKey: "LogFrameCost") ? LiveFrameMeter() : nil
 
-    var clockedOutput = false
+    let cadence = ThermalCadenceController()
+    private var cadenceObservers: [NSObjectProtocol] = []
+    private var appliedDeviceCadence: (cameraID: String, fps: Double)?
+
+    deinit {
+        for observer in cadenceObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    var clockedOutput = false {
+        didSet {
+            cadence.setLiveCapture(clockedOutput)
+            syncCadencePacing(at: CACurrentMediaTime(), applyDevice: false)
+        }
+    }
+
+    private func watchCadenceConditions() {
+        guard cadenceObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            ProcessInfo.thermalStateDidChangeNotification,
+            .NSProcessInfoPowerStateDidChange,
+        ]
+        cadenceObservers = names.map { name in
+            nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    self?.syncCadencePacing(at: CACurrentMediaTime(), applyDevice: true)
+                }
+            }
+        }
+    }
+
+    private func applyDeviceCadence(_ fps: Double) {
+        guard let cam = selectedCamera else { return }
+        if let applied = appliedDeviceCadence, applied.cameraID == cam.uniqueID, abs(applied.fps - fps) <= 1e-6 {
+            return
+        }
+        let native = ThermalCadenceController.applyDeviceMinFrameDuration(to: cam, targetFPS: fps)
+        appliedDeviceCadence = (cam.uniqueID, fps)
+        if fps < ThermalCadenceController.fullFPS {
+            logLine(String(format: "cadence device: %@ %.0f fps (%@)", cam.localizedName, fps, native ? "native" : "pts-gate"))
+        }
+    }
+
+    private func syncCadencePacing(at now: Double, applyDevice: Bool) {
+        let eval = cadence.evaluateProcessInfo(at: now)
+        if eval.changed || applyDevice {
+            cameraInbox.setTargetFPS(eval.fps)
+            playout.setTargetFPS(eval.fps)
+            frameMeter?.paceFPS = eval.fps
+        }
+        if eval.changed {
+            let info = ProcessInfo.processInfo
+            logLine(String(format: "cadence: paceFps %.0f (tier %d, thermal %ld, lowPower %d)",
+                           eval.fps, eval.tier.rawValue, info.thermalState.rawValue, info.isLowPowerModeEnabled ? 1 : 0))
+        }
+        if applyDevice {
+            applyDeviceCadence(eval.fps)
+        } else if eval.changed {
+            queue.async { [weak self] in self?.applyDeviceCadence(eval.fps) }
+        }
+    }
     lazy var playout = FramePlayout(metered: frameMeter != nil) { [weak self] buffer, preview, reader in
         guard let self else { return false }
         if preview { self.previewRenderer?.enqueuePreview(buffer) }
@@ -3526,7 +3588,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     // All changes to session state happen on the frames queue.
     func updateCaptureDemand() {
+        cadence.setPreviewVisible(previewVisible)
         guard trackingDemand, !session.inputs.isEmpty else { return }
+        syncCadencePacing(at: CACurrentMediaTime(), applyDevice: true)
         // A call reading the virtual camera counts only when this Mac may send to it. Not bought, a call app that opens the camera
         // must not wake the physical camera for nothing: no frame would go out, and the extension shows its own card.
         let callReads = virtualReaders != false && vcam.unlocked
@@ -3564,6 +3628,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         SystemEffects.shared.attach(session)      // Center Stage off while capturing; read-only effects watched (SystemEffects.swift)
         trackingDemand = productUI
         clockedOutput = true
+        cadence.setPreviewVisible(previewVisible)
+        watchCadenceConditions()
+        syncCadencePacing(at: CACurrentMediaTime(), applyDevice: true)
         let clock = playout
         if trackingDemand {
             clock.queue.async {
@@ -3685,10 +3752,19 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     @discardableResult func receiveCameraFrame(_ sample: CMSampleBuffer, device: AVCaptureDevice? = nil) -> CMTime? {
         let arrival = CACurrentMediaTime()
-        observeCapture(sample,device:device)
-        let displaced = cameraInbox.offer(sample, at: arrival)
-        frameMeter?.captureEvent(sample, arrival: arrival, displaced: displaced)
-        return displaced
+        syncCadencePacing(at: arrival, applyDevice: false)
+        observeCapture(sample, device: device)
+        switch cameraInbox.offerPaced(sample, at: arrival) {
+        case .accepted(let displaced):
+            frameMeter?.captureEvent(sample, arrival: arrival, displaced: displaced)
+            return displaced
+        case .paced:
+            frameMeter?.captureEvent(sample, arrival: arrival, reason: "paced")
+            return sample.presentationTimeStamp
+        case .inactive:
+            frameMeter?.captureEvent(sample, arrival: arrival)
+            return nil
+        }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
