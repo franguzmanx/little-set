@@ -4443,7 +4443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// With a splat room loaded the title always says which room is behind the person, and that G changes it.
     func showRoom(_ splat: Bool) {
         if productUI { return }
-        AppDelegate.keysTitle = "AI Background · ROOM: " + (splat ? "splat" : "plates") + " · G cambia el cuarto (placas / splat) · L lámpara · espacio fondo real · N luz 3D · C calibrar · M mapa"
+        AppDelegate.keysTitle = "AI Background · ROOM: " + (splat ? "splat" : "plates") + " · G cambia el fondo (placas / splat) · L lámpara · espacio fondo real · N luz 3D · C calibrar · M mapa"
         sayN += 1; window.title = AppDelegate.keysTitle
     }
     func applicationDidFinishLaunching(_ n: Notification) {
