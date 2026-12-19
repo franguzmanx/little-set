@@ -56,24 +56,19 @@ struct CreationButton: View {
 struct RoomSheet: View {
     @Environment(AppUIModel.self) private var model
 
+    private var reviewHeight: CGFloat {
+        UIShot.reviewHeight ?? min(820, max(240, (NSScreen.main?.visibleFrame.height ?? 800) - 150))
+    }
+    private var compactReview: Bool { model.remotePreview != nil && reviewHeight < 480 }
+    private var sheetPadding: CGFloat { compactReview ? 12 : 24 }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if model.showBuyRooms {
                 PackPicker()
             } else if let preview = model.remotePreview {
-                ScrollViewReader { scroll in
-                    ScrollView {
-                        PreviewPicker(preview: preview)
-                        Color.clear.frame(height: 1).id("review-actions")
-                    }
-                    .task {
-                        if UIShot.reviewActions {
-                            await Task.yield()
-                            scroll.scrollTo("review-actions", anchor: .bottom)
-                        }
-                    }
-                }
-                .frame(maxHeight: UIShot.reviewHeight ?? min(820, max(240, (NSScreen.main?.visibleFrame.height ?? 800) - 150)))
+                PreviewPicker(preview: preview, compact: compactReview)
+                    .frame(maxHeight: reviewHeight - sheetPadding * 2)
             } else if let mode = model.composer {
                 if model.maker is RemoteRoomMaker && !UIShot.active && !AppAccount.shared.mayUseCallCamera {
                     let signedIn = AppAccount.shared.isSignedIn
@@ -92,7 +87,7 @@ struct RoomSheet: View {
                 CreationFailure(notice: notice)
             }
         }
-        .padding(24)
+        .padding(sheetPadding)
         .frame(width: model.remotePreview == nil ? 460 : 512)
         .fixedSize(horizontal: false, vertical: true)
         .interactiveDismissDisabled(model.remotePreviewBusy || model.credits.pending != nil)
@@ -170,6 +165,10 @@ private struct RoomComposer: View {
             if model.maker is RemoteRoomMaker {
                 if !mode.editing {
                     Toggle(L10n.t("maker.preview.three"), isOn: $model.draft.threePreviews).disabled(busy)
+                    if model.draft.threePreviews {
+                        Text(L10n.t("maker.preview.three.explainer"))
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Text(L10n.t("ui.reserve")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -231,6 +230,7 @@ private struct RoomComposer: View {
 private struct PreviewPicker: View {
     @Environment(AppUIModel.self) private var model
     let preview: AppUIModel.RemotePreviewUIState
+    let compact: Bool
     @State private var renaming = UIShot.reviewRename
     @FocusState private var editFocused: Bool
     @State private var suggesting = false
@@ -285,144 +285,169 @@ private struct PreviewPicker: View {
 
     var body: some View {
         @Bindable var model = model
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(L10n.t("maker.preview.title")).font(.title2.bold())
-                Spacer()
-                Text(L10n.f(preview.previewsRemaining == 1 ? "maker.preview.remaining.one" : "maker.preview.remaining",
-                            preview.previewsRemaining)).foregroundStyle(.secondary)
-            }
-            if preview.referenceUsesPalette {
-                Text(L10n.t("maker.reference.palette")).foregroundStyle(.secondary)
-            }
-            if let selected = preview.selectedPreview, let image = NSImage(data: selected.imageData) {
-                Image(nsImage: image).resizable().scaledToFit()
-                    .frame(width: 464, height: 261).clipShape(.rect(cornerRadius: 10))
-            }
-            if let started = model.remoteBuildStarted {
-                if case .ready = model.creationStatus {
-                    HStack {
-                        Text(L10n.t("ui.saved"))
-                        Spacer()
-                        Button(L10n.t("maker.build.done")) { model.dismissReadyNotice() }
-                            .keyboardShortcut(.cancelAction)
-                        Button(L10n.t("ui.useRoom")) { model.tryCreatedRoom() }
-                            .buttonStyle(.borderedProminent)
-                    }
-                } else if case .working(_, let stage, let fraction) = model.creationStatus {
-                    Text(stage.map { L10n.t("maker.stage.\($0.rawValue)") } ?? L10n.t("ui.building")).font(.headline)
-                    if let fraction { ProgressView(value: fraction) } else { ProgressView() }
-                    Text(L10n.t("maker.wait")).foregroundStyle(.secondary)
-                    HStack {
-                        Text(L10n.t("maker.elapsed"))
-                        Text(started, style: .timer).monospacedDigit()
-                        Spacer()
-                        Button(L10n.t("maker.cancel")) { model.cancelRoomCreation() }
-                    }
-                }
-            } else {
-                HStack(spacing: 9) {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 9) {
-                            ForEach(preview.previews, id: \.previewId) { item in
-                                if let image = NSImage(data: item.imageData) {
-                                    Button { model.remotePreview?.selectedPreviewId = item.previewId } label: {
-                                        Image(nsImage: image).resizable().scaledToFill()
-                                            .frame(width: 65, height: 38).clipShape(.rect(cornerRadius: 5))
-                                            .overlay {
-                                                if preview.selectedPreviewId == item.previewId {
-                                                    RoundedRectangle(cornerRadius: 7).stroke(.tint, lineWidth: 2).padding(-2)
+        VStack(alignment: .leading, spacing: compact ? 6 : 12) {
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: compact ? 7 : 16) {
+                        HStack {
+                            Text(L10n.t("maker.preview.title")).font(.title2.bold())
+                            Spacer()
+                            Text(L10n.f(preview.previewsRemaining == 1 ? "maker.preview.remaining.one" : "maker.preview.remaining",
+                                        preview.previewsRemaining)).foregroundStyle(.secondary)
+                        }
+                        if preview.referenceUsesPalette {
+                            Text(L10n.t("maker.reference.palette")).foregroundStyle(.secondary)
+                        }
+                        if let selected = preview.selectedPreview, let image = NSImage(data: selected.imageData) {
+                            Image(nsImage: image).resizable().scaledToFit()
+                                .frame(maxWidth: .infinity).frame(height: compact ? 98 : 261)
+                                .clipShape(.rect(cornerRadius: 10))
+                        }
+                        if let started = model.remoteBuildStarted {
+                            if case .ready = model.creationStatus {
+                                HStack {
+                                    Text(L10n.t("ui.saved"))
+                                    Spacer()
+                                    Button(L10n.t("maker.build.done")) { model.dismissReadyNotice() }
+                                        .keyboardShortcut(.cancelAction)
+                                    Button(L10n.t("ui.useRoom")) { model.tryCreatedRoom() }
+                                        .buttonStyle(.borderedProminent)
+                                }
+                            } else if case .working(_, let stage, let fraction) = model.creationStatus {
+                                Text(stage.map { L10n.t("maker.stage.\($0.rawValue)") } ?? L10n.t("ui.building")).font(.headline)
+                                if let fraction { ProgressView(value: fraction) } else { ProgressView() }
+                                Text(L10n.t("maker.wait")).foregroundStyle(.secondary)
+                                HStack {
+                                    Text(L10n.t("maker.elapsed"))
+                                    Text(started, style: .timer).monospacedDigit()
+                                    Spacer()
+                                    Button(L10n.t("maker.cancel")) { model.cancelRoomCreation() }
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 9) {
+                                ScrollView(.horizontal) {
+                                    HStack(spacing: 9) {
+                                        ForEach(preview.previews, id: \.previewId) { item in
+                                            if let image = NSImage(data: item.imageData) {
+                                                Button { model.remotePreview?.selectedPreviewId = item.previewId } label: {
+                                                    Image(nsImage: image).resizable().scaledToFill()
+                                                        .frame(width: compact ? 54 : 65, height: compact ? 30 : 38).clipShape(.rect(cornerRadius: 5))
+                                                        .overlay {
+                                                            if preview.selectedPreviewId == item.previewId {
+                                                                RoundedRectangle(cornerRadius: 7).stroke(.tint, lineWidth: 2).padding(-2)
+                                                            }
+                                                        }
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel(item.title ?? L10n.t("ui.preview"))
+                                                .accessibilityAddTraits(preview.selectedPreviewId == item.previewId ? .isSelected : [])
+                                            }
+                                        }
+                                    }.padding(3)
+                                }.scrollIndicators(.hidden)
+                                if model.remotePreviewBusy { ProgressView().controlSize(.small) }
+                                else if preview.canEdit {
+                                    if preview.canReroll {
+                                        Button(L10n.t("maker.preview.generateAnother")) { Task { await model.rerollRemotePreview() } }
+                                            .disabled(model.hasPendingRemotePreviewEdit)
+                                    }
+                                }
+                            }
+                            if preview.canEdit && !model.remoteBuildFailed {
+                                VStack(alignment: .leading, spacing: compact ? 3 : 6) {
+                                    Text(L10n.t("maker.preview.edit.label")).font(.headline)
+                                    HStack {
+                                        TextEditor(text: $model.remotePreviewEditPrompt)
+                                            .overlay(alignment: .topLeading) {
+                                                if model.remotePreviewEditPrompt.isEmpty {
+                                                    Text(L10n.t("maker.preview.editPlaceholder"))
+                                                        .foregroundStyle(.secondary).padding(.leading, 5)
+                                                        .allowsHitTesting(false).accessibilityHidden(true)
                                                 }
                                             }
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(item.title ?? L10n.t("ui.preview"))
-                                    .accessibilityAddTraits(preview.selectedPreviewId == item.previewId ? .isSelected : [])
-                                }
-                            }
-                        }.padding(3)
-                    }.scrollIndicators(.hidden)
-                    if model.remotePreviewBusy { ProgressView().controlSize(.small) }
-                    else if preview.canEdit {
-                        if preview.canReroll {
-                            Button(L10n.t("maker.preview.generateAnother")) { Task { await model.rerollRemotePreview() } }
-                                .disabled(model.hasPendingRemotePreviewEdit)
-                        }
-                    }
-                }
-                if preview.canEdit && !model.remoteBuildFailed {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(L10n.t("maker.preview.edit.label")).font(.headline)
-                        HStack {
-                            TextEditor(text: $model.remotePreviewEditPrompt)
-                                .overlay(alignment: .topLeading) {
-                                    if model.remotePreviewEditPrompt.isEmpty {
-                                        Text(L10n.t("maker.preview.editPlaceholder"))
-                                            .foregroundStyle(.secondary).padding(.leading, 5)
-                                            .allowsHitTesting(false).accessibilityHidden(true)
+                                            .font(.body)
+                                            .frame(height: compact ? 42 : 64)
+                                            .accessibilityLabel(L10n.t("maker.preview.edit.label"))
+                                            .focused($editFocused)
+                                            .onKeyPress(keys: [.return], phases: .down) { press in
+                                                guard press.modifiers.isEmpty else { return .ignored }
+                                                submitEdit()
+                                                return .handled
+                                            }
+                                        if model.hasPendingRemotePreviewEdit {
+                                            Button(L10n.t("maker.preview.edit.clear")) {
+                                                model.remotePreviewEditPrompt = ""
+                                                model.creationNotice = nil
+                                            }.buttonStyle(.plain)
+                                        }
                                     }
                                 }
-                                .font(.body)
-                                .frame(height: 64)
-                                .accessibilityLabel(L10n.t("maker.preview.edit.label"))
-                                .focused($editFocused)
-                                .onKeyPress(keys: [.return], phases: .down) { press in
-                                    guard press.modifiers.isEmpty else { return .ignored }
-                                    submitEdit()
-                                    return .handled
+                            }
+                            if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
+                            if !model.remoteBuildFailed {
+                                DisclosureGroup(L10n.t("maker.name.disclosure"), isExpanded: $renaming) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(L10n.t("maker.name.label")).font(.headline)
+                                        HStack {
+                                            TextField(L10n.t("maker.name.optional"), text: $model.draft.displayName)
+                                                .accessibilityLabel(L10n.t("maker.name.label"))
+                                            if suggesting { ProgressView().controlSize(.small) }
+                                            Button(L10n.t("maker.name.suggest"), action: suggestName).disabled(suggesting)
+                                        }
+                                        Text(L10n.t("maker.name.limit"))
+                                            .foregroundStyle(model.draft.displayName.utf16.count > 80 ? Color.red : .secondary)
+                                    }.padding(.top, 4)
                                 }
-                            if model.hasPendingRemotePreviewEdit {
-                                Button(L10n.t("maker.preview.edit.clear")) {
-                                    model.remotePreviewEditPrompt = ""
-                                    model.creationNotice = nil
-                                }.buttonStyle(.plain)
                             }
                         }
+                        Color.clear.frame(height: 1).id("review-end")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .task {
+                    if UIShot.reviewActions {
+                        await Task.yield()
+                        scroll.scrollTo("review-end", anchor: .bottom)
                     }
                 }
-                if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
-                if !model.remoteBuildFailed {
-                    DisclosureGroup(L10n.t("maker.name.disclosure"), isExpanded: $renaming) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.t("maker.name.label")).font(.headline)
-                            HStack {
-                                TextField(L10n.t("maker.name.optional"), text: $model.draft.displayName)
-                                    .accessibilityLabel(L10n.t("maker.name.label"))
-                                if suggesting { ProgressView().controlSize(.small) }
-                                Button(L10n.t("maker.name.suggest"), action: suggestName).disabled(suggesting)
-                            }
-                            Text(L10n.t("maker.name.limit"))
-                                .foregroundStyle(model.draft.displayName.utf16.count > 80 ? Color.red : .secondary)
-                        }.padding(.top, 4)
-                    }
-                }
-                Divider()
-                HStack {
-                    if !model.remoteBuildFailed {
-                        Text(L10n.t("maker.preview.reservation")).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(L10n.t("maker.cancel")) { model.cancelRemotePreviewReview() }.keyboardShortcut(.cancelAction)
-                    if model.remoteBuildUnconfirmed {
-                        Button(L10n.t("maker.build.check")) { Task { await model.refreshRemoteRooms() } }
-                            .buttonStyle(.borderedProminent)
-                    } else if model.remoteBuildFailed {
-                        Button(L10n.t("maker.build.startOver")) { model.restartRemoteRoomDraft() }
-                            .buttonStyle(.borderedProminent)
-                    } else {
-                        Button(model.remoteReviewSubmitLabel) {
-                            if model.hasPendingRemotePreviewEdit { submitEdit() }
-                            else { Task { await model.submitRemoteReview() } }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.hasPendingRemotePreviewEdit ? !canSubmitEdit
-                                  : preview.selectedPreview == nil || model.draft.displayName.utf16.count > 80)
-                    }
-                }
+            }
+            if model.remoteBuildStarted == nil {
+                reviewFooter
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .disabled(model.remotePreviewBusy)
         .onAppear { editFocused = preview.canEdit && model.remoteBuildStarted == nil && !model.remoteBuildFailed && !UIShot.reviewActions }
+    }
+
+    private var reviewFooter: some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            Divider()
+            HStack {
+                if !model.remoteBuildFailed {
+                    Text(L10n.t("maker.preview.reservation"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(L10n.t("maker.cancel")) { model.cancelRemotePreviewReview() }.keyboardShortcut(.cancelAction)
+                if model.remoteBuildUnconfirmed {
+                    Button(L10n.t("maker.build.check")) { Task { await model.refreshRemoteRooms() } }
+                        .buttonStyle(.borderedProminent)
+                } else if model.remoteBuildFailed {
+                    Button(L10n.t("maker.build.startOver")) { model.restartRemoteRoomDraft() }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button(model.remoteReviewSubmitLabel) {
+                        if model.hasPendingRemotePreviewEdit { submitEdit() }
+                        else { Task { await model.submitRemoteReview() } }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.hasPendingRemotePreviewEdit ? !canSubmitEdit
+                              : preview.selectedPreview == nil || model.draft.displayName.utf16.count > 80)
+                }
+            }
+        }
     }
 }
 
