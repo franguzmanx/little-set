@@ -845,13 +845,14 @@ final class RemoteRoomMakerTests: XCTestCase {
         )
         ui.readOnly = true
         ui.openComposer(.create)
-        ui.submitRoom(prompt: "warm cedar desk")
+        ui.submitRoom(prompt: "Quiero que salga ese fondo que está detrás pero estoy en una casa que tiene un ventanal alto de madera, bien rústico, estilo como colonial pero de lujo")
         let previewDeadline = ContinuousClock.now + .seconds(3)
         while ui.remotePreview == nil, ContinuousClock.now < previewDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(ui.remoteRoomsRemaining, 2)
         XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "pv-ui-1")
+        XCTAssertEqual(ui.draft.displayName, "Ventanal colonial")
 
         await ui.rerollRemotePreview()
         XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "pv-ui-2")

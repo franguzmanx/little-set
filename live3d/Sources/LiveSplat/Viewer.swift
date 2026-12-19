@@ -530,12 +530,19 @@ private struct CameraOptions: View {
             }
             VStack(spacing: 4) {
                 HStack {
-                    Text(L10n.t("ui.zoom")).font(.headline)
+                    Text(L10n.t("ui.zoom_camera")).font(.headline)
                     Spacer()
                     Text(model.zoom.formatted(.number.precision(.fractionLength(0...2))) + "×").foregroundStyle(.secondary)
                 }
                 Slider(value: Binding(get: { model.zoom }, set: model.setZoom), in: ManualZoom.range)
-                    .accessibilityLabel(L10n.t("ui.zoom")).disabled(model.engineCamera.isEmpty)
+                    .accessibilityLabel(L10n.t("ui.zoom_camera")).disabled(model.engineCamera.isEmpty)
+            }
+            framingSlider("ui.zoom_background", value: model.layerFraming.backgroundScale(cameraScale: model.zoom),
+                          range: 1...(model.zoom * LayerFraming.roomRange.upperBound), reset: model.zoom) {
+                model.setLayerFraming(room: $0 / model.zoom)
+            }
+            framingSlider("ui.zoom_person", value: model.layerFraming.person, range: LayerFraming.personRange, reset: 1) {
+                model.setLayerFraming(person: $0)
             }
             Divider()
             HStack {
@@ -546,5 +553,29 @@ private struct CameraOptions: View {
             }
             Text(L10n.t("settings.mirror_preview_help")).font(.callout).foregroundStyle(.secondary).padding(.top, -10)
         }.padding(18).frame(width: 292)
+    }
+
+    private func framingSlider(_ key: String, value: Double, range: ClosedRange<Double>, reset: Double,
+                               set: @escaping (Double) -> Void) -> some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text(L10n.t(key)).font(.headline)
+                Spacer()
+                Text(value.formatted(.percent.precision(.fractionLength(0))))
+                    .foregroundStyle(.secondary).monospacedDigit()
+                Button {
+                    set(reset)
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("ui.zoom_reset"))
+                .accessibilityLabel(L10n.f("ui.zoom_reset_named", L10n.t(key)))
+                .disabled(value == reset)
+            }
+            Slider(value: Binding(get: { value }, set: set), in: range, step: 0.01)
+                .accessibilityLabel(L10n.t(key))
+        }
+        .disabled(model.engineCamera.isEmpty)
     }
 }

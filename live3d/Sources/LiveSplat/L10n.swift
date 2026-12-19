@@ -316,6 +316,11 @@ enum L10n {
             "ui.more": "More",
             "ui.who_in_picture": "Who Is in the Picture",
             "ui.zoom": "Zoom",
+            "ui.zoom_camera": "Camera Crop",
+            "ui.zoom_background": "Background Zoom",
+            "ui.zoom_person": "Person Size",
+            "ui.zoom_reset": "Reset",
+            "ui.zoom_reset_named": "Reset %@",
             "ui.live_in": "Live in %@",
             "ui.live": "Live",
 
@@ -756,6 +761,11 @@ enum L10n {
             "ui.more": "Más",
             "ui.who_in_picture": "Quién aparece",
             "ui.zoom": "Zoom",
+            "ui.zoom_camera": "Recorte de cámara",
+            "ui.zoom_background": "Zoom del fondo",
+            "ui.zoom_person": "Tamaño de la persona",
+            "ui.zoom_reset": "Restablecer",
+            "ui.zoom_reset_named": "Restablecer %@",
             "ui.live_in": "En vivo en %@",
             "ui.live": "En vivo",
 

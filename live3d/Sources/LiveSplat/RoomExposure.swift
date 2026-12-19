@@ -27,6 +27,26 @@ struct RoomExposure {
         }
     }
 
+    static func limitsGeneratedWindowLift(folder: String, metadata: [String: Any], enabled: Bool) -> Bool {
+        guard enabled, folder.hasPrefix("rg-"), metadata["person_light_mode"] as? String == "analytical" else {
+            return false
+        }
+        let windows = (metadata["fixtures"] as? [[String: Any]] ?? []).filter {
+            ($0["name"] as? String)?.lowercased() == "window" && ($0["on"] as? Bool ?? true)
+        }
+        guard windows.count == 1, let side = (windows[0]["dir"] as? [Double])?.first else { return false }
+        return abs(side) <= 0.12
+    }
+
+    /// A centered window behind the caller does not provide frontal fill.
+    /// Keep bright generated plates closer to their authored exposure, without
+    /// darkening an already restrained plate or changing the camera image.
+    mutating func limitWindowLift(daylight: Double) {
+        guard daylight.isFinite, targetEV > 0.25 else { return }
+        let strength = min(1, max(0, (daylight - 0.75) * 4))
+        targetEV -= strength * (targetEV - 0.25)
+    }
+
     /// Preserve at least half of the package's day/night separation in stops.
     /// Read the limit back through the current wall's own colours and view.
     mutating func limitNight(wall: RoomView.ExposureResponse, dayLuma: Float,

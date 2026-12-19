@@ -1019,8 +1019,8 @@ extension Stage {
     var setExt: CGRect { CGRect(x: 0, y: 0, width: W, height: H).insetBy(dx: -Shake.pad, dy: -Shake.pad) }
 
     /// This frame's shake as a move of the finished set, cut to the room the render has (none on a set without margin).
-    func shakeShift() -> CGAffineTransform {
-        let r = shake.room, o = shake.out
+    func shakeShift(cropScale: CGFloat = 1) -> CGAffineTransform {
+        let r = min(shake.room, Shake.pad / max(1, cropScale)), o = shake.out
         let d = CGPoint(x: min(max(o.x, -r), r), y: min(max(o.y, -r), r))
         shake.drawn = d; shake.coverShake = (o.x == 0 && o.y == 0) ? 1 : hypot(d.x, d.y) / hypot(o.x, o.y)
         return d == .zero ? .identity : CGAffineTransform(translationX: d.x, y: d.y)

@@ -2,6 +2,44 @@ import XCTest
 @testable import LiveSplat
 
 final class ManualZoomTests: XCTestCase {
+    func testLayerControlsScaleIndependentlyAroundStableAnchors() {
+        let width: CGFloat = 1920
+        let height: CGFloat = 1080
+        let neutral = LayerFraming()
+        let roomZoom = LayerFraming(room: 1.30)
+        let personZoom = LayerFraming(person: 0.85)
+        let centre = CGPoint(x: width / 2, y: height / 2)
+        let seat = CGPoint(x: width / 2, y: 0)
+
+        XCTAssertEqual(neutral.roomTransform(width: width, height: height), .identity)
+        XCTAssertEqual(neutral.personTransform(width: width), .identity)
+        XCTAssertEqual(roomZoom.personTransform(width: width), .identity)
+        XCTAssertEqual(personZoom.roomTransform(width: width, height: height), .identity)
+        XCTAssertEqual(centre.applying(roomZoom.roomTransform(width: width, height: height)), centre)
+        XCTAssertEqual(seat.applying(personZoom.personTransform(width: width)), seat)
+        XCTAssertEqual(CGPoint(x: 500, y: 0).applying(personZoom.personTransform(width: width)).y, 0)
+    }
+
+    func testRoomScaleKeepsTheFullOutputCoveredWithAnExistingCameraCrop() {
+        let output = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        for knob in [0.4, 1, 1.25, 3, .nan] {
+            let layer = LayerFraming(room: knob)
+            for zoom in [1.0, 1.25, 1.5] {
+                let camera = ManualZoom(zoom, focus: CGPoint(x: 0.93, y: 0.1))
+                let crop = layer.roomTransform(after: camera.transform(width: output.width),
+                                               width: output.width, height: output.height)
+                XCTAssertTrue(output.applying(crop).insetBy(dx: -0.0001, dy: -0.0001).contains(output))
+            }
+        }
+        let panned = ManualZoom(1.5, focus: CGPoint(x: 0.93, y: 0.1)).transform(width: output.width)
+        let widened = LayerFraming(room: 1 / 1.5)
+        XCTAssertEqual(widened.roomTransform(after: panned, width: output.width, height: output.height), .identity)
+        XCTAssertEqual(widened.personTransform(width: output.width), .identity)
+        XCTAssertEqual(LayerFraming(person: .infinity).person, 1)
+        XCTAssertEqual(LayerFraming(person: -10).person, LayerFraming.personRange.lowerBound)
+        XCTAssertEqual(LayerFraming(person: 5).person, LayerFraming.personRange.upperBound)
+    }
+
     func testRoomColumnStaysFixedThroughSystemCropsAndMissingMetadata() {
         let column = CGPoint(x: 1340, y: 410)
         let crops = [CameraFraming(scale: 1.2, dx: 0.09, dy: 0),

@@ -38,6 +38,40 @@ final class RoomSurfaceMeterTests: XCTestCase {
         XCTAssertEqual(exp2(meter.targetEV), 0.5, accuracy: 1e-8)
     }
 
+    func testCenteredWindowCapOnlyReducesPositiveLiftInDaylight() {
+        var meter = RoomExposure()
+        meter.meter(face: 0.18, seat: 0.5, peak: nil, highlight: nil, preferredEV: 8)
+        let unmodified = meter.targetEV
+        meter.limitWindowLift(daylight: 0.75)
+        XCTAssertEqual(meter.targetEV, unmodified, accuracy: 1e-8)
+        meter.limitWindowLift(daylight: 0.875)
+        XCTAssertEqual(meter.targetEV, (unmodified + 0.25) / 2, accuracy: 1e-8)
+        meter.limitWindowLift(daylight: 1)
+        meter.step(seconds: 1, enteringRoom: true)
+        XCTAssertEqual(meter.seatGain, exp2(0.25), accuracy: 1e-8)
+        meter.meter(face: 0.18, seat: 0.5, peak: 2, highlight: 1, preferredEV: 8)
+        meter.limitWindowLift(daylight: 1)
+        XCTAssertEqual(meter.targetEV, -1, accuracy: 1e-8)
+    }
+
+    func testExistingWindowRoomQualificationWithoutRendering() throws {
+        guard let directory = ProcessInfo.processInfo.environment["WINDOW_EXPOSURE_TEST_ROOM"] else {
+            throw XCTSkip("Set WINDOW_EXPOSURE_TEST_ROOM to the window room package")
+        }
+        let room = URL(fileURLWithPath: directory, isDirectory: true)
+        let metadata = try XCTUnwrap(RoomCatalog.metadata(in: room))
+        XCTAssertTrue(RoomExposure.limitsGeneratedWindowLift(folder: room.lastPathComponent, metadata: metadata, enabled: true))
+        XCTAssertFalse(RoomExposure.limitsGeneratedWindowLift(folder: room.lastPathComponent, metadata: metadata, enabled: false))
+        XCTAssertFalse(RoomExposure.limitsGeneratedWindowLift(folder: "bundled-room", metadata: metadata, enabled: true))
+        var metered = RoomExposure()
+        let observedEV = log2(1.405)
+        metered.meter(face: 0.18, seat: 0.35, peak: nil, highlight: nil, preferredEV: observedEV)
+        XCTAssertEqual(metered.targetEV, observedEV, accuracy: 1e-8)
+        metered.limitWindowLift(daylight: 1)
+        metered.step(seconds: 1, enteringRoom: true)
+        XCTAssertEqual(metered.seatGain, exp2(0.25), accuracy: 1e-8)
+    }
+
     func testNightRetainsHalfTheAuthoredStopsAfterTheViewAndManualTrim() throws {
         let view = try XCTUnwrap(RoomView(field: "pbr_neutral", directory: FileManager.default.temporaryDirectory))
         let wall = RoomView.ExposureResponse(view: view, whitePoint: .infinity, context: CIContext(),

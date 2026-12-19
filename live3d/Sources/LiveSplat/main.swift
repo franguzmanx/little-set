@@ -475,8 +475,24 @@ final class Stage {
             }
         }
     }
+    var layerFraming = LayerFraming() {
+        didSet {
+            guard layerFraming != oldValue, calls > 0 else { return }
+            heldKey = ""
+            clearPlateReference()
+            nextLensTime = -.infinity
+            lens.discardSamples()
+        }
+    }
+
+    var roomCrop: CGAffineTransform {
+        layerFraming.roomTransform(after: zoom.transform(width: W), width: W, height: H)
+    }
+
     var personTransform: CGAffineTransform {
-        geometry.subjectTransform(width: W, height: H, dx: dx, dy: dy).concatenating(zoom.transform(width: W))
+        geometry.subjectTransform(width: W, height: H, dx: dx, dy: dy)
+            .concatenating(zoom.transform(width: W))
+            .concatenating(layerFraming.personTransform(width: W))
     }
     let ext = CGRect(x: 0, y: 0, width: W, height: H)
     let lin = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
@@ -644,11 +660,11 @@ final class Stage {
     private var lastCameraSize: CGSize?
     /// Physical minimum optical blur for this room's wall distance and current zoom.
     var naturalLensFloor: Double {
-        CameraLensFit.naturalFloor(wallMetres: wallMetres, zoomScale: Double(zoom.scale)) * pixelScale
+        CameraLensFit.naturalFloor(wallMetres: wallMetres, zoomScale: Double(roomCrop.a)) * pixelScale
     }
     /// Nyquist softness when the native camera is upscaled into the selected output.
     var cameraResolutionBlur: Double {
-        CameraLensFit.upscaleSigma(cameraSize: lastCameraSize, outputSize: ext.size, zoomScale: Double(zoom.scale))
+        CameraLensFit.upscaleSigma(cameraSize: lastCameraSize, outputSize: ext.size, zoomScale: zoom.scale * layerFraming.person)
     }
     /// ISP denoising softness in dim, high-ISO, or noisy scenes.
     private var acceptedLowLight: Double?
@@ -878,6 +894,7 @@ final class Stage {
     /// Carry the camera fit while the new room is metered from its own plate.
     func keepCameraState(from previous: Stage, orientation: RoomOrientation) {
         framing = previous.framing
+        layerFraming = previous.layerFraming
         roomCamera = previous.roomCamera
         cameraHalf = previous.cameraHalf
         cameraLight = previous.cameraLight
@@ -962,9 +979,9 @@ final class Stage {
             : (presenterBlack == nil ? "held-torso" : "masked-torso")
         let room = URL(fileURLWithPath: directory).lastPathComponent
         let cctText = toneOpening.cameraCCT.map { String(format: "%.0fK", $0) } ?? "none"
-        return String(format: "tone: set %@ blackOffset=%.1f followGain=%.3f seatGain=%.3f trimEV=%.2f anchor=%@ source=%@ materialP1=%@ toeShift=%.1f grainRMS=%.2f addedGrainRMS=%.2f grainChroma=%.2f/%.2f grainSource=%@ wbCast=%+.1fm camCCT=%@ frame=%@ daylightFit=%@ fill=%@",
+        return String(format: "tone: set %@ blackOffset=%.1f followGain=%.3f seatGain=%.3f trimEV=%.2f windowCap=%@ anchor=%@ source=%@ materialP1=%@ toeShift=%.1f grainRMS=%.2f addedGrainRMS=%.2f grainChroma=%.2f/%.2f grainSource=%@ wbCast=%+.1fm camCCT=%@ frame=%@ daylightFit=%@ fill=%@",
                       room, tone.blackOffset, exp2(followEV),
-                      roomExposure.seatGain, roomExposure.appliedEV, anchor, source, roomMaterial.map { String(format: "%.1f", 255 * $0.tail.y) } ?? "none",
+                      roomExposure.seatGain, roomExposure.appliedEV, limitsGeneratedWindowLift && relight == 0 ? "on" : "off", anchor, source, roomMaterial.map { String(format: "%.1f", 255 * $0.tail.y) } ?? "none",
                       255 * (tone.value.destination.y - tone.value.source.y), grainCalibration.rms, grainCalibration.appliedRMS,
                       grainCalibration.chromaRMS.x, grainCalibration.chromaRMS.y, grainCalibration.source,
                       cameraLight.residual, cctText, toneOpening.reason, String(describing: tone.value.daylight), String(describing: tone.value.fill))
@@ -1131,6 +1148,7 @@ final class Stage {
     var captureResponse = CaptureResponse()
     var captureLuma = CaptureLuma()
     var roomExposure=RoomExposure()
+    private let limitsGeneratedWindowLift: Bool
     var lastCaptureTime: Double?
     var captureInterval=0.0
     var stateFade: CGFloat { CGFloat(-expm1(-captureInterval/(5/3.0))) }
@@ -1221,7 +1239,7 @@ final class Stage {
         let t = placement(quad: q, panMargin: W * (over.width - 1) / 2)
         // Project directly from the native EXR when cropping. Keep the original
         // sampling path at unity, including the original interpolation at roll.
-        let direct = zoom.scale != 1
+        let direct = roomCrop.a != 1
         let corners = direct ? q.map { $0.applying(t).applying(sensor) } : q
         let seen = im.applyingFilter("CIPerspectiveTransform", parameters: ["inputTopLeft": CIVector(cgPoint: corners[3]), "inputTopRight": CIVector(cgPoint: corners[2]), "inputBottomLeft": CIVector(cgPoint: corners[0]), "inputBottomRight": CIVector(cgPoint: corners[1])])
         return direct ? seen : seen.transformed(by: t).transformed(by: sensor)
@@ -1237,6 +1255,9 @@ final class Stage {
         }
         roomView = view
         let json: [String: Any]? = metadata          // optional room features below
+        limitsGeneratedWindowLift = RoomExposure.limitsGeneratedWindowLift(
+            folder: URL(fileURLWithPath: dir).lastPathComponent, metadata: metadata,
+            enabled: ProcessInfo.processInfo.environment["ROOM_WINDOW_EXPOSURE_GUARD"] != "0")
         directory = dir
         permitsMirror = RoomPrint.permitsMirror(in: URL(fileURLWithPath: dir))
         geometry = projection
@@ -1612,7 +1633,7 @@ final class Stage {
             stateKey: dayKey + sx.key,
             lightBucket: w.map { Int(($0 * 10).rounded()) },
             tiltBucket: Int((tiltNow / 5.0).rounded()),
-            zoomBucket: Int((Double(zoom.scale) * 20).rounded()),
+            zoomBucket: Int((Double(roomCrop.a) * 20).rounded()),
             gainBucket: Int((log2(max(gain, 0.01)) * 4).rounded()),
             floorBucket: Int((baseline * 10).rounded()),
             camCurve: camCurve,
@@ -1693,7 +1714,7 @@ final class Stage {
             let bare = lensReference(sharp)
             plate = LensEdges(bare, coverage: covered, region: .renderedRoom)
         }
-        let disk = capturePhoto.diskPixels(focalPixels: measuredFX.map { $0 * zoom.scale }, distance: wallMetres)
+        let disk = capturePhoto.diskPixels(focalPixels: measuredFX.map { $0 * zoom.scale * layerFraming.person }, distance: wallMetres)
         let onPerson = camera.match(plate)
         // Always scan the real background when EXIF defocus is absent and the presenter
         // is reasonably resolved (< 3.2 px, to detect shallow-DoF lenses) OR looks soft.
@@ -1882,11 +1903,14 @@ final class Stage {
         }
         roomExposure.meter(face: faceLevel(daylight: dayShare), seat: seat, peak: activeWall.peak, highlight: highlight,
                            preferredEV: dayShare * preferredEV(activeWall.response))
+        let limitWindow = limitsGeneratedWindowLift && relight == 0
+        if limitWindow { roomExposure.limitWindowLift(daylight: dayShare) }
         if dayShare == 1 {
             referenceExposure = roomExposure
         } else if let nightReference, let wall = activeWall.response, let reference = referenceWall.response {
             referenceExposure.meter(face: faceLevel(daylight: 1), seat: nightReference.seat, peak: referenceWall.peak,
                                     highlight: highlight, preferredEV: preferredEV(reference))
+            if limitWindow { referenceExposure.limitWindowLift(daylight: 1) }
             let dayLuma = reference.displayLevel(at: exp2(referenceExposure.targetEV + roomExposure.appliedEV))
             roomExposure.limitNight(wall: wall, dayLuma: dayLuma, authoredRatio: nightReference.ratio, share: 1 - dayShare)
         }
@@ -1906,7 +1930,7 @@ final class Stage {
     private func sharpRoom(exposure expo: CGFloat) -> (image: CIImage, cacheable: Bool) {
         let big = plateExtent, n = w.count
         let sensorPose = roomSensorTransform
-        let roomTransform = sensorPose.concatenating(zoom.transform(width: W))
+        let roomTransform = sensorPose.concatenating(roomCrop)
         let rwb = sx.on ? [1, 1, 1] : wb
         let wv = CIVector(x: w[0]*expo, y: w[1]*expo, z: w[2]*expo, w: w[3]*expo)
         let live = useSplat ? splat : nil
@@ -2012,7 +2036,7 @@ final class Stage {
         }
         let big = plateExtent
         let sensorPose = roomSensorTransform
-        let crop = zoom.transform(width: W)
+        let crop = roomCrop
         let roomTransform = sensorPose.concatenating(crop)
         let t = personTransform
         let fr = frame.cropped(to: ext).clampedToExtent()
@@ -2100,8 +2124,8 @@ final class Stage {
         var F = fsum == nil ? CIImage(color: .clear).cropped(to: ext)
             : view(fsum!, sensor: roomTransform).cropped(to: setExt).applyingGaussianBlur(sigma: 2.5).cropped(to: setExt)      // close to the lens, so out of focus
         // the camera shake: the whole set moves inside its pad, then everything is the frame again (Shake.swift)
-        let shift = shakeShift()
-        let sv = CGAffineTransform(translationX: shift.tx * zoom.scale, y: shift.ty * zoom.scale)
+        let shift = shakeShift(cropScale: crop.a)
+        let sv = CGAffineTransform(translationX: shift.tx * crop.a, y: shift.ty * crop.a)
         let heldBase: CIImage? = sv == .identity && B === heldB ? heldB : nil
         let castsShadow = realism.shadow && (metricDepth != nil || (wallMetres.map { $0 > 0 && $0 < 6 } ?? false))
         let roomToken: CIImage? = sparseOutputAvailable ? heldBase : nil

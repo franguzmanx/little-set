@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// User-selected digital crop. With a face it puts the head in the centre of the picture, as far as the crop allows.
@@ -101,5 +102,44 @@ struct ManualZoom {
     static func save(_ value: Double, for cameraID: String, defaults: UserDefaults = .standard) {
         guard !cameraID.isEmpty else { return }
         defaults.set(clamp(value), forKey: "manualZoom." + cameraID)
+    }
+}
+
+/// Scale each compositing layer after the camera's shared crop.
+struct LayerFraming: Equatable {
+    static let roomRange = (1 / ManualZoom.range.upperBound)...1.35
+    static let personRange = 0.85...1.20
+    let room: Double
+    let person: Double
+
+    init(room: Double = 1, person: Double = 1) {
+        self.room = Self.clamp(room, to: Self.roomRange)
+        self.person = Self.clamp(person, to: Self.personRange)
+    }
+
+    static func clamp(_ scale: Double, to range: ClosedRange<Double>) -> Double {
+        scale.isFinite ? min(range.upperBound, max(range.lowerBound, scale)) : 1
+    }
+
+    func backgroundScale(cameraScale: Double) -> Double { max(1, cameraScale * room) }
+
+    func roomTransform(after camera: CGAffineTransform = .identity, width: CGFloat, height: CGFloat) -> CGAffineTransform {
+        guard room != 1 else { return camera }
+        let scale = CGFloat(backgroundScale(cameraScale: camera.a))
+        let adjustment = scale / camera.a
+        let crop = camera.concatenating(transform(adjustment, pivot: CGPoint(x: width / 2, y: height / 2)))
+        // A wider background has less room to pan. Keep every output pixel within the authored image.
+        return CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                                tx: min(0, max(width * (1 - scale), crop.tx)),
+                                ty: min(0, max(height * (1 - scale), crop.ty)))
+    }
+
+    func personTransform(width: CGFloat) -> CGAffineTransform {
+        // Core Image starts at the bottom. Keep the seat anchored while resizing the cutout.
+        transform(person, pivot: CGPoint(x: width / 2, y: 0))
+    }
+
+    private func transform(_ scale: CGFloat, pivot: CGPoint) -> CGAffineTransform {
+        CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: pivot.x * (1 - scale), ty: pivot.y * (1 - scale))
     }
 }

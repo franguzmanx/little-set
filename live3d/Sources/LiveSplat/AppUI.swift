@@ -62,6 +62,7 @@ extension Engine: RoomSwitching {}
     var current: String = ""                  // the camera shown as chosen
     var engineCamera: String = ""             // the camera the engine reads now ("" before it starts)
     var zoom = 1.0
+    private(set) var layerFraming = LayerFraming()
     var hidePeopleBehind: Bool {
         didSet {
             guard hidePeopleBehind != oldValue, !readOnly else { return }
@@ -143,6 +144,7 @@ extension Engine: RoomSwitching {}
         }
         var threePreviews = false
         var displayName = ""
+        var hasManualRoomName = false
     }
     static let roomPhotoTypes: [UTType] = [.png, .jpeg, .heic, .heif, .webP]
     var roomPhotoLimit: Int { maker is RemoteRoomMaker ? 3 : 1 }
@@ -670,6 +672,9 @@ extension Engine: RoomSwitching {}
                         sourceRoomURL: sourceURL,
                         referenceUsesPalette: session.referenceUsesPalette
                     )
+                    if !draft.hasManualRoomName && draft.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        draft.displayName = RoomTitle.suggest(prompt: prompt, variant: session.latestPreview.variantId)
+                    }
                     if let left = session.roomsRemaining { remoteRoomsRemaining = left }
                     syncRemoteRoomsRemaining()
                     creationStatus = .idle
@@ -855,6 +860,10 @@ extension Engine: RoomSwitching {}
         }
     }
 
+    var suggestedRemoteRoomName: String {
+        RoomTitle.suggest(prompt: draft.prompt, variant: remotePreview?.selectedPreview?.variantId)
+    }
+
     var remoteReviewSubmitLabel: String {
         L10n.t(hasPendingRemotePreviewEdit ? "maker.preview.edit.apply" : "maker.confirm.build")
     }
@@ -882,6 +891,7 @@ extension Engine: RoomSwitching {}
             credits.finish(job.id, charge: false)
             return
         }
+        let roomName = displayName.isEmpty ? suggestedRemoteRoomName : displayName
         remoteBuildFailed = false
         remoteBuildUnconfirmed = false
         remoteBuildStarted = .now
@@ -901,7 +911,7 @@ extension Engine: RoomSwitching {}
                 let result = try await remote.buildRoom(
                     sessionId: sessionId,
                     previewId: previewId,
-                    displayName: displayName.isEmpty ? nil : displayName,
+                    displayName: roomName,
                     progress: progress
                 )
                 try Task.checkCancellation()
@@ -1209,6 +1219,14 @@ extension Engine: RoomSwitching {}
             ManualZoom.save(value, for: cameraID, defaults: self.defaults)
             ManualZoom.save(focus: st.zoom.focus, for: cameraID, defaults: self.defaults)
         }
+    }
+
+    func setLayerFraming(room: Double? = nil, person: Double? = nil) {
+        guard !readOnly, !engineCamera.isEmpty, let engine else { return }
+        let framing = LayerFraming(room: room ?? layerFraming.room, person: person ?? layerFraming.person)
+        guard framing != layerFraming else { return }
+        layerFraming = framing
+        engine.queue.async { engine.stage?.layerFraming = framing }
     }
 
     /// The owner drags the picture to place it: right and down as shares of the window. ended: the choice is saved for this camera.

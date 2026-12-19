@@ -318,6 +318,7 @@ private struct PreviewPicker: View {
     let compact: Bool
     @State private var renaming = UIShot.reviewRename
     @FocusState private var editFocused: Bool
+    @State private var suggestionRevision = UUID()
     @State private var suggesting = false
 
     private var canSubmitEdit: Bool {
@@ -334,39 +335,39 @@ private struct PreviewPicker: View {
         }
     }
 
-    private func suggestName() {
-        let selected = preview.selectedPreview
-        let currentName = model.draft.displayName
+    private func suggestName(automatically: Bool) async {
         let description = model.draft.prompt
+        let selected = preview.selectedPreview
+        let fallback = RoomTitle.suggestion(prompt: description, variant: selected?.variantId)
+        let previous = model.draft.displayName
+        if automatically {
+            guard !description.isEmpty, !fallback.isSpecific, !model.draft.hasManualRoomName,
+                  previous.isEmpty || previous == fallback.title else { return }
+        }
+        let revision = UUID()
+        suggestionRevision = revision
         suggesting = true
-        Task {
-            defer { suggesting = false }
-            let system = SystemLanguageModel.default
-            var name = localName(for: selected)
-            if case .available = system.availability,
-               let response = try? await LanguageModelSession().respond(to: """
-                    Suggest a short room name in \(L10n.t("maker.name.language")). Return just the name on one line, without quotes.
-                    Room description: \(description)
-                    Preview style: \(selected?.title ?? "")
-                    """),
-               let line = response.content.split(whereSeparator: \.isNewline).first {
-                let title = line.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\"“”")))
-                if !title.isEmpty && title.utf16.count <= 80 { name = title }
-            }
-            guard model.remotePreview?.sessionId == preview.sessionId,
-                  model.remotePreview?.selectedPreviewId == selected?.previewId,
-                  model.remoteBuildStarted == nil,
-                  model.draft.displayName == currentName else { return }
-            model.draft.displayName = name
+        defer { if suggestionRevision == revision { suggesting = false } }
+        var title = fallback.title
+        let system = SystemLanguageModel.default
+        if case .available = system.availability,
+           let response = try? await LanguageModelSession().respond(to: """
+                Write a short descriptive room title in \(L10n.t("maker.name.language", language: fallback.language)).
+                Name the main visual feature and design style. Ignore requested people and excluded features.
+                Return only the title in one line without quotes. Local title: \(fallback.title)
+                Room description: \(description)
+                Preview style: \(selected?.title ?? "")
+                """),
+           let line = response.content.split(whereSeparator: \.isNewline).first {
+            let candidate = line.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\"“”")))
+            if !fallback.isSpecific, !candidate.isEmpty, candidate.utf16.count <= 80 { title = candidate }
         }
-    }
-
-    private func localName(for item: RemoteRoomPreviewItem?) -> String {
-        if let variant = item?.variantId, ["best_day", "makeover", "study"].contains(variant) {
-            return L10n.t("maker.name.variant.\(variant)")
-        }
-        let words = model.draft.prompt.split(whereSeparator: \.isWhitespace).prefix(5).joined(separator: " ")
-        return words.isEmpty || words.utf16.count > 80 ? L10n.t("maker.name.default") : words
+        guard !Task.isCancelled, suggestionRevision == revision,
+              model.remotePreview?.sessionId == preview.sessionId,
+              model.remotePreview?.selectedPreviewId == selected?.previewId,
+              model.remoteBuildStarted == nil,
+              model.draft.prompt == description, model.draft.displayName == previous else { return }
+        model.draft.displayName = title
     }
 
     var body: some View {
@@ -482,18 +483,34 @@ private struct PreviewPicker: View {
                             }
                             if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
                             if !model.remoteBuildFailed {
-                                DisclosureGroup(L10n.t("maker.name.disclosure"), isExpanded: $renaming) {
+                                DisclosureGroup(isExpanded: $renaming) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(L10n.t("maker.name.label")).font(.headline)
                                         HStack {
-                                            TextField(L10n.t("maker.name.optional"), text: $model.draft.displayName)
-                                                .accessibilityLabel(L10n.t("maker.name.label"))
-                                            if suggesting { ProgressView().controlSize(.small) }
-                                            Button(L10n.t("maker.name.suggest"), action: suggestName).disabled(suggesting)
+                                            TextField(L10n.t("maker.name.optional"), text: Binding(
+                                                get: { model.draft.displayName },
+                                                set: { newName in
+                                                    suggestionRevision = UUID()
+                                                    suggesting = false
+                                                    model.draft.hasManualRoomName = true
+                                                    model.draft.displayName = newName
+                                                }
+                                            ))
+                                            .accessibilityLabel(L10n.t("maker.name.label"))
+                                            Button(L10n.t("maker.name.suggest")) {
+                                                Task { await suggestName(automatically: false) }
+                                            }
+                                            .disabled(suggesting)
                                         }
                                         Text(L10n.t("maker.name.limit"))
                                             .foregroundStyle(model.draft.displayName.utf16.count > 80 ? Color.red : .secondary)
                                     }.padding(.top, 4)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(L10n.t("maker.name.label")).foregroundStyle(.secondary)
+                                        Text(model.draft.displayName.isEmpty ? model.suggestedRemoteRoomName : model.draft.displayName)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                         }
@@ -501,6 +518,7 @@ private struct PreviewPicker: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .task(id: preview.sessionId) { await suggestName(automatically: true) }
                 .task {
                     if UIShot.reviewActions {
                         await Task.yield()

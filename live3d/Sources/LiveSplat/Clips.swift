@@ -86,6 +86,7 @@ func clipState(_ e: Engine) -> [String: Any] {
                         "mirrored": c.mirrored, "lid": jn(c.lid), "moves": c.moves, "setTilt": jn(c.setTilt), "lights": c.w.map { jn($0) }] as [String: Any]
     if let st = e.stage {
         d["stage"] = ["mirror": st.mirror, "follow": jn(st.follow), "viewHalf": jn(st.viewHalf), "manualZoom": jn(st.zoom.target),
+                      "backgroundZoomAdjustment": st.layerFraming.room, "personSize": st.layerFraming.person,
                       "tilt": jn(st.tilt), "tilt0": jn(st.tilt0), "dist": jn(st.dist), "faceLum": jn(st.faceLum), "setGain": jn(st.setGain), "roomBrightnessEV": st.roomExposure.requestedEV, "appliedRoomBrightnessEV": st.roomExposure.appliedEV, "hour": jn(st.hour), "roll": jn(st.roll)] as [String: Any]
     }
     // the clock time: what the set's daylight was worked out from
@@ -104,7 +105,7 @@ func clipState(_ e: Engine) -> [String: Any] {
 final class ClipRecorder {
     static let maxSeconds = ProcessInfo.processInfo.environment["CLIP_MAX"].flatMap(Double.init) ?? 60      // CLIP_MAX: the test bench only
     /// One row for every frame the engine showed. The sensor columns are what the engine read for that frame; the rest says what the owner saw.
-    static let columns = ["t", "lid", "basePitch", "roll", "lux", "kelvin", "whiteR", "whiteG", "whiteB", "frame", "fps", "setTilt", "hour", "dist", "lamp", "setOn", "calibrating", "exposureSeconds", "iso", "fNumber", "focalMM", "subjectMetres", "focalPx720", "roomBrightnessEV","faceWidth","faceX","faceY","roomHalfAngle","faceLum","darkNotice","manualZoom"]
+    static let columns = ["t", "lid", "basePitch", "roll", "lux", "kelvin", "whiteR", "whiteG", "whiteB", "frame", "fps", "setTilt", "hour", "dist", "lamp", "setOn", "calibrating", "exposureSeconds", "iso", "fNumber", "focalMM", "subjectMetres", "focalPx720", "roomBrightnessEV","faceWidth","faceX","faceY","roomHalfAngle","faceLum","darkNotice","manualZoom","backgroundZoomAdjustment","personSize"]
     static let captureColumns = ["t","zoom","principalShiftX","principalShiftY","framingFocal","portrait","studioLight","backgroundReplacement"] + CameraExposure.columns
     let url: URL, isPrivate: Bool
     var keepFirst = false                         // test bench: the first frame is also kept as a picture, to measure what the codec changes
@@ -192,7 +193,8 @@ final class ClipRecorder {
         let on = e.useSensors, st = e.stage, wh = on ? e.sensors.white : nil
         rows.append([jn(t), jn(on && e.camOnLid ? clipLidSeen : nil), jn(on ? e.tiltSensor.basePitch : nil), jn(on ? e.tiltSensor.roll : nil), jn(on ? e.sensors.lux : nil), jn(on ? e.sensors.kelvin : nil),
                      jn(wh?[0]), jn(wh?[1]), jn(wh?[2]), e.frameCount, jn(e.fps), jn(st.map { Double($0.tilt) }), jn(st.map { Double($0.hour) }), jn(st.map { Double($0.dist) }),
-                     jn(Double(e.lampTarget)), e.matched ? 1 : 0, e.calibrating ? 1 : 0, jn(st?.capturePhoto.seconds), jn(st?.capturePhoto.iso), jn(st?.capturePhoto.aperture), jn(st?.capturePhoto.focalMM), jn(st?.capturePhoto.subjectMetres), jn(st?.measuredFX.map { $0 / pixelScale }), jn(st?.roomExposure.requestedEV),jn(e.calib.found ? e.calib.fw : nil),jn(e.calib.found ? e.calib.fx : nil),jn(e.calib.found ? e.calib.fy : nil),jn(st.map { $0.framing.halfAngle($0.viewHalf) }),jn(st?.faceLum),e.noticeHold.shown == "dark" ? 1 : 0,jn(st?.zoom.scale)])
+                     jn(Double(e.lampTarget)), e.matched ? 1 : 0, e.calibrating ? 1 : 0, jn(st?.capturePhoto.seconds), jn(st?.capturePhoto.iso), jn(st?.capturePhoto.aperture), jn(st?.capturePhoto.focalMM), jn(st?.capturePhoto.subjectMetres), jn(st?.measuredFX.map { $0 / pixelScale }), jn(st?.roomExposure.requestedEV),jn(e.calib.found ? e.calib.fw : nil),jn(e.calib.found ? e.calib.fx : nil),jn(e.calib.found ? e.calib.fy : nil),jn(st.map { $0.framing.halfAngle($0.viewHalf) }),jn(st?.faceLum),e.noticeHold.shown == "dark" ? 1 : 0,jn(st?.zoom.scale),
+                     jn(st?.layerFraming.room), jn(st?.layerFraming.person)])
     }
 
     /// Close the movie and write the .json next to it. Call after the engine no longer hands frames over. The answer comes on another queue.
@@ -641,6 +643,8 @@ func runClip() -> Never {
     } else if let recorded = recordedStage?["manualZoom"] as? Double {
         st.zoom = ManualZoom(recorded)
     }
+    st.layerFraming = LayerFraming(room: recordedStage?["backgroundZoomAdjustment"] as? Double ?? 1,
+                                  person: recordedStage?["personSize"] as? Double ?? 1)
     let overrideEV = opt["roomEV"].flatMap(Double.init)
     if opt["roomEV"] != nil && overrideEV?.isFinite != true {
         print("roomEV requires a finite number of stops"); exit(2)
@@ -768,9 +772,9 @@ func runClip() -> Never {
         guard let raw = m.raw else { return }
         let s = String(format: "%05.1fs", CMTimeGetSeconds(m.t))
         let material = (m.still || probe) && !st.useSplat ? materialPlate.map { plate in
-            let crop = st.zoom.scale
-            let shift = CGAffineTransform(translationX: st.shake.drawn.x * crop, y: st.shake.drawn.y * crop)
-            return st.view(plate, sensor: st.roomSensorTransform.concatenating(st.zoom.transform(width: W)))
+            let crop = st.roomCrop
+            let shift = CGAffineTransform(translationX: st.shake.drawn.x * crop.a, y: st.shake.drawn.y * crop.a)
+            return st.view(plate, sensor: st.roomSensorTransform.concatenating(crop))
                 .transformed(by: shift).cropped(to: ext)
         } : nil
         if let material {
@@ -826,6 +830,9 @@ func runClip() -> Never {
                 if m.clip == 0 { st.roomExposure.restoreEV(firstEV, applied: firstAppliedEV) }
                 if zoomOverride == nil, m.clip >= 0, let zoom = tl.v("manualZoom"), zoom != st.zoom.scale {
                     st.zoom = ManualZoom(zoom)
+                }
+                if m.clip >= 0, let room = tl.v("backgroundZoomAdjustment"), let person = tl.v("personSize") {
+                    st.layerFraming = LayerFraming(room: room, person: person)
                 }
                 if overrideEV == nil, m.clip >= 0, let ev=tl.v("roomBrightnessEV") {
                     st.roomExposure.requestEV(ev)
