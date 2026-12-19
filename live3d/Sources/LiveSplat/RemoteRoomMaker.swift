@@ -570,6 +570,16 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         try await cancel(jobURL(jobId).appending(path: "cancel"))
     }
 
+    func cancelPreviewSession(sessionId: String) async throws {
+        let body = try Self.encode(["sessionId": sessionId], limit: 4096)
+        let decoded: CancelResponseDTO = try await json(
+            endpoint("preview").appending(path: "cancel"), method: "POST", body: body
+        )
+        guard decoded.refunded == true || decoded.creditRefunded == true,
+              let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining else { throw invalidResponse }
+        recordRooms(remaining)
+    }
+
     private func cancel(_ url: URL) async throws -> (refunded: Bool, roomsRemaining: Int?) {
         let decoded: CancelResponseDTO = try await json(url, method: "POST")
         let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining
@@ -658,7 +668,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             try checkNotCancelled(localID: id)
             // Keep the acceptance response alive through cancellation so the server can release the hold.
             let job = try await Task<BuildResponseDTO, Error> {
-                try await json(endpoint("build"), method: "POST", body: body)
+                try await json(endpoint("build"), method: "POST", body: body, reportsOutcome: true)
             }.value
             guard !job.jobId.isEmpty else { throw invalidResponse }
             recordRooms(job.roomsRemaining ?? job.creditsRemaining)
@@ -695,7 +705,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
                     return CreatedRoomResult(directory: dir, chargesCredit: charged)
                 case "cancelled", "canceled": throw RoomMakerError.cancelled
                 case "failed", "error":
-                    throw Self.mapErrorCode(status.errorCode ?? status.error)
+                    throw RoomRequestFailure(reason: Self.mapErrorCode(status.errorCode ?? status.error),
+                                             refunded: status.refunded == true || status.creditRefunded == true,
+                                             buildNotRunning: true)
                 case "queued", "running":
                     do { try await Task.sleep(for: configuration.pollInterval) }
                     catch { throw RoomMakerError.cancelled }
@@ -876,7 +888,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     private func postPreview(_ payload: PreviewRequestPayload) async throws -> RemoteRoomPreviewSession {
         let route = payload.sessionId != nil ? "preview" : (payload.kind == "edit" ? "refine" : "generate")
         let decoded: PreviewResponseDTO = try await json(endpoint(route), method: "POST", body: Self.encode(payload),
-                                                         reserving: payload.sessionId == nil)
+                                                         reserving: payload.sessionId == nil, reportsOutcome: true)
         guard !decoded.sessionId.isEmpty, payload.sessionId == nil || decoded.sessionId == payload.sessionId else {
             throw invalidResponse
         }
@@ -1002,8 +1014,8 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     }
 
     private func json<T: Decodable>(_ url: URL, method: String = "GET", body: Data? = nil,
-                                    reserving: Bool = false) async throws -> T {
-        let data = try await send(url, method: method, body: body, reserving: reserving)
+                                    reserving: Bool = false, reportsOutcome: Bool = false) async throws -> T {
+        let data = try await send(url, method: method, body: body, reserving: reserving, reportsOutcome: reportsOutcome)
         guard let result = try? JSONDecoder().decode(T.self, from: data) else { throw invalidResponse }
         return result
     }
@@ -1011,7 +1023,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     /// Authorize each poll and download independently. A long build can outlive its first token.
     @discardableResult
     private func send(_ url: URL, method: String = "GET", body: Data? = nil,
-                      reserving: Bool = false, archive: URL? = nil) async throws -> Data {
+                      reserving: Bool = false, archive: URL? = nil, reportsOutcome: Bool = false) async throws -> Data {
         guard sameOrigin(url) else { throw invalidResponse }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -1052,7 +1064,12 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
                 continue
             }
             guard (200...299).contains(http.statusCode), archive == nil else {
-                throw mapHTTPFailure(http, data: data)
+                let reason = mapHTTPFailure(http, data: data)
+                let error = try? JSONDecoder().decode(APIErrorPayload.self, from: data)
+                if reportsOutcome, error?.refunded == true || error?.creditRefunded == true {
+                    throw RoomRequestFailure(reason: reason, refunded: true, buildNotRunning: true)
+                }
+                throw reason
             }
             return data
         }
@@ -1091,7 +1108,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         case "room_too_large", "storage_full": return .roomTooLarge
         case "empty_prompt": return .emptyPrompt
         case "invalid_payload", "photo_rejected": return .photoUnusable("")
-        case "preview_rejected": return .generationFailed("")
+        case "preview_rejected": return .previewRejected
         case "upgrade_required", "paid_plan_required", "no_rooms_remaining", "no_credits_remaining",
              "insufficient_credits", "no_credits", "payment_required":
             return .upgradeRequired

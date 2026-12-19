@@ -654,8 +654,10 @@ final class RemoteRoomMakerTests: XCTestCase {
         do {
             _ = try await maker.createRoom(prompt: "quiet study", progress: { _ in })
             XCTFail("Expected generationFailed")
-        } catch let error as RoomMakerError {
-            XCTAssertFalse(error.chargesCredit)
+        } catch let error as RoomRequestFailure {
+            XCTAssertFalse(error.reason.chargesCredit)
+            XCTAssertTrue(error.refunded)
+            XCTAssertTrue(error.buildNotRunning)
         }
         XCTAssertEqual(maker.lastKnownRoomsRemaining, 3, "Failed build refund must restore cached roomsRemaining")
     }
@@ -1129,6 +1131,10 @@ final class RemoteRoomMakerTests: XCTestCase {
         while ui.remotePreview == nil, ContinuousClock.now < previewDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
+        ui.remotePreviewEditPrompt = "an unapplied change"
+        ui.confirmRemotePreviewBuild()
+        XCTAssertFalse(MockRoomURLProtocol.requests.contains { $0.url.path == "/api/rooms/build" })
+        ui.remotePreviewEditPrompt = ""
         ui.confirmRemotePreviewBuild()
         let buildDeadline = ContinuousClock.now + .seconds(3)
         while !ui.remoteBuildFailed, ContinuousClock.now < buildDeadline {
@@ -1144,6 +1150,181 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertNil(ui.remotePreview)
         XCTAssertEqual(ui.draft.displayName, "Oak Light")
         XCTAssertEqual(ui.draft.prompt, "Warm studio")
+    }
+
+    @MainActor func testComposerInlineRetryUsesEditedDraftAndSameReferenceOnce() async throws {
+        let png = tinyPngBase64
+        MockRoomURLProtocol.reset { req in
+            guard req.url.path == "/api/rooms/generate" else { return .json(404, [:]) }
+            if req.jsonBody?["prompt"] as? String == "original draft" {
+                return .json(422, ["error": "preview_rejected", "refunded": true, "roomsRemaining": 3])
+            }
+            let previews = (1...3).map { ["previewId": "p\($0)", "imageBase64": png] }
+            return .json(200, ["sessionId": "s", "kind": "reference", "previews": previews, "roomsRemaining": 2])
+        }
+        let suite = "PreviewRetry.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ui = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: makeMaker(),
+                            ownedRoot: roomsDir, readCatalog: { [] })
+        ui.readOnly = true
+        ui.openComposer(.create)
+        ui.draft.prompt = "original draft"
+        ui.draft.photo = .file(sampleRoom.appending(path: "beauty.jpg"))
+        ui.draft.threePreviews = true
+        ui.submitComposerDraft()
+        let failureDeadline = ContinuousClock.now + .seconds(3)
+        while ui.creationNotice == nil, ContinuousClock.now < failureDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(ui.creationNotice?.title, L10n.t("maker.preview.rejected"))
+        XCTAssertEqual(ui.creationNotice?.detail, L10n.t("maker.reservationReturned"))
+        XCTAssertEqual(ui.composerSubmitLabel, L10n.t("maker.action.retry"))
+        ui.draft.prompt = "edited draft"
+        ui.submitComposerDraft()
+        ui.submitComposerDraft()
+        XCTAssertNil(ui.creationNotice)
+        let successDeadline = ContinuousClock.now + .seconds(3)
+        while ui.remotePreview == nil, ContinuousClock.now < successDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(ui.remotePreview?.previews.count, 3)
+        let attempts = MockRoomURLProtocol.requests.filter { $0.url.path == "/api/rooms/generate" }
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.map { $0.jsonBody?["prompt"] as? String }, ["original draft", "edited draft"])
+        XCTAssertEqual(attempts.map { $0.jsonBody?["previewCount"] as? Int }, [3, 3])
+        XCTAssertNotNil(attempts.first?.jsonBody?["photoBase64"] as? String)
+        XCTAssertEqual(attempts.first?.jsonBody?["photoBase64"] as? String, attempts.last?.jsonBody?["photoBase64"] as? String)
+        XCTAssertNil(CreationNotice.failure(RoomMakerError.previewRejected, remote: true)?.detail)
+    }
+
+    @MainActor func testCameraPreviewRetryReusesCapturedBytesWithoutCapturingAgain() async throws {
+        let bytes = try Data(contentsOf: sampleRoom.appending(path: "beauty.jpg"))
+        MockRoomURLProtocol.reset { req in
+            guard req.url.path == "/api/rooms/generate" else { return .json(404, [:]) }
+            return .json(422, ["error": "preview_rejected", "refunded": true, "roomsRemaining": 3])
+        }
+        let suite = "CameraPreviewRetry.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ui = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: makeMaker(),
+                            ownedRoot: roomsDir, readCatalog: { [] })
+        var captures = 0
+        ui.takeRoomPhoto = {
+            captures += 1
+            return bytes
+        }
+        ui.readOnly = true
+        ui.openComposer(.create)
+        ui.draft.prompt = "first draft"
+        ui.submitRoom(prompt: ui.draft.prompt, photo: .camera)
+        let captureDeadline = ContinuousClock.now + .seconds(7)
+        while ui.creationNotice == nil, ContinuousClock.now < captureDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(ui.composer, .create)
+        guard case .image(let attached) = ui.draft.photo else { return XCTFail("Capture was not attached to the draft") }
+        XCTAssertEqual(attached, bytes)
+        ui.draft.prompt = "edited draft"
+        ui.submitComposerDraft()
+        let failureDeadline = ContinuousClock.now + .seconds(3)
+        while ui.creationNotice == nil, ContinuousClock.now < failureDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let attempts = MockRoomURLProtocol.requests.filter { $0.url.path == "/api/rooms/generate" }
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.map { $0.jsonBody?["prompt"] as? String }, ["first draft", "edited draft"])
+        XCTAssertEqual(attempts.first?.jsonBody?["photoBase64"] as? String, attempts.last?.jsonBody?["photoBase64"] as? String)
+        XCTAssertEqual(captures, 1)
+    }
+
+    @MainActor func testReviewCancelAndEscapeWaitForReleaseAndPreserveDraftAfterFailure() async throws {
+        let png = tinyPngBase64
+        MockRoomURLProtocol.reset { req in
+            switch req.url.path {
+            case "/api/rooms/generate": return .json(200, ["sessionId": "s", "previewId": "picked",
+                                                          "previewImageBase64": png, "roomsRemaining": 2])
+            case "/api/rooms/preview/cancel":
+                XCTAssertEqual(req.method, "POST")
+                XCTAssertEqual(req.jsonBody?["sessionId"] as? String, "s")
+                let attempted = MockRoomURLProtocol.requests.filter { $0.url.path == "/api/rooms/preview/cancel" }.count
+                if attempted == 1 { return .json(502, ["error": "network_error"]) }
+                return .json(200, ["refunded": true, "roomsRemaining": 3])
+            default: return .json(404, [:])
+            }
+        }
+        let suite = "ReviewCancel.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ui = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: makeMaker(),
+                            ownedRoot: roomsDir, readCatalog: { [] })
+        ui.readOnly = true
+        ui.openComposer(.create)
+        ui.draft.prompt = "Quiet studio"
+        ui.draft.displayName = "Oak Light"
+        ui.submitComposerDraft()
+        let previewDeadline = ContinuousClock.now + .seconds(3)
+        while ui.remotePreview == nil, ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        ui.remotePreviewEditPrompt = "more daylight"
+        ui.cancelRemotePreviewReview()
+        XCTAssertTrue(ui.escapeKey())
+        XCTAssertTrue(ui.remotePreviewBusy)
+        XCTAssertNotNil(ui.remotePreview)
+        let failureDeadline = ContinuousClock.now + .seconds(3)
+        while ui.remotePreviewBusy, ContinuousClock.now < failureDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(ui.creationNotice?.title, L10n.t("maker.preview.cancelFailed"))
+        XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "picked")
+        XCTAssertEqual(ui.remotePreviewEditPrompt, "more daylight")
+        XCTAssertEqual(ui.draft.displayName, "Oak Light")
+        XCTAssertEqual(ui.remoteRoomsRemaining, 2)
+        XCTAssertTrue(ui.escapeKey())
+        let releaseDeadline = ContinuousClock.now + .seconds(3)
+        while ui.remotePreview != nil, ContinuousClock.now < releaseDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(ui.remotePreview)
+        XCTAssertEqual(ui.remoteRoomsRemaining, 3)
+        XCTAssertEqual(MockRoomURLProtocol.requests.filter { $0.url.path == "/api/rooms/preview/cancel" }.count, 2)
+    }
+
+    @MainActor func testUnconfirmedBuildNeverPostsAgainFromReview() async throws {
+        let png = tinyPngBase64
+        MockRoomURLProtocol.reset { req in
+            switch req.url.path {
+            case "/api/rooms/generate": return .json(200, ["sessionId": "s", "previewId": "picked", "previewImageBase64": png])
+            case "/api/rooms/build": return .json(502, ["error": "network_error"])
+            default: return .json(404, [:])
+            }
+        }
+        let suite = "BuildRecovery.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ui = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: makeMaker(),
+                            ownedRoot: roomsDir, readCatalog: { [] })
+        ui.readOnly = true
+        ui.openComposer(.create)
+        ui.draft.prompt = "Quiet studio"
+        ui.submitComposerDraft()
+        let previewDeadline = ContinuousClock.now + .seconds(3)
+        while ui.remotePreview == nil, ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        ui.confirmRemotePreviewBuild()
+        let failureDeadline = ContinuousClock.now + .seconds(3)
+        while !ui.remoteBuildFailed, ContinuousClock.now < failureDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(ui.remoteBuildUnconfirmed)
+        XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "picked")
+        XCTAssertEqual(ui.creationNotice?.title, L10n.t("maker.build.unconfirmed"))
+        ui.confirmRemotePreviewBuild()
+        ui.restartRemoteRoomDraft()
+        XCTAssertNil(ui.composer)
+        XCTAssertEqual(MockRoomURLProtocol.requests.filter { $0.url.path == "/api/rooms/build" }.count, 1)
     }
 
     func testWordsRequestRejectsPartialBatchAndAcceptsThree() async throws {
@@ -1204,7 +1385,13 @@ final class RemoteRoomMakerTests: XCTestCase {
         while ui.remotePreview == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(ui.remotePreview?.previews.compactMap(\.variantId), variants)
         ui.remotePreview?.selectedPreviewId = "id-makeover"
-        await ui.editRemotePreview(instruction: "More daylight")
+        XCTAssertEqual(ui.remotePreview?.previewsRemaining, 2)
+        XCTAssertEqual(ui.remoteReviewSubmitLabel, L10n.t("maker.confirm.build"))
+        ui.remotePreviewEditPrompt = "More daylight"
+        XCTAssertEqual(ui.remoteReviewSubmitLabel, L10n.t("maker.preview.edit.apply"))
+        await ui.submitRemoteReview()
+        XCTAssertEqual(ui.remoteReviewSubmitLabel, L10n.t("maker.confirm.build"))
+        XCTAssertEqual(ui.remotePreview?.previewsRemaining, 1)
         XCTAssertEqual(ui.remotePreview?.previews.map(\.previewId), ["id-best_day", "id-makeover", "id-study", "edited"])
         XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "edited")
         XCTAssertEqual(ui.remotePreview?.canReroll, true)
@@ -1299,7 +1486,8 @@ final class RemoteRoomMakerTests: XCTestCase {
                 _ = try await maker.createPreview(photoURL: photo, hint: "casa de campo de lujo estilo colonial con este fondo")
                 XCTFail("Expected the server to reject the request")
             } catch {
-                XCTAssertEqual(error as? RoomMakerError, expected)
+                XCTAssertEqual((error as? RoomRequestFailure)?.reason, expected)
+                XCTAssertEqual((error as? RoomRequestFailure)?.refunded, true)
                 XCTAssertEqual(maker.lastKnownRoomsRemaining, 3)
             }
         }

@@ -61,7 +61,10 @@ struct RoomSheet: View {
             if model.showBuyRooms {
                 PackPicker()
             } else if let preview = model.remotePreview {
-                PreviewPicker(preview: preview)
+                ScrollView {
+                    PreviewPicker(preview: preview)
+                }
+                .frame(maxHeight: min(820, max(240, (NSScreen.main?.visibleFrame.height ?? 800) - 150)))
             } else if let mode = model.composer {
                 if model.maker is RemoteRoomMaker && !UIShot.active && !AppAccount.shared.mayUseCallCamera {
                     let signedIn = AppAccount.shared.isSignedIn
@@ -184,9 +187,7 @@ private struct RoomComposer: View {
                 if model.displayedRoomsRemaining == 0 {
                     Button(L10n.t("ui.buyMore")) { model.openBuyRooms() }
                 } else {
-                    Button(L10n.t(model.maker is RemoteRoomMaker ? "ui.preview" : "maker.make")) {
-                        model.submitRoom(prompt: model.draft.prompt, photo: model.draft.photo)
-                    }
+                    Button(model.composerSubmitLabel) { model.submitComposerDraft() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(busy || invalid || (model.draft.photo == nil && model.draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
@@ -221,7 +222,7 @@ private struct RoomComposer: View {
 private struct PreviewPicker: View {
     @Environment(AppUIModel.self) private var model
     let preview: AppUIModel.RemotePreviewUIState
-    @State private var refining = false
+    @State private var renaming = false
     @FocusState private var editFocused: Bool
     @State private var suggesting = false
 
@@ -233,9 +234,8 @@ private struct PreviewPicker: View {
     private func submitEdit() {
         guard canSubmitEdit else { return }
         Task {
-            await model.editRemotePreview(instruction: model.remotePreviewEditPrompt)
-            if model.creationNotice == nil { refining = false }
-            else { editFocused = true }
+            await model.submitRemoteReview()
+            if model.creationNotice != nil { editFocused = true }
         }
     }
 
@@ -280,7 +280,8 @@ private struct PreviewPicker: View {
             HStack {
                 Text(L10n.t("maker.preview.title")).font(.title2.bold())
                 Spacer()
-                Text(L10n.f("maker.preview.tries", preview.previewsUsed, preview.maxPreviews)).foregroundStyle(.secondary)
+                Text(L10n.f(preview.previewsRemaining == 1 ? "maker.preview.remaining.one" : "maker.preview.remaining",
+                            preview.previewsRemaining)).foregroundStyle(.secondary)
             }
             if preview.referenceUsesPalette {
                 Text(L10n.t("maker.reference.palette")).foregroundStyle(.secondary)
@@ -336,57 +337,83 @@ private struct PreviewPicker: View {
                     else if preview.canEdit {
                         if preview.canReroll {
                             Button(L10n.t("maker.preview.tryAgain")) { Task { await model.rerollRemotePreview() } }
-                        }
-                        Button(L10n.t("maker.preview.edit")) {
-                            refining.toggle()
-                            editFocused = refining
+                                .disabled(model.hasPendingRemotePreviewEdit)
                         }
                     }
                 }
-                if refining && preview.canEdit {
-                    HStack {
-                        TextEditor(text: $model.remotePreviewEditPrompt)
-                            .overlay(alignment: .topLeading) {
-                                if model.remotePreviewEditPrompt.isEmpty {
-                                    Text(L10n.t("maker.preview.editPlaceholder"))
-                                        .foregroundStyle(.secondary).padding(.leading, 5)
-                                        .allowsHitTesting(false).accessibilityHidden(true)
+                if preview.canEdit && !model.remoteBuildFailed {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.t("maker.preview.edit.label")).font(.headline)
+                        HStack {
+                            TextEditor(text: $model.remotePreviewEditPrompt)
+                                .overlay(alignment: .topLeading) {
+                                    if model.remotePreviewEditPrompt.isEmpty {
+                                        Text(L10n.t("maker.preview.editPlaceholder"))
+                                            .foregroundStyle(.secondary).padding(.leading, 5)
+                                            .allowsHitTesting(false).accessibilityHidden(true)
+                                    }
                                 }
+                                .font(.body)
+                                .frame(height: 64)
+                                .accessibilityLabel(L10n.t("maker.preview.edit.label"))
+                                .focused($editFocused)
+                                .onKeyPress(keys: [.return], phases: .down) { press in
+                                    guard press.modifiers.isEmpty else { return .ignored }
+                                    submitEdit()
+                                    return .handled
+                                }
+                            if model.hasPendingRemotePreviewEdit {
+                                Button(L10n.t("maker.preview.edit.clear")) {
+                                    model.remotePreviewEditPrompt = ""
+                                    model.creationNotice = nil
+                                }.buttonStyle(.plain)
                             }
-                            .font(.body)
-                            .frame(height: 64)
-                            .accessibilityLabel(L10n.t("maker.preview.editPlaceholder"))
-                            .focused($editFocused)
-                            .onKeyPress(keys: [.return], phases: .down) { press in
-                                guard press.modifiers.isEmpty else { return .ignored }
-                                submitEdit()
-                                return .handled
-                            }
-                        Button(L10n.t("ui.preview"), action: submitEdit).disabled(!canSubmitEdit)
+                        }
                     }
                 }
                 if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
-                HStack {
-                    TextField(L10n.t("maker.name.optional"), text: $model.draft.displayName)
-                    if suggesting { ProgressView().controlSize(.small) }
-                    Button(L10n.t("maker.name.suggest"), action: suggestName).disabled(suggesting)
-                }
-                if model.draft.displayName.utf16.count > 80 {
-                    Text(L10n.f("maker.long", 80)).foregroundStyle(.secondary)
+                if !model.remoteBuildFailed {
+                    DisclosureGroup(L10n.t("maker.name.disclosure"), isExpanded: $renaming) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.t("maker.name.label")).font(.headline)
+                            HStack {
+                                TextField(L10n.t("maker.name.optional"), text: $model.draft.displayName)
+                                    .accessibilityLabel(L10n.t("maker.name.label"))
+                                if suggesting { ProgressView().controlSize(.small) }
+                                Button(L10n.t("maker.name.suggest"), action: suggestName).disabled(suggesting)
+                            }
+                            Text(L10n.t("maker.name.limit"))
+                                .foregroundStyle(model.draft.displayName.utf16.count > 80 ? Color.red : .secondary)
+                        }.padding(.top, 4)
+                    }
                 }
                 Divider()
                 HStack {
-                    Text(L10n.t("ui.reserved")).fontWeight(.medium)
-                    Spacer()
-                    if model.remoteBuildFailed {
-                        Button(L10n.t("maker.build.startOver")) { model.restartRemoteRoomDraft() }
+                    if !model.remoteBuildFailed {
+                        Text(L10n.t("maker.preview.reservation")).foregroundStyle(.secondary)
                     }
-                    Button(L10n.t("maker.cancel")) { model.dismissRemotePreview() }.keyboardShortcut(.cancelAction)
-                    Button(L10n.t("maker.confirm.build")) { model.confirmRemotePreviewBuild() }
-                        .buttonStyle(.borderedProminent).disabled(preview.selectedPreview == nil || model.draft.displayName.utf16.count > 80)
+                    Spacer()
+                    Button(L10n.t("maker.cancel")) { model.cancelRemotePreviewReview() }.keyboardShortcut(.cancelAction)
+                    if model.remoteBuildUnconfirmed {
+                        Button(L10n.t("maker.build.check")) { Task { await model.refreshRemoteRooms() } }
+                            .buttonStyle(.borderedProminent)
+                    } else if model.remoteBuildFailed {
+                        Button(L10n.t("maker.build.startOver")) { model.restartRemoteRoomDraft() }
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(model.remoteReviewSubmitLabel) {
+                            if model.hasPendingRemotePreviewEdit { submitEdit() }
+                            else { Task { await model.submitRemoteReview() } }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.hasPendingRemotePreviewEdit ? !canSubmitEdit
+                                  : preview.selectedPreview == nil || model.draft.displayName.utf16.count > 80)
+                    }
                 }
             }
-        }.disabled(model.remotePreviewBusy)
+        }
+        .disabled(model.remotePreviewBusy)
+        .onAppear { editFocused = preview.canEdit && model.remoteBuildStarted == nil && !model.remoteBuildFailed }
     }
 }
 

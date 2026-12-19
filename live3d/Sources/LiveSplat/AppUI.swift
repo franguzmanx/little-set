@@ -177,7 +177,8 @@ extension Engine: RoomSwitching {}
         var selectedPreview: RemoteRoomPreviewItem? {
             previews.first(where: { $0.previewId == selectedPreviewId }) ?? previews.last
         }
-        var canEdit: Bool { previewsUsed < maxPreviews }
+        var previewsRemaining: Int { max(0, maxPreviews - previewsUsed) }
+        var canEdit: Bool { previewsRemaining > 0 }
         var canReroll: Bool { canEdit }
 
         mutating func append(_ session: RemoteRoomPreviewSession) {
@@ -208,6 +209,18 @@ extension Engine: RoomSwitching {}
     var remotePreviewBusy = false
     var remoteBuildStarted: Date?
     var remoteBuildFailed = false
+    var remoteBuildUnconfirmed = false
+    var hasPendingRemotePreviewEdit: Bool {
+        !remotePreviewEditPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var composerSubmitLabel: String {
+        if creationNotice?.actions.contains(.retry) == true { return L10n.t("maker.action.retry") }
+        return L10n.t(maker is RemoteRoomMaker ? "ui.preview" : "maker.make")
+    }
+
+    @MainActor func submitComposerDraft() {
+        submitRoom(prompt: draft.prompt, photo: draft.photo)
+    }
     @ObservationIgnored private var readyNoticeTask: Task<Void, Never>?
     var remotePreviewEditPrompt = ""
     var showBuyRooms = false
@@ -391,7 +404,7 @@ extension Engine: RoomSwitching {}
         if remotePreviewBusy || (remoteBuildStarted != nil && credits.pending != nil) { return true }
         if showBuyRooms { dismissBuyRooms(); return true }
         if case .ready = creationStatus, remoteBuildStarted != nil { dismissReadyNotice(); return true }
-        if remotePreview != nil { dismissRemotePreview(); return true }
+        if remotePreview != nil { cancelRemotePreviewReview(); return true }
         if composer != nil { dismissComposer(); return true }
         if creationNotice != nil { creationNotice = nil; return true }
         return ui.escape()
@@ -456,10 +469,13 @@ extension Engine: RoomSwitching {}
             guard !readOnly else { return }
             NSWorkspace.shared.open(URL(fileURLWithPath: outDir).appendingPathComponent("live.log"))
         case .retry:
-            guard let last = lastRequest else { creationNotice = nil; return }
-            openComposer(last.mode, keepDraft: true)
-            draft.prompt = last.prompt
-            submitRoom(prompt: last.prompt, photo: last.photo)
+            if composer != nil {
+                submitComposerDraft()
+            } else if let last = lastRequest, remotePreview == nil {
+                openComposer(last.mode, keepDraft: true)
+                if maker is RemoteRoomMaker { submitComposerDraft() }
+                else { submitRoom(prompt: last.prompt, photo: last.photo) }
+            }
         case .editDescription:
             openComposer(lastRequest?.mode ?? .create, keepDraft: true)
             if let last = lastRequest { draft.prompt = last.prompt }
@@ -508,8 +524,13 @@ extension Engine: RoomSwitching {}
         do { job = try credits.reserve(capture: photo?.needsTemporaryFile == true, remote: maker is RemoteRoomMaker) }
         catch { reportCreationError(error); return }
         if !(maker is RemoteRoomMaker) { composer = nil }
-        if case .camera = photo { composer = nil; creationStatus = .countdown(3) }
-        else { creationStatus = .working(editing: mode.editing, stage: nil, fraction: nil) }
+        if case .camera = photo {
+            if maker is RemoteRoomMaker { draft.photo = nil }
+            composer = nil
+            creationStatus = .countdown(3)
+        } else {
+            creationStatus = .working(editing: mode.editing, stage: nil, fraction: nil)
+        }
         creationTask = Task { @MainActor in
             guard !Task.isCancelled, credits.pending?.id == job.id else { return }
             do {
@@ -536,6 +557,9 @@ extension Engine: RoomSwitching {}
                     }
                     try await RoomPhotoInput.save(bytes, to: captured)
                     try Task.checkCancellation()
+                    if case .camera = photo, maker is RemoteRoomMaker {
+                        draft.photo = .image(bytes)
+                    }
                     input = captured
                     creationStatus = .working(editing: false, stage: nil, fraction: nil)
                 case nil: break
@@ -625,6 +649,7 @@ extension Engine: RoomSwitching {}
                 syncRemoteRoomsRemaining()
                 closeVariants()
                 creationStatus = .idle
+                if case .camera = photo, maker is RemoteRoomMaker { composer = mode }
                 reportCreationError(error)
             }
             creationTask = nil
@@ -680,6 +705,7 @@ extension Engine: RoomSwitching {}
         creationStatus = .idle
         remoteBuildStarted = nil
         remoteBuildFailed = false
+        remoteBuildUnconfirmed = false
         remotePreview = nil
         remotePreviewEditPrompt = ""
         closeVariants()
@@ -730,7 +756,7 @@ extension Engine: RoomSwitching {}
     }
 
     @MainActor func rerollRemotePreview(prompt: String? = nil) async {
-        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview, active.canEdit, !remotePreviewBusy, remoteBuildStarted == nil else { return }
+        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview, active.canEdit, !remoteBuildFailed, !remotePreviewBusy, remoteBuildStarted == nil else { return }
         creationNotice = nil
         remotePreviewBusy = true
         defer { remotePreviewBusy = false }
@@ -748,7 +774,7 @@ extension Engine: RoomSwitching {}
     }
 
     @MainActor func editRemotePreview(instruction: String) async {
-        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview, active.canEdit, !remotePreviewBusy, remoteBuildStarted == nil else { return }
+        guard let remote = maker as? RemoteRoomMaker, let active = remotePreview, active.canEdit, !remoteBuildFailed, !remotePreviewBusy, remoteBuildStarted == nil else { return }
         creationNotice = nil
         remotePreviewBusy = true
         defer { remotePreviewBusy = false }
@@ -769,8 +795,20 @@ extension Engine: RoomSwitching {}
         }
     }
 
+    var remoteReviewSubmitLabel: String {
+        L10n.t(hasPendingRemotePreviewEdit ? "maker.preview.edit.apply" : "maker.confirm.build")
+    }
+
+    @MainActor func submitRemoteReview() async {
+        if hasPendingRemotePreviewEdit {
+            await editRemotePreview(instruction: remotePreviewEditPrompt)
+        } else {
+            confirmRemotePreviewBuild()
+        }
+    }
+
     @MainActor func confirmRemotePreviewBuild() {
-        guard !remotePreviewBusy, let remote = maker as? RemoteRoomMaker, let active = remotePreview, active.selectedPreview != nil, remoteBuildStarted == nil, credits.pending == nil else { return }
+        guard !remotePreviewBusy, let remote = maker as? RemoteRoomMaker, let active = remotePreview, active.selectedPreview != nil, !remoteBuildFailed, !hasPendingRemotePreviewEdit, remoteBuildStarted == nil, credits.pending == nil else { return }
         let job: PendingRoomCreation
         do { job = try credits.reserve(remote: true) }
         catch { reportCreationError(error); return }
@@ -785,6 +823,7 @@ extension Engine: RoomSwitching {}
             return
         }
         remoteBuildFailed = false
+        remoteBuildUnconfirmed = false
         remoteBuildStarted = .now
         creationStatus = .working(editing: editing, stage: .checking, fraction: 0.05)
         creationTask = Task { @MainActor in
@@ -813,11 +852,41 @@ extension Engine: RoomSwitching {}
                 syncRemoteRoomsRemaining()
                 remoteBuildStarted = nil
                 remoteBuildFailed = true
+                let outcome = error as? RoomRequestFailure
+                remoteBuildUnconfirmed = outcome?.buildNotRunning != true
                 creationStatus = .idle
-                if error as? RoomMakerError == .jobExpired { reloadRooms() }
-                reportCreationError(error)
+                if remoteBuildUnconfirmed {
+                    creationNotice = CreationNotice(cause: .connection, title: L10n.t("maker.build.unconfirmed"),
+                                                    detail: L10n.t("maker.checkBalance"), actions: [])
+                } else {
+                    reportCreationError(error, building: true)
+                }
             }
             creationTask = nil
+        }
+    }
+
+    func cancelRemotePreviewReview() {
+        guard !remotePreviewBusy, remoteBuildStarted == nil, let active = remotePreview,
+              let remote = maker as? RemoteRoomMaker else { return }
+        if remoteBuildFailed {
+            dismissRemotePreview()
+            return
+        }
+        remotePreviewBusy = true
+        creationNotice = nil
+        Task { @MainActor in
+            do {
+                try await remote.cancelPreviewSession(sessionId: active.sessionId)
+                guard remotePreview?.sessionId == active.sessionId else { return }
+                remotePreviewBusy = false
+                syncRemoteRoomsRemaining()
+                dismissRemotePreview()
+            } catch {
+                guard remotePreview?.sessionId == active.sessionId else { return }
+                remotePreviewBusy = false
+                creationNotice = CreationNotice(text: L10n.t("maker.preview.cancelFailed"))
+            }
         }
     }
 
@@ -825,6 +894,7 @@ extension Engine: RoomSwitching {}
         guard !remotePreviewBusy, remoteBuildStarted == nil || credits.pending == nil else { return }
         remoteBuildStarted = nil
         remoteBuildFailed = false
+        remoteBuildUnconfirmed = false
         remotePreview = nil
         remotePreviewEditPrompt = ""
         creationNotice = nil
@@ -953,7 +1023,7 @@ extension Engine: RoomSwitching {}
     }
 
     func restartRemoteRoomDraft() {
-        guard remoteBuildFailed, let mode = lastRequest?.mode else { return }
+        guard remoteBuildFailed, !remoteBuildUnconfirmed, let mode = lastRequest?.mode else { return }
         dismissRemotePreview()
         openComposer(mode)
     }
@@ -965,15 +1035,14 @@ extension Engine: RoomSwitching {}
         selectRoom(id)
     }
 
-    private func reportCreationError(_ error: Error) {
-        guard let notice = CreationNotice.failure(error) else { return }
+    private func reportCreationError(_ error: Error, building: Bool = false) {
+        let isRemote = maker is RemoteRoomMaker
+        guard let notice = CreationNotice.failure(error, remote: isRemote) else { return }
         RoomMakerLog.write("room maker: notice \(notice.cause.rawValue)")
-        if maker is RemoteRoomMaker, notice.cause == .connection || notice.cause == .generator {
-            creationNotice = CreationNotice(cause: notice.cause, title: notice.title,
-                                            detail: L10n.t("maker.checkBalance"), actions: [.dismiss])
-        } else {
-            creationNotice = notice
-        }
+        creationNotice = building
+            ? CreationNotice(cause: notice.cause, title: L10n.t("maker.build.failed"),
+                             detail: notice.detail, actions: notice.actions.filter { $0 != .retry })
+            : notice
         if let reason = error as? RoomMakerError {
             switch reason {
             case .rateLimited, .retryAfter, .signInRequired, .upgradeRequired, .serviceUnavailable: return

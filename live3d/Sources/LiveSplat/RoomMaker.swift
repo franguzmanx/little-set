@@ -42,7 +42,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
     case upgradeRequired, signInRequired, rateLimited
     case previewLimitReached(used: Int, max: Int)
     case payloadTooLarge, roomTooLarge, accessDenied, expiredTicket, notFound, conflict, expired, jobExpired
-    case retryAfter(Int), serviceUnavailable, incompleteVariants
+    case retryAfter(Int), serviceUnavailable, incompleteVariants, previewRejected
 
     var chargesCredit: Bool { false }
     var errorDescription: String? {
@@ -57,6 +57,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .noCreditsRemaining: return L10n.t("maker.exhausted")
         case .comingSoon: return L10n.t("maker.soon")
         case .incompleteVariants: return L10n.t("maker.preview.incomplete")
+        case .previewRejected: return L10n.t("maker.preview.rejected")
         case .photoUnusable: return L10n.t("maker.photoBad")
         case .referencePrivacy: return L10n.t("maker.reference.privacy")
         case .upgradeRequired: return L10n.t("maker.upgrade")
@@ -745,6 +746,12 @@ final class RoomCameraPhoto: @unchecked Sendable {
     }
 }
 
+struct RoomRequestFailure: Error {
+    let reason: RoomMakerError
+    let refunded: Bool
+    var buildNotRunning = false
+}
+
 // MARK: Notices
 
 /// What the window says after room making stops, or after a rename or delete fails: a short title, one line that says what to do,
@@ -768,22 +775,36 @@ struct CreationNotice: Equatable {
     }
 
     /// nil for a cancel: the owner asked for it, so there is nothing to report.
-    static func failure(_ error: Error) -> CreationNotice? {
-        let reason = error as? RoomMakerError ?? .generationFailed("")
-        let charged = L10n.t("maker.refund")
+    static func failure(_ error: Error, remote: Bool = false) -> CreationNotice? {
+        let outcome = error as? RoomRequestFailure
+        let reason = outcome?.reason ?? (error as? RoomMakerError) ?? .generationFailed("")
+        let reservation = remote
+            ? (outcome?.refunded == true ? L10n.t("maker.reservationReturned") : nil)
+            : L10n.t("maker.refund")
+        func details(_ instruction: String?) -> String? {
+            let lines = [instruction, reservation].compactMap { $0 }
+            return lines.isEmpty ? nil : lines.joined(separator: " ")
+        }
         func make(_ cause: Cause, _ key: String, _ detail: String, _ actions: [Action]) -> CreationNotice {
-            CreationNotice(cause: cause, title: L10n.t("maker.fail.\(key)"), detail: detail + " " + charged, actions: actions + [.dismiss])
+            CreationNotice(cause: cause, title: L10n.t("maker.fail.\(key)"), detail: details(detail), actions: actions + [.dismiss])
         }
         switch reason {
         case .cancelled: return nil
-        case .incompleteVariants: return CreationNotice(text: reason.localizedDescription)
+        case .incompleteVariants, .previewRejected:
+            return CreationNotice(cause: .generator, title: reason.localizedDescription,
+                                  detail: details(nil), actions: [.retry, .dismiss])
         case .serviceUnavailable:
             return CreationNotice(cause: .connection, title: reason.localizedDescription,
-                                  detail: L10n.t("maker.checkBalance"), actions: [.dismiss])
+                                  detail: details(nil), actions: remote ? [.retry, .dismiss] : [.dismiss])
         case .retryAfter, .payloadTooLarge, .roomTooLarge, .accessDenied, .expiredTicket, .notFound,
              .conflict, .expired, .jobExpired:
             return CreationNotice(text: reason.localizedDescription)
-        case .networkUnavailable: return make(.connection, "connection", L10n.t("maker.network"), [.retry])
+        case .networkUnavailable:
+            if remote {
+                return CreationNotice(cause: .connection, title: L10n.t("maker.fail.connection"),
+                                      detail: details(L10n.t("maker.connection.try")), actions: [.retry, .dismiss])
+            }
+            return make(.connection, "connection", L10n.t("maker.network"), [.retry])
         case .personInPhoto: return make(.person, "person", L10n.t("maker.person"), [.choosePhoto])
         case .photoUnusable: return make(.photo, "photo", L10n.t("maker.photoBad"), [.choosePhoto])
         case .referencePrivacy: return make(.photo, "photo", L10n.t("maker.reference.privacy"), [.choosePhoto])
