@@ -137,7 +137,7 @@ extension AppUIModel {
         }
     }
 
-    var canCreate: Bool { credits.pending == nil && remotePreview == nil && !remotePreviewBusy }
+    var canCreate: Bool { credits.pending == nil && (remotePreview == nil || remoteBuildStarted != nil) && !remotePreviewBusy }
 
     func beginRename(_ room: RoomInfo?) {
         guard let room, room.isUserOwned else { return }

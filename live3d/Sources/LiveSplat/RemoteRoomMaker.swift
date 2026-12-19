@@ -299,6 +299,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         var sourceDayBase64: String?
         var sourceDayMimeType: String?
         var aspectRatio: String?
+        var previewCount: Int?
     }
 
     private struct PreviewAssetDTO: Decodable {
@@ -482,8 +483,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         return checkout.url
     }
 
-    func createPreview(prompt: String, aspectRatio: String = "16:9") async throws -> RemoteRoomPreviewSession {
-        try await postPreview(.init(kind: "words", prompt: Self.checkedPrompt(prompt), aspectRatio: aspectRatio))
+    func createPreview(prompt: String, aspectRatio: String = "16:9", count: Int = 1) async throws -> RemoteRoomPreviewSession {
+        try await postPreview(.init(kind: "words", prompt: Self.checkedPrompt(prompt), aspectRatio: aspectRatio,
+                                    previewCount: count == 1 ? nil : count))
     }
 
     func createPreview(photoURL: URL, hint: String?, improved: Bool = false,
@@ -753,6 +755,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         guard !decoded.sessionId.isEmpty, payload.sessionId == nil || decoded.sessionId == payload.sessionId else {
             throw invalidResponse
         }
+        let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining
+        recordRooms(remaining, packs: decoded.packs)
+        let expectsVariants = payload.sessionId == nil && payload.kind == "photo_improved"
         var items: [RemoteRoomPreviewItem] = []
         if let list = decoded.previews {
             for entry in list {
@@ -767,6 +772,17 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
                     aspectRatio: entry.aspectRatio ?? "16:9"
                 ))
             }
+        }
+        if expectsVariants || payload.previewCount == 3 {
+            let variants = Set(items.compactMap(\.variantId))
+            guard items.count == 3, Set(items.map(\.previewId)).count == 3,
+                  !expectsVariants || variants == ["best_day", "makeover", "study"],
+                  items.allSatisfy({ item in
+                      !item.previewId.isEmpty &&
+                          CGImageSourceCreateWithData(item.imageData as CFData, nil).map {
+                              CGImageSourceGetStatus($0) == .statusComplete && CGImageSourceGetCount($0) > 0
+                          } == true
+                  }) else { throw RoomMakerError.incompleteVariants }
         }
         if items.isEmpty,
            let pid = decoded.previewId,
@@ -783,8 +799,6 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             ))
         }
         guard let latest = items.last else { throw invalidResponse }
-        let remaining = decoded.roomsRemaining ?? decoded.creditsRemaining
-        recordRooms(remaining, packs: decoded.packs)
         let used = decoded.previewsUsed ?? items.count
         let maxP = decoded.maxPreviews ?? max(used, 5)
         let remP = decoded.previewsRemaining ?? max(0, maxP - used)

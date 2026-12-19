@@ -1,13 +1,17 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
+import FoundationModels
 
 struct CreationButton: View {
     @Environment(AppUIModel.self) private var model
 
     var body: some View {
         @Bindable var model = model
-        Button { model.showsResult.toggle() } label: {
+        Button {
+            if model.showsResult { model.showsResult = false; model.dismissReadyNotice() }
+            else { model.showsResult = true }
+        } label: {
             HStack(spacing: 7) {
                 if case .ready = model.creationStatus {
                     Image(systemName: "checkmark.circle")
@@ -19,7 +23,10 @@ struct CreationButton: View {
                 }
             }
         }
-        .popover(isPresented: $model.showsResult, arrowEdge: .bottom) {
+        .popover(isPresented: Binding(get: { model.showsResult }, set: { showing in
+            model.showsResult = showing
+            if !showing { model.dismissReadyNotice() }
+        }), arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 12) {
                 if case .ready(let id) = model.creationStatus, let room = model.rooms.first(where: { $0.id == id }) {
                     if let image = model.roomPictures[id] {
@@ -150,7 +157,11 @@ private struct RoomComposer: View {
                 .disabled(busy)
             if model.maker is RemoteRoomMaker {
                 if !mode.editing {
-                    Toggle(L10n.t("maker.improve"), isOn: $model.draft.improved).disabled(busy)
+                    if model.draft.photo != nil {
+                        Toggle(L10n.t("maker.improve"), isOn: $model.draft.improved).disabled(busy)
+                    } else {
+                        Toggle(L10n.t("maker.preview.three"), isOn: $model.draft.threePreviews).disabled(busy)
+                    }
                 }
                 Text(L10n.t("ui.reserve")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -162,6 +173,9 @@ private struct RoomComposer: View {
                             Section(L10n.t("maker.guidance")) {
                                 Button(L10n.t("maker.take")) { model.submitRoom(prompt: model.draft.prompt, photo: .camera) }
                                     .disabled(model.displayedRoomsRemaining == 0)
+                                if model.maker is RemoteRoomMaker {
+                                    Toggle(L10n.t("maker.improve"), isOn: $model.draft.improved)
+                                }
                             }
                         }
                     } label: {
@@ -215,6 +229,57 @@ private struct PreviewPicker: View {
     @Environment(AppUIModel.self) private var model
     let preview: AppUIModel.RemotePreviewUIState
     @State private var refining = false
+    @FocusState private var editFocused: Bool
+    @State private var suggesting = false
+
+    private var canSubmitEdit: Bool {
+        preview.canEdit && !model.remotePreviewBusy &&
+            !model.remotePreviewEditPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func submitEdit() {
+        guard canSubmitEdit else { return }
+        Task {
+            await model.editRemotePreview(instruction: model.remotePreviewEditPrompt)
+            if model.creationNotice == nil { refining = false }
+            else { editFocused = true }
+        }
+    }
+
+    private func suggestName() {
+        let selected = preview.selectedPreview
+        let currentName = model.draft.displayName
+        let description = model.draft.prompt
+        suggesting = true
+        Task {
+            defer { suggesting = false }
+            let system = SystemLanguageModel.default
+            var name = localName(for: selected)
+            if case .available = system.availability,
+               let response = try? await LanguageModelSession().respond(to: """
+                    Suggest a short room name in \(L10n.t("maker.name.language")). Return just the name on one line, without quotes.
+                    Room description: \(description)
+                    Preview style: \(selected?.title ?? "")
+                    """),
+               let line = response.content.split(whereSeparator: \.isNewline).first {
+                let title = line.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\"“”")))
+                if !title.isEmpty && title.utf16.count <= 80 { name = title }
+            }
+            guard model.remotePreview?.sessionId == preview.sessionId,
+                  model.remotePreview?.selectedPreviewId == selected?.previewId,
+                  model.remoteBuildStarted == nil,
+                  model.draft.displayName == currentName else { return }
+            model.draft.displayName = name
+        }
+    }
+
+    private func localName(for item: RemoteRoomPreviewItem?) -> String {
+        if let variant = item?.variantId, ["best_day", "makeover", "study"].contains(variant) {
+            return L10n.t("maker.name.variant.\(variant)")
+        }
+        let words = model.draft.prompt.split(whereSeparator: \.isWhitespace).prefix(5).joined(separator: " ")
+        return words.isEmpty || words.utf16.count > 80 ? L10n.t("maker.name.default") : words
+    }
 
     var body: some View {
         @Bindable var model = model
@@ -228,57 +293,102 @@ private struct PreviewPicker: View {
                 Image(nsImage: image).resizable().scaledToFit()
                     .frame(width: 464, height: 261).clipShape(.rect(cornerRadius: 10))
             }
-            HStack(spacing: 9) {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 9) {
-                        ForEach(preview.previews, id: \.previewId) { item in
-                            if let image = NSImage(data: item.imageData) {
-                                Button { model.remotePreview?.selectedPreviewId = item.previewId } label: {
-                                    Image(nsImage: image).resizable().scaledToFill()
-                                        .frame(width: 65, height: 38).clipShape(.rect(cornerRadius: 5))
-                                        .overlay {
-                                            if preview.selectedPreviewId == item.previewId {
-                                                RoundedRectangle(cornerRadius: 7).stroke(.tint, lineWidth: 2).padding(-2)
-                                            }
-                                        }
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(item.title ?? L10n.t("ui.preview"))
-                                .accessibilityAddTraits(preview.selectedPreviewId == item.previewId ? .isSelected : [])
-                            }
-                        }
-                    }.padding(3)
-                }.scrollIndicators(.hidden)
-                if model.remotePreviewBusy { ProgressView().controlSize(.small) }
-                else if preview.canEdit {
-                    if preview.canReroll {
-                        Button(L10n.t("maker.preview.tryAgain")) { Task { await model.rerollRemotePreview() } }
+            if let started = model.remoteBuildStarted {
+                if case .ready = model.creationStatus {
+                    HStack {
+                        Text(L10n.t("ui.saved"))
+                        Spacer()
+                        Button(L10n.t("maker.build.done")) { model.dismissReadyNotice() }
+                            .keyboardShortcut(.cancelAction)
+                        Button(L10n.t("ui.useRoom")) { model.tryCreatedRoom() }
+                            .buttonStyle(.borderedProminent)
                     }
-                    Button(L10n.t("maker.preview.edit")) { refining.toggle() }
+                } else if case .working(_, let stage, let fraction) = model.creationStatus {
+                    Text(stage.map { L10n.t("maker.stage.\($0.rawValue)") } ?? L10n.t("ui.building")).font(.headline)
+                    if let fraction { ProgressView(value: fraction) } else { ProgressView() }
+                    Text(L10n.t("maker.wait")).foregroundStyle(.secondary)
+                    HStack {
+                        Text(L10n.t("maker.elapsed"))
+                        Text(started, style: .timer).monospacedDigit()
+                        Spacer()
+                        Button(L10n.t("maker.cancel")) { model.cancelRoomCreation() }
+                    }
                 }
-            }
-            if refining && preview.canEdit {
-                HStack {
-                    TextField(L10n.t("maker.preview.editPlaceholder"), text: $model.remotePreviewEditPrompt)
-                    Button(L10n.t("ui.preview")) {
-                        Task {
-                            await model.editRemotePreview(instruction: model.remotePreviewEditPrompt)
-                            if model.creationNotice == nil { refining = false }
+            } else {
+                HStack(spacing: 9) {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 9) {
+                            ForEach(preview.previews, id: \.previewId) { item in
+                                if let image = NSImage(data: item.imageData) {
+                                    Button { model.remotePreview?.selectedPreviewId = item.previewId } label: {
+                                        Image(nsImage: image).resizable().scaledToFill()
+                                            .frame(width: 65, height: 38).clipShape(.rect(cornerRadius: 5))
+                                            .overlay {
+                                                if preview.selectedPreviewId == item.previewId {
+                                                    RoundedRectangle(cornerRadius: 7).stroke(.tint, lineWidth: 2).padding(-2)
+                                                }
+                                            }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(item.title ?? L10n.t("ui.preview"))
+                                    .accessibilityAddTraits(preview.selectedPreviewId == item.previewId ? .isSelected : [])
+                                }
+                            }
+                        }.padding(3)
+                    }.scrollIndicators(.hidden)
+                    if model.remotePreviewBusy { ProgressView().controlSize(.small) }
+                    else if preview.canEdit {
+                        if preview.canReroll {
+                            Button(L10n.t("maker.preview.tryAgain")) { Task { await model.rerollRemotePreview() } }
                         }
-                    }.disabled(model.remotePreviewEditPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(L10n.t("maker.preview.edit")) {
+                            refining.toggle()
+                            editFocused = refining
+                        }
+                    }
                 }
-            }
-            if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
-            Divider()
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
+                if refining && preview.canEdit {
+                    HStack {
+                        TextEditor(text: $model.remotePreviewEditPrompt)
+                            .overlay(alignment: .topLeading) {
+                                if model.remotePreviewEditPrompt.isEmpty {
+                                    Text(L10n.t("maker.preview.editPlaceholder"))
+                                        .foregroundStyle(.secondary).padding(.leading, 5)
+                                        .allowsHitTesting(false).accessibilityHidden(true)
+                                }
+                            }
+                            .font(.body)
+                            .frame(height: 64)
+                            .accessibilityLabel(L10n.t("maker.preview.editPlaceholder"))
+                            .focused($editFocused)
+                            .onKeyPress(keys: [.return], phases: .down) { press in
+                                guard press.modifiers.isEmpty else { return .ignored }
+                                submitEdit()
+                                return .handled
+                            }
+                        Button(L10n.t("ui.preview"), action: submitEdit).disabled(!canSubmitEdit)
+                    }
+                }
+                if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
+                HStack {
+                    TextField(L10n.t("maker.name.optional"), text: $model.draft.displayName)
+                    if suggesting { ProgressView().controlSize(.small) }
+                    Button(L10n.t("maker.name.suggest"), action: suggestName).disabled(suggesting)
+                }
+                if model.draft.displayName.utf16.count > 80 {
+                    Text(L10n.f("maker.long", 80)).foregroundStyle(.secondary)
+                }
+                Divider()
+                HStack {
                     Text(L10n.t("ui.reserved")).fontWeight(.medium)
-                    Text(L10n.t("maker.wait")).foregroundStyle(.secondary).font(.callout)
+                    Spacer()
+                    if model.remoteBuildFailed {
+                        Button(L10n.t("maker.build.startOver")) { model.restartRemoteRoomDraft() }
+                    }
+                    Button(L10n.t("maker.cancel")) { model.dismissRemotePreview() }.keyboardShortcut(.cancelAction)
+                    Button(L10n.t("maker.confirm.build")) { model.confirmRemotePreviewBuild() }
+                        .buttonStyle(.borderedProminent).disabled(preview.selectedPreview == nil || model.draft.displayName.utf16.count > 80)
                 }
-                Spacer()
-                Button(L10n.t("maker.cancel")) { model.dismissRemotePreview() }.keyboardShortcut(.cancelAction)
-                Button(L10n.t("maker.confirm.build")) { model.confirmRemotePreviewBuild() }
-                    .buttonStyle(.borderedProminent).disabled(preview.selectedPreview == nil)
             }
         }.disabled(model.remotePreviewBusy)
     }

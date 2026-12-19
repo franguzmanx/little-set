@@ -42,7 +42,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
     case upgradeRequired, signInRequired, rateLimited
     case previewLimitReached(used: Int, max: Int)
     case payloadTooLarge, roomTooLarge, accessDenied, expiredTicket, notFound, conflict, expired, jobExpired
-    case retryAfter(Int), serviceUnavailable
+    case retryAfter(Int), serviceUnavailable, incompleteVariants
 
     var chargesCredit: Bool { false }
     var errorDescription: String? {
@@ -56,6 +56,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .generationFailed: return L10n.t("maker.failed")
         case .noCreditsRemaining: return L10n.t("maker.exhausted")
         case .comingSoon: return L10n.t("maker.soon")
+        case .incompleteVariants: return L10n.t("maker.preview.incomplete")
         case .photoUnusable: return L10n.t("maker.photoBad")
         case .upgradeRequired: return L10n.t("maker.upgrade")
         case .signInRequired: return L10n.t("maker.signIn")
@@ -774,6 +775,7 @@ struct CreationNotice: Equatable {
         }
         switch reason {
         case .cancelled: return nil
+        case .incompleteVariants: return CreationNotice(text: reason.localizedDescription)
         case .serviceUnavailable:
             return CreationNotice(cause: .connection, title: reason.localizedDescription,
                                   detail: L10n.t("maker.checkBalance"), actions: [.dismiss])
