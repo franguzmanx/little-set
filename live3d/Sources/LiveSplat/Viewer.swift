@@ -2,6 +2,34 @@ import AppKit
 import SwiftUI
 import AVFoundation
 
+enum FirstRunTip: Equatable {
+    static let seenKey = "firstRunViewerTipsSeen"
+
+    case camera, waitingForPreview, rooms, finished
+
+    init(seen: Bool) { self = seen ? .finished : .camera }
+
+    mutating func requestedCamera() {
+        if self == .camera { self = .waitingForPreview }
+    }
+
+    mutating func displayedPreview() {
+        if self == .waitingForPreview { self = .rooms }
+    }
+
+    static func roomTextKey(shelfOpen: Bool) -> String {
+        shelfOpen ? "ui.firstRunRoomsShelf" : "ui.firstRunRooms"
+    }
+
+    func visible(cameraAvailable: Bool, roomsAvailable: Bool) -> Self? {
+        switch self {
+        case .camera where cameraAvailable: .camera
+        case .rooms where roomsAvailable: .rooms
+        default: nil
+        }
+    }
+}
+
 enum ViewerLayout {
     static let shelfHeight: CGFloat = 176
 
@@ -140,7 +168,7 @@ struct Viewer<Picture: View>: View {
                 .clipped()
                 .overlay(alignment: .bottom) { bottom(size: size) }
                 .overlay(alignment: .top) { notices }
-                if model.ui.stripOpen { RoomShelf(width: space.size.width) }
+                if model.ui.stripOpen { RoomShelf(width: space.size.width, showFirstRunTip: tip == .rooms) }
             }
             .onContinuousHover { phase in
                 switch phase {
@@ -175,6 +203,11 @@ struct Viewer<Picture: View>: View {
             model.remotePacks = []
             if AppAccount.shared.mayUseCallCamera { await model.refreshRemoteRooms() }
         }
+        .onChange(of: model.roomID) { _, _ in finishRoomTip() }
+        .onChange(of: model.callCameraLive) { _, live in if live { finishRoomTip() } }
+        .onChange(of: model.cameraAccess) { _, access in
+            if access == .denied || access == .restricted { finishRoomTip() }
+        }
         .sheet(isPresented: $model.showsCallsSheet) { CallsSheet() }
         .sheet(isPresented: Binding(get: { model.composer != nil || model.remotePreview != nil || model.showBuyRooms ||
             model.creationNotice != nil }, set: { if !$0 { _ = model.escapeKey() } })) {
@@ -199,11 +232,20 @@ struct Viewer<Picture: View>: View {
 
     @ViewBuilder private func bottom(size: CGSize) -> some View {
         if model.cameraAccess == .notDetermined {
-            Button(L10n.t("ui.previewCamera"), systemImage: "video") {
-                model.requestCamera?()
-                model.requestCamera = nil
+            VStack(spacing: 8) {
+                if tip == .camera { FirstRunTipChip(message: "ui.firstRunCamera") }
+                Button(L10n.t("ui.previewCamera"), systemImage: "video") {
+                    guard let request = model.requestCamera else { return }
+                    model.firstRunTip.requestedCamera()
+                    if model.firstRunTip == .waitingForPreview {
+                        model.defaults.set(true, forKey: FirstRunTip.seenKey)
+                    }
+                    model.requestCamera = nil
+                    request()
+                }
+                .buttonStyle(.glass).controlSize(.extraLarge).disabled(model.requestCamera == nil)
             }
-            .buttonStyle(.glass).controlSize(.extraLarge).padding(.bottom, 20)
+            .padding(.bottom, 20)
         } else if model.variantPicker != nil {
             let layout = model.creationLayout
             let panel = layout.frame(.picker, in: size)
@@ -213,7 +255,31 @@ struct Viewer<Picture: View>: View {
             }
             .padding(.bottom, 14)
         } else if model.controlsVisible && !model.ui.stripOpen {
-            RoomControl().padding(.bottom, 20)
+            VStack(spacing: 8) {
+                if tip == .rooms { FirstRunTipChip(message: FirstRunTip.roomTextKey(shelfOpen: false)) }
+                RoomControl()
+            }
+            .padding(.bottom, 20)
+        }
+    }
+
+    private var tip: FirstRunTip? {
+        guard !UIShot.active, !model.readOnly, !model.callCameraLive, !model.showsCallsSheet,
+              !model.showsGuide, !model.showsCamera, !ClipUI.shared.recording,
+              model.notice == nil, model.creationStatus == .idle, model.composer == nil,
+              model.variantPicker == nil, model.remotePreview == nil, !model.remotePreviewBusy,
+              model.creationNotice == nil, !model.showBuyRooms, model.renameTarget == nil,
+              model.deleteTarget == nil else { return nil }
+        return model.firstRunTip.visible(
+            cameraAvailable: model.cameraAccess == .notDetermined && model.requestCamera != nil,
+            roomsAvailable: model.cameraAccess == .authorized && model.on && !model.loadingRoom
+                && !model.focusPulling && model.filteredRooms.contains { $0.id != model.roomID }
+        )
+    }
+
+    private func finishRoomTip() {
+        if model.firstRunTip == .waitingForPreview || model.firstRunTip == .rooms {
+            model.firstRunTip = .finished
         }
     }
 
@@ -232,6 +298,29 @@ struct Viewer<Picture: View>: View {
             if model.controlsVisible && !model.idle { UpdateAvailablePill() }
         }
         .padding(.horizontal, 24).padding(.top, 60)
+    }
+}
+
+private struct FirstRunTipChip: View {
+    @Environment(AppUIModel.self) private var model
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(L10n.t(message)).font(.callout.weight(.medium))
+            Button {
+                model.firstRunTip = .finished
+                model.defaults.set(true, forKey: FirstRunTip.seenKey)
+            } label: {
+                Image(systemName: "xmark").font(.caption.weight(.semibold))
+                    .frame(width: 24, height: 24).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("ui.dismissFirstRunTip"))
+            .help(L10n.t("ui.dismissFirstRunTip"))
+        }
+        .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 2)
+        .glassEffect(.regular)
     }
 }
 
@@ -297,6 +386,7 @@ extension RoomInfo {
 struct RoomShelf: View {
     @Environment(AppUIModel.self) private var model
     let width: CGFloat
+    var showFirstRunTip = false
 
     nonisolated static func tileWidth(_ width: CGFloat) -> CGFloat { width < 900 ? 172 : (width - 100) / 6 }
 
@@ -309,6 +399,9 @@ struct RoomShelf: View {
                     Text(L10n.t("ui.included")).tag(AppUIModel.RoomsFilter.included)
                     Text(L10n.t("ui.yours")).tag(AppUIModel.RoomsFilter.yours)
                 }.labelsHidden().pickerStyle(.segmented).frame(minWidth: 152).fixedSize()
+                if showFirstRunTip {
+                    FirstRunTipChip(message: FirstRunTip.roomTextKey(shelfOpen: true))
+                }
                 Spacer(minLength: 0)
                 if model.roomsFilter == .yours {
                     Menu(model.balanceLabel) {

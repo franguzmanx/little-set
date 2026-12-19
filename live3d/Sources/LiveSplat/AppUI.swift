@@ -85,7 +85,7 @@ extension Engine: RoomSwitching {}
     var deleteTarget: RoomInfo?
     var proposedName = ""
     @ObservationIgnored weak var viewer: NSWindow?
-    @ObservationIgnored var requestCamera: (() -> Void)?
+    var requestCamera: (() -> Void)?
     @ObservationIgnored var shelfGrowth: CGFloat = 0
     @ObservationIgnored var shelfShift: CGFloat = 0
     private(set) var ui: RoomsUIState {
@@ -98,6 +98,7 @@ extension Engine: RoomSwitching {}
     /// The room change's focus pull is under way (RoomsUI.swift FocusPull).
     private(set) var focusPulling = false
     @ObservationIgnored private var pendingLoad: RoomInfo?
+    var firstRunTip: FirstRunTip
     var openAtLoginEnabled = false
     var staleCallApps: [String] = []
     static let mirrorPreviewKey = "mirrorPreview"
@@ -231,6 +232,7 @@ extension Engine: RoomSwitching {}
         credits = RoomCreationStore(defaults: defaults)
         let installedRooms = readCatalog()
         self.engine = engine; self.defaults = defaults
+        firstRunTip = FirstRunTip(seen: defaults.bool(forKey: FirstRunTip.seenKey))
         let startID = RoomCatalog.id(for: URL(fileURLWithPath: setDir))
         roomID = startID; shownRoomID = startID
         rooms = installedRooms + RoomCatalog.comingSoon(excluding: installedRooms)

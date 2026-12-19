@@ -4613,8 +4613,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if startCapture(self) { return }             // SHOT=<png>: a generated person in, one picture of the window out; the camera is never opened
         CrashDiagnostics.shared.start()
         let firstOpen = usage.recordOpened()
-        let startCamera = { [weak self] in
+        let startCamera = { [weak self, weak model = uiModel] in
             guard let self else { return }
+            let wantsViewerTip = model?.firstRunTip == .waitingForPreview
             AVCaptureDevice.requestAccess(for: .video) { ok in
                 let authorizedAt = CACurrentMediaTime()
                 if access == .notDetermined {
@@ -4625,12 +4626,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async { self.engine.onControlsChange?() }
                 guard ok else { logLine("ERROR camera permission denied"); return }
                 self.engine.queue.async {
-                    if let firstOpen = previewFirstOpen, let renderer = self.engine.previewRenderer {
-                        self.engine.playout.watchFirstComposite(renderer: renderer) { [weak view = view] displayedAt in
+                    if (wantsViewerTip || previewFirstOpen != nil), let renderer = self.engine.previewRenderer {
+                        self.engine.playout.watchFirstComposite(renderer: renderer) { [weak model, weak view = view] displayedAt in
                             guard let view, view.window?.occlusionState.contains(.visible) == true,
                                   !view.isHiddenOrHasHiddenAncestor else { return false }
-                            usage.recordPreviewReady(elapsed: displayedAt - appOpenedAt,
-                                                     cameraElapsed: displayedAt - authorizedAt, first: firstOpen)
+                            if wantsViewerTip { model?.firstRunTip.displayedPreview() }
+                            if let firstOpen = previewFirstOpen {
+                                usage.recordPreviewReady(elapsed: displayedAt - appOpenedAt,
+                                                         cameraElapsed: displayedAt - authorizedAt, first: firstOpen)
+                            }
                             return true
                         }
                     }
