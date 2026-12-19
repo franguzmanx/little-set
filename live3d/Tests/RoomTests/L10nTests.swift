@@ -40,6 +40,13 @@ final class L10nTests: XCTestCase {
         XCTAssertEqual(AppLanguage.resolveSystem(preferred: ["fr-FR", "de-DE"]), .en)
     }
 
+    func testCallsSetupGuideUsesLocalizedDestination() throws {
+        XCTAssertEqual(L10n.tables[.en]?["calls.setupGuideURL"],
+                       "https://littleset.com/virtual-background")
+        XCTAssertEqual(L10n.tables[.es]?["calls.setupGuideURL"],
+                       "https://littleset.com/es/virtual-background")
+    }
+
     func testSpanishTranslationsResolveCleanly() {
         defer { AppLanguage.testOverride = nil }
         AppLanguage.testOverride = .es

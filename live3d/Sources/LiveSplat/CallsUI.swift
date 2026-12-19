@@ -7,6 +7,20 @@ extension AppUIModel {
         AppAccount.shared.mayUseCallCamera || (!UIShot.active && AppAccount.callCameraOverride)
     }
 
+    @MainActor var callsCanPickCamera: Bool {
+        callCameraLive || (callsUnlocked && callCamera == .ready)
+    }
+
+    @MainActor var callsGuideHint: String {
+        if callsCanPickCamera { return L10n.t("notice.calls_pick_once") }
+        if !callsUnlocked { return L10n.t("notice.calls_locked") }
+        switch callCamera {
+        case .needsRestart: return L10n.t("notice.calls_needs_restart")
+        case .installing: return L10n.t("settings.status_installing")
+        default: return L10n.t("notice.calls_needs_approval")
+        }
+    }
+
     @MainActor var callsTitle: String {
         if callCameraLive { return L10n.t("calls.sending") }
         if !callsUnlocked { return L10n.t(on ? "calls.useBackground" : "calls.use") }
@@ -26,7 +40,7 @@ struct CallsButton: View {
     var body: some View {
         @Bindable var model = model
         Button {
-            if model.callCameraLive || (model.callsUnlocked && model.callCamera == .ready) {
+            if model.callsCanPickCamera {
                 model.showsGuide.toggle()
             } else {
                 if !model.callsUnlocked && !model.readOnly { usage.record("call_intent") }
@@ -41,10 +55,13 @@ struct CallsButton: View {
         .popover(isPresented: $model.showsGuide, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(model.callsTitle).font(.headline)
-                Text(L10n.t("notice.calls_pick_once")).fixedSize(horizontal: false, vertical: true)
+                Text(model.callsGuideHint).fixedSize(horizontal: false, vertical: true)
                 if !model.staleCallApps.isEmpty && !model.callCameraLive {
                     Text(L10n.f("notice.stale_call_apps", model.formattedStaleCallApps()))
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if let url = URL(string: L10n.t("calls.setupGuideURL")) {
+                    Link(L10n.t("calls.setupGuide"), destination: url)
                 }
             }.padding(18).frame(width: 258)
         }
