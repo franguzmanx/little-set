@@ -367,7 +367,14 @@ private struct PreviewPicker: View {
                                                 }
                                             }
                                             .font(.body)
+                                            .scrollContentBackground(.hidden)
                                             .frame(height: compact ? 42 : 64)
+                                            .background(.background, in: .rect(cornerRadius: 6))
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 6)
+                                                    .strokeBorder(editFocused ? Color.accentColor : Color.secondary.opacity(0.28))
+                                                    .allowsHitTesting(false)
+                                            }
                                             .accessibilityLabel(L10n.t("maker.preview.edit.label"))
                                             .focused($editFocused)
                                             .onKeyPress(keys: [.return], phases: .down) { press in
