@@ -1,4 +1,6 @@
+import CoreImage
 import Foundation
+import ImageIO
 import XCTest
 @testable import LiveSplat
 import LittleSetAccount
@@ -101,6 +103,29 @@ final class MockRoomURLProtocol: URLProtocol, @unchecked Sendable {
 private struct StubPersonDetector: LocalPhotoPersonDetector {
     let result: Bool
     func containsPerson(in imageData: Data) throws -> Bool { result }
+}
+
+private final class ReferencePersonDetector: LocalPhotoPersonDetector, @unchecked Sendable {
+    private let lock = NSLock()
+    private var passes: [Data] = []
+    let remainingPerson: Bool
+    let boxes: [CGRect]
+
+    init(remainingPerson: Bool = false, boxes: [CGRect] = [CGRect(x: 0.2, y: 0.12, width: 0.24, height: 0.42)]) {
+        self.remainingPerson = remainingPerson
+        self.boxes = boxes
+    }
+    var checked: [Data] { lock.withLock { passes } }
+    func containsPerson(in imageData: Data) throws -> Bool { true }
+    func privacyRegions(in imageData: Data) throws -> [CGRect] {
+        lock.withLock {
+            passes.append(imageData)
+            if passes.count == 1 || remainingPerson {
+                return boxes
+            }
+            return []
+        }
+    }
 }
 
 final class RemoteRoomMakerTests: XCTestCase {
@@ -733,7 +758,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         { RoomCatalog.discover(bundled: bundled, user: user, development: nil, packaged: true) }
     }
 
-    @MainActor func testAppUIModelWithRemoteRoomMakerBlocksPersonPhotoWithoutVariantPickerOrNetwork() async throws {
+    @MainActor func testAppUIModelBlocksReferenceWithoutUsableSceneOrNetwork() async throws {
         let original = bundledDir.appendingPathComponent("original", isDirectory: true)
         try fm.copyItem(at: sampleRoom, to: original)
         let suite = "RemoteRoomMakerTests.\(UUID())"
@@ -756,7 +781,7 @@ final class RemoteRoomMakerTests: XCTestCase {
         while ui.creationNotice == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(ui.creationNotice?.cause, .person)
+        XCTAssertEqual(ui.creationNotice?.cause, .photo)
         XCTAssertNil(ui.variantPicker)
         XCTAssertNil(ui.credits.pending)
         XCTAssertEqual(MockRoomURLProtocol.requests.count, 0)
@@ -1146,23 +1171,24 @@ final class RemoteRoomMakerTests: XCTestCase {
         }
     }
 
-    @MainActor func testImprovedPhotoRetainsEveryChoiceWhenEditingOneStill() async throws {
+    @MainActor func testReferenceRetainsThreeChoicesWhenEditingOneStill() async throws {
         let png = tinyPngBase64
         let variants = ["best_day", "makeover", "study"]
         MockRoomURLProtocol.reset { req in
             let body = try XCTUnwrap(req.jsonBody)
             if req.url.path == "/api/rooms/generate" {
-                XCTAssertEqual(body["kind"] as? String, "photo_improved")
+                XCTAssertEqual(body["kind"] as? String, "reference")
+                XCTAssertEqual(body["previewCount"] as? Int, 3)
                 XCTAssertEqual(body["localPersonCheckPassed"] as? Bool, true)
                 let previews = variants.map { ["previewId": "id-\($0)", "variantId": $0, "imageBase64": png] }
-                return .json(200, ["sessionId": "s", "kind": "photo_improved", "previews": previews,
+                return .json(200, ["sessionId": "s", "kind": "reference", "previews": previews,
                                    "previewsUsed": 3, "maxPreviews": 5, "roomsRemaining": 0])
             }
             XCTAssertEqual(req.url.path, "/api/rooms/preview")
             XCTAssertEqual(body["sessionId"] as? String, "s")
             XCTAssertEqual(body["basePreviewId"] as? String, "id-makeover")
             XCTAssertEqual(body["editPrompt"] as? String, "More daylight")
-            return .json(200, ["sessionId": "s", "kind": "photo_improved", "previewsUsed": 4,
+            return .json(200, ["sessionId": "s", "kind": "reference", "previewsUsed": 4,
                                "maxPreviews": 5, "previews": [["previewId": "edited", "imageBase64": png]]])
         }
         let suite = "PreviewTests.\(UUID())"
@@ -1172,7 +1198,7 @@ final class RemoteRoomMakerTests: XCTestCase {
                             ownedRoot: roomsDir, readCatalog: { [] })
         ui.readOnly = true
         ui.openComposer(.create)
-        ui.draft.improved = true
+        ui.draft.threePreviews = true
         ui.submitRoom(prompt: "", photo: .file(sampleRoom.appending(path: "beauty.jpg")))
         let deadline = ContinuousClock.now + .seconds(3)
         while ui.remotePreview == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -1183,6 +1209,100 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "edited")
         XCTAssertEqual(ui.remotePreview?.canReroll, true)
         XCTAssertEqual(ui.remotePreview?.canEdit, true)
+    }
+
+    func testClutteredReferenceCoversDetectedPersonAndRechecksOnlySanitizedJPEG() async throws {
+        let bounds = CGRect(x: 0, y: 0, width: 96, height: 96)
+        let context = CIContext()
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let room = CIImage(color: CIColor(red: 0.18, green: 0.34, blue: 0.60)).cropped(to: bounds)
+        let clutter = CIImage(color: CIColor(red: 0.78, green: 0.63, blue: 0.20))
+            .cropped(to: CGRect(x: 64, y: 16, width: 18, height: 24))
+        let person = CIImage(color: CIColor(red: 0.94, green: 0.12, blue: 0.08))
+            .cropped(to: CGRect(x: 22, y: 16, width: 16, height: 30))
+        let original = try XCTUnwrap(context.jpegRepresentation(of: person.composited(over: clutter.composited(over: room)),
+                                                                 colorSpace: space))
+        let path = roomsDir.appending(path: "synthetic-clutter.jpg")
+        try original.write(to: path)
+        let detector = ReferencePersonDetector()
+        let png = tinyPngBase64
+        let description = "igual a la foto, solo sacá el desorden"
+        MockRoomURLProtocol.reset { req in
+            let body = try XCTUnwrap(req.jsonBody)
+            XCTAssertEqual(body["kind"] as? String, "reference")
+            XCTAssertEqual(body["prompt"] as? String, description)
+            XCTAssertEqual(body["localPersonCheckPassed"] as? Bool, true)
+            let encoded = try XCTUnwrap(body["photoBase64"] as? String)
+            XCTAssertNotEqual(encoded, original.base64EncodedString())
+            XCTAssertEqual(Data(base64Encoded: encoded), detector.checked.last)
+            return .json(200, ["sessionId": "redacted", "previewId": "safe", "previewImageBase64": png])
+        }
+        _ = try await makeMaker(personDetector: detector).createReferencePreview(photoURL: path, hint: description)
+        XCTAssertEqual(detector.checked.count, 2)
+        let proof = try XCTUnwrap(detector.checked.last)
+        XCTAssertNotEqual(detector.checked.first, proof)
+        let image = try XCTUnwrap(CIImage(data: proof))
+        func pixel(_ x: Int, _ y: Int) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 4)
+            context.render(image, toBitmap: &bytes, rowBytes: 4, bounds: CGRect(x: x, y: y, width: 1, height: 1),
+                           format: .RGBA8, colorSpace: space)
+            return bytes
+        }
+        let covered = pixel(30, 27)
+        XCTAssertLessThan(abs(Int(covered[0]) - Int(covered[1])), 8)
+        XCTAssertLessThan(abs(Int(covered[1]) - Int(covered[2])), 8)
+        XCTAssertGreaterThan(Int(pixel(73, 27)[0]) - Int(pixel(73, 27)[2]), 50)
+
+        let overlapping = [
+            CGRect(x: 0.05, y: 0.05, width: 0.55, height: 0.90),
+            CGRect(x: 0.10, y: 0.10, width: 0.35, height: 0.65),
+        ]
+        XCTAssertEqual(RemoteRoomMaker.coveredArea(overlapping), 0.495, accuracy: 0.0001)
+        MockRoomURLProtocol.reset { req in
+            XCTAssertEqual(req.jsonBody?["kind"] as? String, "reference")
+            XCTAssertEqual(req.jsonBody?["referencePaletteOnly"] as? Bool, true)
+            return .json(200, ["sessionId": "palette", "previewId": "p", "previewImageBase64": png])
+        }
+        let crowded = ReferencePersonDetector(boxes: [CGRect(x: 0, y: 0, width: 0.68, height: 0.90)])
+        let palette = try await makeMaker(personDetector: crowded).createReferencePreview(photoURL: path, hint: nil)
+        XCTAssertTrue(palette.referenceUsesPalette)
+        let paletteBytes = try XCTUnwrap(crowded.checked.last)
+        let paletteImage = try XCTUnwrap(CIImage(data: paletteBytes))
+        XCTAssertEqual(paletteImage.extent.size, CGSize(width: 240, height: 80))
+        XCTAssertEqual(crowded.checked.count, 2)
+
+        MockRoomURLProtocol.reset { _ in
+            XCTFail("A failed recheck must never trigger an upload")
+            return .json(500, [:])
+        }
+        let failed = ReferencePersonDetector(remainingPerson: true)
+        do {
+            _ = try await makeMaker(personDetector: failed).createReferencePreview(photoURL: path, hint: nil)
+            XCTFail("Expected the photo privacy check to reject this reference")
+        } catch { XCTAssertEqual(error as? RoomMakerError, .referencePrivacy) }
+        XCTAssertEqual(failed.checked.count, 2)
+        XCTAssertTrue(MockRoomURLProtocol.requests.isEmpty)
+    }
+
+    func testExteriorScreenErrorsKeepPhotoWordingAndProviderFailuresDistinct() async throws {
+        let photo = sampleRoom.appending(path: "beauty.jpg")
+        for (status, code, expected) in [
+            (422, "photo_rejected", RoomMakerError.photoUnusable("")),
+            (422, "policy_refused", .policyRefused("")),
+            (502, "network_error", .serviceUnavailable),
+        ] {
+            MockRoomURLProtocol.reset { _ in
+                .json(status, ["error": code, "roomsRemaining": 3, "refunded": true])
+            }
+            let maker = makeMaker()
+            do {
+                _ = try await maker.createPreview(photoURL: photo, hint: "casa de campo de lujo estilo colonial con este fondo")
+                XCTFail("Expected the server to reject the request")
+            } catch {
+                XCTAssertEqual(error as? RoomMakerError, expected)
+                XCTAssertEqual(maker.lastKnownRoomsRemaining, 3)
+            }
+        }
     }
 
     func testLocalRefineScreensBeforePostingAndKeepsOriginal() async throws {

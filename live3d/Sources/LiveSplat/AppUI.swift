@@ -137,7 +137,6 @@ extension Engine: RoomSwitching {}
     struct RoomDraft {
         var prompt = ""
         var photo: RoomPhotoInput?
-        var improved = false
         var threePreviews = false
         var displayName = ""
     }
@@ -173,6 +172,7 @@ extension Engine: RoomSwitching {}
         var roomsRemaining: Int
         var kind: String
         var sourceRoomURL: URL?
+        var referenceUsesPalette = false
 
         var selectedPreview: RemoteRoomPreviewItem? {
             previews.first(where: { $0.previewId == selectedPreviewId }) ?? previews.last
@@ -561,10 +561,10 @@ extension Engine: RoomSwitching {}
                     case .create:
                         sourceURL = nil
                         if let input {
-                            session = try await remote.createPreview(
+                            session = try await remote.createReferencePreview(
                                 photoURL: input,
                                 hint: prompt.isEmpty ? nil : prompt,
-                                improved: draft.improved
+                                count: draft.threePreviews ? 3 : 1
                             )
                         } else {
                             session = try await remote.createPreview(prompt: prompt, count: draft.threePreviews ? 3 : 1)
@@ -585,7 +585,8 @@ extension Engine: RoomSwitching {}
                         maxPreviews: session.maxPreviews,
                         roomsRemaining: remaining,
                         kind: session.kind,
-                        sourceRoomURL: sourceURL
+                        sourceRoomURL: sourceURL,
+                        referenceUsesPalette: session.referenceUsesPalette
                     )
                     if let left = session.roomsRemaining { remoteRoomsRemaining = left }
                     syncRemoteRoomsRemaining()

@@ -6,6 +6,17 @@ A complete, working CC0 reference room is included in `examples/sample-room/`.
 
 ---
 
+## Make a room from a reference
+
+In **New Room**, attach an image and optionally describe what you want to keep or change. A room photo, landscape, palette, object or design screenshot can all serve as references. Choose one preview or three from the same request.
+
+- “Keep it like the photo, just clear the clutter” keeps the framing, room, furnishings and light as close as possible.
+- “Invent a colonial-style country house with this view” uses the landscape through the windows of a new room.
+- “Use only the colours” uses the palette while allowing a different layout, furnishings and materials.
+- With no description, Little Set uses the image as inspiration for a room designed for video calls.
+
+The Mac checks the reference and covers people it detects before upload. If people cover much of the image, Little Set can use an abstract palette instead and shows this on the review screen. If the Mac can't verify or safely cover the visible people, it asks for another image.
+
 ## Where to put custom rooms
 
 Drop any valid room folder into:

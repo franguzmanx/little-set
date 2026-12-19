@@ -90,6 +90,7 @@ struct RemoteRoomPreviewSession: Sendable, Equatable {
     let needsExtend: Bool
     let roomsRemaining: Int?
     let packs: [RemoteRoomPackOption]
+    var referenceUsesPalette = false
 }
 
 /// Response snapshot from GET /api/rooms/balance.
@@ -101,9 +102,16 @@ struct RemoteRoomBalance: Sendable, Equatable {
     let packs: [RemoteRoomPackOption]
 }
 
-/// Local on-device check that refuses photos containing a person before anything leaves the Mac.
+/// Photo privacy checks run on the Mac before any image is uploaded.
 protocol LocalPhotoPersonDetector: Sendable {
     func containsPerson(in imageData: Data) throws -> Bool
+    func privacyRegions(in imageData: Data) throws -> [CGRect]
+}
+
+extension LocalPhotoPersonDetector {
+    func privacyRegions(in imageData: Data) throws -> [CGRect] {
+        try containsPerson(in: imageData) ? [CGRect(x: 0, y: 0, width: 1, height: 1)] : []
+    }
 }
 
 /// Uses Apple Vision (human body and face detection) on-device to block photos with a person in frame.
@@ -119,6 +127,27 @@ struct VisionPhotoPersonDetector: LocalPhotoPersonDetector {
     }
 
     func containsPerson(in imageData: Data) throws -> Bool {
+        let (humans, faces) = try detections(in: imageData)
+        return humans.contains { $0.confidence >= minConfidence && $0.boundingBox.width * $0.boundingBox.height >= minHumanArea }
+            || faces.contains { $0.confidence >= minConfidence && $0.boundingBox.width * $0.boundingBox.height >= minFaceArea }
+    }
+
+    func privacyRegions(in imageData: Data) throws -> [CGRect] {
+        let (humans, faces) = try detections(in: imageData)
+        let bodies = humans.map(\.boundingBox)
+        var regions = bodies.map { $0.insetBy(dx: -max(0.025, $0.width * 0.25), dy: -max(0.025, $0.height * 0.20)) }
+        for face in faces.map(\.boundingBox) {
+            let head = face.insetBy(dx: -max(0.025, face.width * 0.60), dy: -max(0.025, face.height * 0.55))
+            if regions.contains(where: { $0.contains(head) }) { continue }
+            // A face without a body result might belong to a person partly outside the frame.
+            // Cover the figure below it too, instead of masking just the visible face.
+            regions.append(CGRect(x: head.minX - face.width, y: 0,
+                                  width: head.width + 2 * face.width, height: head.maxY))
+        }
+        return regions
+    }
+
+    private func detections(in imageData: Data) throws -> ([VNHumanObservation], [VNFaceObservation]) {
         guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
               CGImageSourceGetCount(source) > 0,
               CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else {
@@ -146,14 +175,7 @@ struct VisionPhotoPersonDetector: LocalPhotoPersonDetector {
         } catch {
             throw RoomMakerError.photoUnusable("")
         }
-        let hasHuman = (humans.results ?? []).contains { obs in
-            obs.confidence >= minConfidence && (obs.boundingBox.width * obs.boundingBox.height) >= minHumanArea
-        }
-        if hasHuman { return true }
-        let hasFace = (faces.results ?? []).contains { obs in
-            obs.confidence >= minConfidence && (obs.boundingBox.width * obs.boundingBox.height) >= minFaceArea
-        }
-        return hasFace
+        return (humans.results ?? [], faces.results ?? [])
     }
 }
 
@@ -284,6 +306,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     private struct CheckedPhotoPayload {
         let base64: String
         let mimeType: String
+        var usesPalette = false
     }
 
     private struct PreviewRequestPayload: Encodable {
@@ -300,6 +323,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         var sourceDayMimeType: String?
         var aspectRatio: String?
         var previewCount: Int?
+        var referencePaletteOnly: Bool?
     }
 
     private struct PreviewAssetDTO: Decodable {
@@ -495,6 +519,17 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         return try await postPreview(.init(kind: improved ? "photo_improved" : "photo", prompt: prompt,
                                            photoBase64: photo.base64, photoMimeType: photo.mimeType,
                                            localPersonCheckPassed: true, aspectRatio: aspectRatio))
+    }
+
+    func createReferencePreview(photoURL: URL, hint: String?, count: Int = 1) async throws -> RemoteRoomPreviewSession {
+        let prompt = try Self.optionalPrompt(hint)
+        let photo = try await prepareCheckedPhoto(from: photoURL, redactingPeople: true)
+        var session = try await postPreview(.init(kind: "reference", prompt: prompt, photoBase64: photo.base64,
+                                                  photoMimeType: photo.mimeType, localPersonCheckPassed: true,
+                                                  previewCount: count == 1 ? nil : count,
+                                                  referencePaletteOnly: photo.usesPalette ? true : nil))
+        session.referenceUsesPalette = photo.usesPalette
+        return session
     }
 
     func createEditPreview(sourceRoomURL: URL, prompt: String,
@@ -723,7 +758,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         guard width > 0, height > 0, width <= 32_000_000 / height else { throw RoomMakerError.payloadTooLarge }
     }
 
-    private func prepareCheckedPhoto(from photoURL: URL) async throws -> CheckedPhotoPayload {
+    private func prepareCheckedPhoto(from photoURL: URL, redactingPeople: Bool = false) async throws -> CheckedPhotoPayload {
         guard photoURL.isFileURL, let handle = try? FileHandle(forReadingFrom: photoURL) else {
             throw RoomMakerError.photoUnusable("")
         }
@@ -732,6 +767,12 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             throw RoomMakerError.photoUnusable("")
         }
         try Self.validatePhoto(data)
+        if redactingPeople {
+            let sanitized = try await prepareReferencePixels(data)
+            try Self.validatePhoto(sanitized.data)
+            return CheckedPhotoPayload(base64: sanitized.data.base64EncodedString(), mimeType: "image/jpeg",
+                                       usesPalette: sanitized.usesPalette)
+        }
         let mime: String
         if data.starts(with: [0xFF, 0xD8, 0xFF]) {
             mime = "image/jpeg"
@@ -746,6 +787,90 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         }
         if try configuration.personDetector.containsPerson(in: data) { throw RoomMakerError.personInPhoto("") }
         return CheckedPhotoPayload(base64: data.base64EncodedString(), mimeType: mime)
+    }
+
+    private func prepareReferencePixels(_ data: Data) async throws -> (data: Data, usesPalette: Bool) {
+        do {
+            // Normalize EXIF orientation and drop metadata before Vision or the outbound request.
+            let upright = try await RoomPhotoInput.jpeg(from: data)
+            let detector = configuration.personDetector
+            let regions = try detector.privacyRegions(in: upright)
+            guard !regions.isEmpty else { return (upright, false) }
+            guard let source = CGImageSourceCreateWithData(upright as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: nil, width: image.width, height: image.height,
+                                          bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            else { throw RoomMakerError.referencePrivacy }
+            let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            let transform = CGAffineTransform(scaleX: bounds.width, y: bounds.height)
+            let covers = regions.map { $0.applying(transform).integral.intersection(bounds) }
+            guard covers.allSatisfy({ !$0.isNull && !$0.isEmpty }) else { throw RoomMakerError.referencePrivacy }
+            let coverage = Self.coveredArea(covers) / (bounds.width * bounds.height)
+            guard coverage < 0.90 else { throw RoomMakerError.referencePrivacy }
+            context.draw(image, in: bounds)
+            context.setFillColor(red: 0.48, green: 0.48, blue: 0.48, alpha: 1)
+            context.fill(covers)
+            guard let masked = context.makeImage() else { throw RoomMakerError.referencePrivacy }
+            let usesPalette = coverage > 0.55
+            let output = usesPalette ? try Self.referencePalette(from: masked, space: space) : masked
+            let bytes = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil)
+            else { throw RoomMakerError.referencePrivacy }
+            CGImageDestinationAddImage(destination, output, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { throw RoomMakerError.referencePrivacy }
+            let safe = bytes as Data
+            guard try detector.privacyRegions(in: safe).isEmpty else { throw RoomMakerError.referencePrivacy }
+            return (safe, usesPalette)
+        } catch {
+            throw RoomMakerError.referencePrivacy
+        }
+    }
+
+    static func coveredArea(_ rectangles: [CGRect]) -> CGFloat {
+        let edges = Set(rectangles.flatMap { [$0.minX, $0.maxX] }).sorted()
+        var area: CGFloat = 0
+        for (left, right) in zip(edges, edges.dropFirst()) {
+            let spans = rectangles.filter { $0.minX < right && left < $0.maxX }.sorted { $0.minY < $1.minY }
+            var top: CGFloat = 0
+            for span in spans {
+                area += max(0, span.maxY - max(top, span.minY)) * (right - left)
+                top = max(top, span.maxY)
+            }
+        }
+        return area
+    }
+
+    private static func referencePalette(from masked: CGImage, space: CGColorSpace) throws -> CGImage {
+        // A low-resolution aggregate removes all recognizable detail. Quantiles
+        // discard the input layout, and no original pixel is reused as an image.
+        let side = 8
+        let bitmap = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let sample = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                     bytesPerRow: side * 4, space: space, bitmapInfo: bitmap),
+              let palette = CGContext(data: nil, width: 240, height: 80, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space, bitmapInfo: bitmap)
+        else { throw RoomMakerError.referencePrivacy }
+        sample.interpolationQuality = .high
+        sample.draw(masked, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let buffer = sample.data?.assumingMemoryBound(to: UInt8.self) else { throw RoomMakerError.referencePrivacy }
+        let sampled = (0 ..< side * side).map { i in
+            (Int(buffer[i * 4]), Int(buffer[i * 4 + 1]), Int(buffer[i * 4 + 2]))
+        }
+        let colours = sampled.filter { rgb in [rgb.0, rgb.1, rgb.2].contains { abs($0 - 122) > 8 } }
+            .sorted { 3 * $0.0 + 6 * $0.1 + $0.2 < 3 * $1.0 + 6 * $1.1 + $1.2 }
+        guard colours.count >= 6 else { throw RoomMakerError.referencePrivacy }
+        for index in 0 ..< 3 {
+            let stripe = colours[index * colours.count / 3 ..< (index + 1) * colours.count / 3]
+            let average = stripe.reduce((0, 0, 0)) { ($0.0 + $1.0, $0.1 + $1.1, $0.2 + $1.2) }
+            let divisor = CGFloat(stripe.count) * 255
+            palette.setFillColor(red: CGFloat(average.0) / divisor, green: CGFloat(average.1) / divisor,
+                                 blue: CGFloat(average.2) / divisor, alpha: 1)
+            palette.fill(CGRect(x: index * 80, y: 0, width: 80, height: 80))
+        }
+        guard let image = palette.makeImage() else { throw RoomMakerError.referencePrivacy }
+        return image
     }
 
     private func postPreview(_ payload: PreviewRequestPayload) async throws -> RemoteRoomPreviewSession {
@@ -965,7 +1090,8 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         switch code {
         case "room_too_large", "storage_full": return .roomTooLarge
         case "empty_prompt": return .emptyPrompt
-        case "invalid_payload": return .photoUnusable("")
+        case "invalid_payload", "photo_rejected": return .photoUnusable("")
+        case "preview_rejected": return .generationFailed("")
         case "upgrade_required", "paid_plan_required", "no_rooms_remaining", "no_credits_remaining",
              "insufficient_credits", "no_credits", "payment_required":
             return .upgradeRequired

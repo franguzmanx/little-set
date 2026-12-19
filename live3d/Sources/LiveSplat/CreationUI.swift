@@ -150,18 +150,14 @@ private struct RoomComposer: View {
                     }
                 }
             }
-            TextField(L10n.t(mode.editing ? "maker.editPrompt" : "maker.prompt"), text: $model.draft.prompt, axis: .vertical)
+            TextField(L10n.t(mode.editing ? "maker.editPrompt" : model.draft.photo != nil ? "maker.reference.instruction" : "maker.prompt"), text: $model.draft.prompt, axis: .vertical)
                 .lineLimit(4...6).textFieldStyle(.plain).padding(10)
                 .background(.background, in: .rect(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(.quaternary))
                 .disabled(busy)
             if model.maker is RemoteRoomMaker {
                 if !mode.editing {
-                    if model.draft.photo != nil {
-                        Toggle(L10n.t("maker.improve"), isOn: $model.draft.improved).disabled(busy)
-                    } else {
-                        Toggle(L10n.t("maker.preview.three"), isOn: $model.draft.threePreviews).disabled(busy)
-                    }
+                    Toggle(L10n.t("maker.preview.three"), isOn: $model.draft.threePreviews).disabled(busy)
                 }
                 Text(L10n.t("ui.reserve")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -173,9 +169,6 @@ private struct RoomComposer: View {
                             Section(L10n.t("maker.guidance")) {
                                 Button(L10n.t("maker.take")) { model.submitRoom(prompt: model.draft.prompt, photo: .camera) }
                                     .disabled(model.displayedRoomsRemaining == 0)
-                                if model.maker is RemoteRoomMaker {
-                                    Toggle(L10n.t("maker.improve"), isOn: $model.draft.improved)
-                                }
                             }
                         }
                     } label: {
@@ -288,6 +281,9 @@ private struct PreviewPicker: View {
                 Text(L10n.t("maker.preview.title")).font(.title2.bold())
                 Spacer()
                 Text(L10n.f("maker.preview.tries", preview.previewsUsed, preview.maxPreviews)).foregroundStyle(.secondary)
+            }
+            if preview.referenceUsesPalette {
+                Text(L10n.t("maker.reference.palette")).foregroundStyle(.secondary)
             }
             if let selected = preview.selectedPreview, let image = NSImage(data: selected.imageData) {
                 Image(nsImage: image).resizable().scaledToFit()

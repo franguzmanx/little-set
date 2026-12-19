@@ -38,7 +38,7 @@ struct CreatedRoomResult: Sendable {
 enum RoomMakerError: Error, LocalizedError, Equatable {
     case personInPhoto(String), policyRefused(String), promptTooLong(maxCharacters: Int), emptyPrompt
     case networkUnavailable(String), cancelled, generationFailed(String), noCreditsRemaining, comingSoon
-    case photoUnusable(String)
+    case photoUnusable(String), referencePrivacy
     case upgradeRequired, signInRequired, rateLimited
     case previewLimitReached(used: Int, max: Int)
     case payloadTooLarge, roomTooLarge, accessDenied, expiredTicket, notFound, conflict, expired, jobExpired
@@ -58,6 +58,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .comingSoon: return L10n.t("maker.soon")
         case .incompleteVariants: return L10n.t("maker.preview.incomplete")
         case .photoUnusable: return L10n.t("maker.photoBad")
+        case .referencePrivacy: return L10n.t("maker.reference.privacy")
         case .upgradeRequired: return L10n.t("maker.upgrade")
         case .signInRequired: return L10n.t("maker.signIn")
         case .rateLimited: return L10n.t("maker.rateLimit")
@@ -785,6 +786,7 @@ struct CreationNotice: Equatable {
         case .networkUnavailable: return make(.connection, "connection", L10n.t("maker.network"), [.retry])
         case .personInPhoto: return make(.person, "person", L10n.t("maker.person"), [.choosePhoto])
         case .photoUnusable: return make(.photo, "photo", L10n.t("maker.photoBad"), [.choosePhoto])
+        case .referencePrivacy: return make(.photo, "photo", L10n.t("maker.reference.privacy"), [.choosePhoto])
         case .policyRefused: return make(.wording, "wording", L10n.t("maker.policy"), [.editDescription])
         case .promptTooLong(let limit): return make(.tooLong, "long", L10n.f("maker.long", limit), [.editDescription])
         case .emptyPrompt: return make(.empty, "empty", L10n.t("maker.empty"), [.editDescription])
