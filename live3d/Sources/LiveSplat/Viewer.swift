@@ -529,19 +529,16 @@ private struct CameraOptions: View {
                 }.labelsHidden().pickerStyle(.segmented).controlSize(.large)
             }
             VStack(spacing: 4) {
-                HStack {
-                    Text(L10n.t("ui.zoom_camera")).font(.headline)
-                    Spacer()
-                    Text(model.zoom.formatted(.number.precision(.fractionLength(0...2))) + "×").foregroundStyle(.secondary)
-                }
+                framingHeader("ui.zoom_camera", symbol: "crop",
+                              value: model.zoom.formatted(.number.precision(.fractionLength(0...2))) + "×")
                 Slider(value: Binding(get: { model.zoom }, set: model.setZoom), in: ManualZoom.range)
                     .accessibilityLabel(L10n.t("ui.zoom_camera")).disabled(model.engineCamera.isEmpty)
             }
-            framingSlider("ui.zoom_background", value: model.layerFraming.backgroundScale(cameraScale: model.zoom),
+            framingSlider("ui.zoom_background", symbol: "photo", value: model.layerFraming.backgroundScale(cameraScale: model.zoom),
                           range: 1...(model.zoom * LayerFraming.roomRange.upperBound), reset: model.zoom) {
                 model.setLayerFraming(room: $0 / model.zoom)
             }
-            framingSlider("ui.zoom_person", value: model.layerFraming.person, range: LayerFraming.personRange, reset: 1) {
+            framingSlider("ui.zoom_person", symbol: "person.crop.square", value: model.layerFraming.person, range: LayerFraming.personRange, reset: 1) {
                 model.setLayerFraming(person: $0)
             }
             Divider()
@@ -555,23 +552,39 @@ private struct CameraOptions: View {
         }.padding(18).frame(width: 292)
     }
 
-    private func framingSlider(_ key: String, value: Double, range: ClosedRange<Double>, reset: Double,
-                               set: @escaping (Double) -> Void) -> some View {
-        VStack(spacing: 4) {
-            HStack {
-                Text(L10n.t(key)).font(.headline)
-                Spacer()
-                Text(value.formatted(.percent.precision(.fractionLength(0))))
-                    .foregroundStyle(.secondary).monospacedDigit()
-                Button {
-                    set(reset)
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
+    private func framingHeader(_ key: String, symbol: String, value: String, canReset: Bool = false,
+                               reset: (() -> Void)? = nil) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+            Text(L10n.t(key)).font(.headline)
+            Spacer(minLength: 4)
+            Text(value).foregroundStyle(.secondary).monospacedDigit()
+            if let reset {
+                Button(action: reset) {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 18)
                 }
                 .buttonStyle(.plain)
                 .help(L10n.t("ui.zoom_reset"))
                 .accessibilityLabel(L10n.f("ui.zoom_reset_named", L10n.t(key)))
-                .disabled(value == reset)
+                .disabled(!canReset)
+            } else {
+                Color.clear.frame(width: 18, height: 0).accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func framingSlider(_ key: String, symbol: String, value: Double, range: ClosedRange<Double>, reset: Double,
+                               set: @escaping (Double) -> Void) -> some View {
+        VStack(spacing: 4) {
+            framingHeader(key, symbol: symbol,
+                          value: value.formatted(.percent.precision(.fractionLength(0))),
+                          canReset: value != reset) {
+                set(reset)
             }
             Slider(value: Binding(get: { value }, set: set), in: range, step: 0.01)
                 .accessibilityLabel(L10n.t(key))
