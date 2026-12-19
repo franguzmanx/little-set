@@ -30,6 +30,13 @@ public final class AccountService {
     /// The website's account page, where the person buys Little Set.
     public var accountPageURL: URL? { config?.baseURL.appendingPathComponent("account") }
 
+    public func checkoutURL(language: AppLanguage) -> URL? {
+        guard isSignedIn, !mayUseCallCamera, var url = config?.baseURL else { return nil }
+        if language == .es { url.appendPathComponent("es") }
+        url.appendPathComponent("account")
+        return url.appending(queryItems: [URLQueryItem(name: "checkout", value: "1")])
+    }
+
     /// The only question the app asks: may this Mac send the room to the camera that calls read? True only when bought
     /// (or a subscription is confirmed or in its grace).
     public var mayUseCallCamera: Bool { plan.isUnlimited }

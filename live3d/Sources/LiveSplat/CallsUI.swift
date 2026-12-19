@@ -9,7 +9,7 @@ extension AppUIModel {
 
     @MainActor var callsTitle: String {
         if callCameraLive { return L10n.t("calls.sending") }
-        if !callsUnlocked { return L10n.t("calls.use") }
+        if !callsUnlocked { return L10n.t(on ? "calls.useBackground" : "calls.use") }
         switch callCamera {
         case .ready: return L10n.t("calls.ready")
         case .installing: return L10n.t("settings.status_installing")
@@ -28,7 +28,10 @@ struct CallsButton: View {
         Button {
             if model.callCameraLive || (model.callsUnlocked && model.callCamera == .ready) {
                 model.showsGuide.toggle()
-            } else { model.showsCallsSheet = true }
+            } else {
+                if !model.callsUnlocked && !model.readOnly { usage.record("call_intent") }
+                model.showsCallsSheet = true
+            }
         } label: {
             HStack(spacing: 6) {
                 if model.callCameraLive { Circle().fill(.green).frame(width: 8, height: 8) }
@@ -51,6 +54,7 @@ struct CallsButton: View {
 struct CallsSheet: View {
     @Environment(AppUIModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State private var authorizing = false
     private var account: AccountService { AppAccount.shared }
 
     var body: some View {
@@ -59,12 +63,12 @@ struct CallsSheet: View {
                 HStack(spacing: 14) {
                     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 54, height: 54)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(L10n.t("calls.license")).font(.title2.bold())
+                        Text(L10n.t(model.on ? "calls.backgroundLicense" : "calls.license")).font(.title2.bold())
                         Text(L10n.t("calls.price")).font(.headline)
                     }
                 }
                 Text(L10n.t("calls.includes"))
-                Text(L10n.t("calls.browser")).foregroundStyle(.secondary)
+                Text(L10n.t(account.isSignedIn ? "calls.browser" : "calls.signInBrowser")).foregroundStyle(.secondary)
                 if let message = account.message { Text(message).foregroundStyle(.secondary) }
                 HStack {
                     Button(L10n.t("calls.restore")) { authorize(buy: false) }.buttonStyle(.link)
@@ -73,7 +77,7 @@ struct CallsSheet: View {
                     Button(L10n.t("maker.cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
                     Button(L10n.t(account.isSignedIn ? "calls.buy" : "calls.signBuy")) { authorize(buy: true) }
                         .keyboardShortcut(.defaultAction)
-                }.disabled(account.isWorking)
+                }.disabled(authorizing || account.isWorking)
             } else {
                 Text(setupTitle).font(.title2.bold())
                 Text(setupDetail)
@@ -135,14 +139,16 @@ struct CallsSheet: View {
     }
 
     private func authorize(buy: Bool) {
-        guard !model.readOnly else { return }
+        guard !model.readOnly, !authorizing, !account.isWorking else { return }
+        authorizing = true
+        if buy { usage.record("buy_clicked", ["source": "calls"]) }
         Task {
+            defer { authorizing = false }
             if !account.isSignedIn {
                 await account.signIn()
                 if account.isSignedIn { usage.record("signed_in") }
             } else if !buy { await account.refreshNow() }
-            if buy && account.isSignedIn && !account.mayUseCallCamera, let url = account.accountPageURL {
-                usage.record("buy_clicked")
+            if buy, let url = account.checkoutURL(language: AppLanguage.current) {
                 NSWorkspace.shared.open(url)
             }
         }

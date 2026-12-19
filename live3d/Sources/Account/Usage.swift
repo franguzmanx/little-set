@@ -9,7 +9,8 @@ import Foundation
 
 public final class UsageReporter: @unchecked Sendable {
     public static let events: Set<String> = [
-        "app_opened", "camera_permission", "room_picked", "call_camera_on", "buy_clicked", "signed_in",
+        "app_opened", "camera_permission", "preview_ready", "room_picked", "call_intent",
+        "call_camera_on", "buy_clicked", "signed_in",
         "app_error", "app_crash"
     ]
     enum Key {
@@ -138,11 +139,21 @@ public final class UsageReporter: @unchecked Sendable {
     }
 
     /// The app started. `first` is "yes" only the first time on this Mac.
-    public func recordOpened() {
-        guard active, isOn else { return }
+    @discardableResult
+    public func recordOpened() -> Bool? {
+        guard active, isOn else { return nil }
         let before = defaults.bool(forKey: Key.opened)
         defaults.set(true, forKey: Key.opened)
         record("app_opened", ["first": before ? "no" : "yes"])
+        return !before
+    }
+
+    public func recordPreviewReady(elapsed: TimeInterval, cameraElapsed: TimeInterval, first: Bool) {
+        recordOncePerLaunch("preview_ready", [
+            "elapsed_ms": String(Int(elapsed * 1000)),
+            "camera_ms": String(Int(cameraElapsed * 1000)),
+            "first": first ? "yes" : "no",
+        ])
     }
 
     private func installID() -> String {

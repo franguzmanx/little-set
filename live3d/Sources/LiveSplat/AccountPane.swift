@@ -10,7 +10,7 @@ import LittleSetAccount
 let usage = UsageReporter(
     endpoint: AccountConfig.littleSet.baseURL.appendingPathComponent("api/app-event"),
     active: isOfficialBuild && productUI && !UIShot.active && ProcessInfo.processInfo.environment["SHOT"] == nil,
-    context: ["app": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
+    context: ["activation_schema": "1", "app": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
               "macos": { v in "\(v.majorVersion).\(v.minorVersion)" }(ProcessInfo.processInfo.operatingSystemVersion)])
 
 @MainActor
@@ -110,8 +110,11 @@ struct PurchaseSection: View {
                         Spacer()
                         if account.isWorking { ProgressView().controlSize(.small) }
                         Button(L10n.t("account.check_again")) { Task { await account.refreshNow() } }.disabled(account.isWorking)
-                        if let url = account.accountPageURL {
-                            Button(L10n.t("account.buy")) { usage.record("buy_clicked"); NSWorkspace.shared.open(url) }
+                        if let url = account.checkoutURL(language: AppLanguage.current) {
+                            Button(L10n.t("account.buy")) {
+                                usage.record("buy_clicked", ["source": "settings"])
+                                NSWorkspace.shared.open(url)
+                            }.disabled(account.isWorking)
                         }
                     }
                 }

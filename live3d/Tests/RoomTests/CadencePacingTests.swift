@@ -301,7 +301,7 @@ final class CadencePacingTests: XCTestCase {
             XCTAssertTrue(reader)
             deliveredCount += 1
             if deliveredCount == 6 { deliveredAll.fulfill() }
-            return true
+            return (preview, true)
         }
         defer { playout.reset() }
         playout.consumers(preview: true, reader: true)

@@ -15,6 +15,7 @@ import simd
 import CoreML
 import LittleSetAccount
 
+private let appOpenedAt = CACurrentMediaTime()
 let flags = Set(CommandLine.arguments.filter { $0.hasPrefix("--") })
 // --splat <room.lroom>: the same room as Gaussian splats (SplatRoom.swift). Its path is the flag's value, not a positional argument.
 let splatAt = CommandLine.arguments.firstIndex(of: "--splat").flatMap { $0 + 1 < CommandLine.arguments.count ? $0 + 1 : nil }
@@ -3256,9 +3257,10 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
     lazy var playout = FramePlayout(metered: frameMeter != nil) { [weak self] buffer, preview, reader in
-        guard let self else { return false }
-        if preview { self.previewRenderer?.enqueuePreview(buffer) }
-        return !reader || !self.vcam.unlocked || self.vcam.send(buffer)      // the call camera needs a purchase; the preview never does
+        guard let self else { return (false, false) }
+        let previewEnqueued = preview && self.previewRenderer?.enqueuePreview(buffer) == true
+        let readerAccepted = !reader || !self.vcam.unlocked || self.vcam.send(buffer)
+        return (previewEnqueued, readerAccepted)
     }
 
     private var metalOutput: MetalRoomOutput?
@@ -3302,7 +3304,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         return out
     }
 
-    func present(_ image: CIImage, like source: CMSampleBuffer) {
+    func present(_ image: CIImage, like source: CMSampleBuffer, composited: Bool = false) {
         let useMetal = MetalRoomOutput.requested
         let boundaryInputs = useMetal && !metalFailed && metalOutput != nil ? stage?.takeBoundaryInputs() : nil
         let liveOutput = previewRenderer != nil || clockedOutput
@@ -3335,7 +3337,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                             ciContext.render(image, to: fallback, bounds: CGRect(x: 0, y: 0, width: W, height: H), colorSpace: self.sRGB)
                             delivered = fallback
                         }
-                        self.publish(delivered, source)
+                        self.publish(delivered, source, composited: composited)
                     }
                 }
             }
@@ -3364,12 +3366,12 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         ciContext.render(image, to: fallbackPB, bounds: CGRect(x: 0, y: 0, width: W, height: H), colorSpace: sRGB)
         frameMeter?.finish("CI output", since: startRender)
         if useMetal {
-            outputReady(index) { self.publish(fallbackPB, source) }
+            outputReady(index) { self.publish(fallbackPB, source, composited: composited) }
         } else {
-            publish(fallbackPB, source)
+            publish(fallbackPB, source, composited: composited)
         }
     }
-    private func publish(_ pb: CVPixelBuffer, _ source: CMSampleBuffer) {
+    private func publish(_ pb: CVPixelBuffer, _ source: CMSampleBuffer, composited: Bool) {
         let isNV12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         var fmt: CMVideoFormatDescription?
         if isNV12 {
@@ -3406,7 +3408,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             onPresent(presentPB, timing.presentationTimeStamp)
         }
         if clockedOutput {
-            playout.offer(buf, nextFit: wasRenderingRoom ? stage?.nextLensTime ?? .infinity : .infinity,
+            playout.offer(buf, composited: composited, nextFit: wasRenderingRoom ? stage?.nextLensTime ?? .infinity : .infinity,
                           fitCost: stage?.lastLensCost ?? 0)
         }
         else { previewRenderer?.enqueuePreview(buf) }
@@ -4242,7 +4244,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             onReplayOptics?(st, pts)
             st.measureBandwidth(camera: nativeCamera.map { CIImage(cvPixelBuffer: $0) } ?? frame,
                                 people: cameraPeople, time: pts, renderQueue: queue)
-            present(comp, like: sampleBuffer)
+            present(comp, like: sampleBuffer, composited: true)
             st.submitEdgeHistory(meter:frameMeter)
             if st.tapOn { onTaps?(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), st.taps) }
             let t = CACurrentMediaTime()
@@ -4383,7 +4385,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let blend = CIFilter.blendWithRedMask(); blend.inputImage = person; blend.backgroundImage = bg; blend.maskImage = matte
         let composite = blend.outputImage!.cropped(to: frame.extent)
         let shown = composite
-        present(shown, like: sampleBuffer)
+        present(shown, like: sampleBuffer, composited: true)
         let t = CACurrentMediaTime()
         if t - lastFps > 1 {
             fps = Double(fpsCount) / (t - lastFps); fpsCount = 0; lastFps = t
@@ -4610,22 +4612,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if productUI { installProductUI(self, directory: initialDirectory, picture: view, bench: [hud, notice, map]) }      // the real window (AppUI.swift); BENCH=1 keeps the bench
         if startCapture(self) { return }             // SHOT=<png>: a generated person in, one picture of the window out; the camera is never opened
         CrashDiagnostics.shared.start()
-        usage.recordOpened()
+        let firstOpen = usage.recordOpened()
         let startCamera = { [weak self] in
             guard let self else { return }
             AVCaptureDevice.requestAccess(for: .video) { ok in
+                let authorizedAt = CACurrentMediaTime()
                 if access == .notDetermined {
                     usage.record("camera_permission", ["result": ok ? "allowed" : "denied"])
                     if ok { DispatchQueue.main.async { resumeCallCamera(self.engine.vcam) } }
                 }
+                let previewFirstOpen = ok && usage.isOn ? firstOpen : nil
                 DispatchQueue.main.async { self.engine.onControlsChange?() }
-                if ok {
-                    self.engine.queue.async {
-                        self.engine.start()
-                        self.engine.watchCameras { t in DispatchQueue.main.async { self.say(t) } }
-                        DispatchQueue.main.async { self.engine.onControlsChange?() }
+                guard ok else { logLine("ERROR camera permission denied"); return }
+                self.engine.queue.async {
+                    if let firstOpen = previewFirstOpen, let renderer = self.engine.previewRenderer {
+                        self.engine.playout.watchFirstComposite(renderer: renderer) { [weak view = view] displayedAt in
+                            guard let view, view.window?.occlusionState.contains(.visible) == true,
+                                  !view.isHiddenOrHasHiddenAncestor else { return false }
+                            usage.recordPreviewReady(elapsed: displayedAt - appOpenedAt,
+                                                     cameraElapsed: displayedAt - authorizedAt, first: firstOpen)
+                            return true
+                        }
                     }
-                } else { logLine("ERROR camera permission denied") }
+                    self.engine.start()
+                    self.engine.watchCameras { t in DispatchQueue.main.async { self.say(t) } }
+                    DispatchQueue.main.async { self.engine.onControlsChange?() }
+                }
             }
         }
         if productUI && access == .notDetermined {

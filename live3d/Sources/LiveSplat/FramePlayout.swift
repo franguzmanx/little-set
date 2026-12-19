@@ -1,15 +1,98 @@
 // Preview and virtual readers receive the same immutable surface on one host clock.
 import AVFoundation
 import QuartzCore
+import IOSurface
 
 extension AVSampleBufferVideoRenderer {
     /// Playout already paced this image. Keep timing and attachments private to the call stream.
-    func enqueuePreview(_ buffer: CMSampleBuffer) {
+    @discardableResult
+    func enqueuePreview(_ buffer: CMSampleBuffer) -> Bool {
         if status == .failed || requiresFlushToResumeDecoding { flush() }
         guard isReadyForMoreMediaData, let sample = try? CMSampleBuffer(copying: buffer),
-              !sample.sampleAttachments.isEmpty else { return }
+              !sample.sampleAttachments.isEmpty else { return false }
         sample.sampleAttachments[0][.displayImmediately] = true
         enqueue(sample)
+        return true
+    }
+}
+
+// Owned by the playout queue. Retain only the most recent enqueued composites
+// until the renderer confirms one of them or the first display attempt expires.
+final class PreviewCompositeWatch {
+    private let queue: DispatchQueue
+    private let renderer: AVSampleBufferVideoRenderer
+    private let report: @MainActor (Double) -> Bool
+    private let stop: () -> Void
+    private var candidates: [CVPixelBuffer] = []
+    private var deadline: Double?
+    private var visible = false
+    private var checking = false
+    private var confirming = false
+    private var waitForVisibility = false
+
+    init(queue: DispatchQueue, renderer: AVSampleBufferVideoRenderer,
+         report: @escaping @MainActor (Double) -> Bool, stop: @escaping () -> Void) {
+        self.queue = queue
+        self.renderer = renderer
+        self.report = report
+        self.stop = stop
+    }
+
+    func setVisible(_ visible: Bool) {
+        guard self.visible != visible else { return }
+        self.visible = visible
+        waitForVisibility = false
+        if !visible {
+            deadline = nil
+            candidates.removeAll()
+        }
+    }
+
+    func enqueued(_ pixel: CVPixelBuffer) {
+        guard visible, !confirming, !waitForVisibility else { return }
+        if deadline == nil { deadline = CACurrentMediaTime() + 1 }
+        candidates.append(pixel)
+        if candidates.count > 4 { candidates.removeFirst() }
+        scheduleCheck()
+    }
+
+    private func scheduleCheck() {
+        guard !checking else { return }
+        checking = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(8)) { [weak self] in self?.check() }
+    }
+
+    private func check() {
+        checking = false
+        guard let deadline else { return }
+        let now = CACurrentMediaTime()
+        guard now < deadline else {
+            candidates.removeAll()
+            stop()
+            return
+        }
+        let surface = renderer.displayedPixelBuffer().flatMap(Self.surfaceID)
+        guard let surface, candidates.contains(where: { Self.surfaceID($0) == surface }) else {
+            scheduleCheck()
+            return
+        }
+        self.deadline = nil
+        candidates.removeAll()
+        confirming = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let reported = self.report(now)
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                self.confirming = false
+                if reported { self.stop() }
+                else { self.waitForVisibility = self.visible }
+            }
+        }
+    }
+
+    private static func surfaceID(_ pixel: CVPixelBuffer) -> IOSurfaceID? {
+        CVPixelBufferGetIOSurface(pixel).map { IOSurfaceGetID($0.takeUnretainedValue()) }
     }
 }
 
@@ -18,7 +101,7 @@ final class FramePlayout {
     private static let maxFPS = 30.0
     private static let period = 1.0 / maxFPS // maximum presentation rate, independent of exposure
     private let safety = 0.0005 // leave time to retime and enqueue before the surface expires
-    private let deliver: (CMSampleBuffer, Bool, Bool) -> Bool
+    private let deliver: (CMSampleBuffer, Bool, Bool) -> (previewEnqueued: Bool, readerAccepted: Bool)
     private let metered: Bool
 
     struct Diagnostics: Equatable {
@@ -34,11 +117,14 @@ final class FramePlayout {
     // due at the tick and one successor. Capture surfaces never enter this queue.
     private struct Frame {
         let sample: CMSampleBuffer
+        let composited: Bool
         let ready, pts, nextFit, fitCost: Double
     }
     private var pending = [Frame]()
     private var displayed: Frame?
     private var preview = false, reader = false
+    private var previewWindowVisible = false
+    private var previewCompositeWatch: PreviewCompositeWatch?
     private let lock = NSLock()
     private var enabled = false, armed = false, wakeQueued = false
     private var targetFPS = maxFPS
@@ -62,7 +148,7 @@ final class FramePlayout {
     private var isPaced: Bool { targetFPS < Self.maxFPS - 1e-6 }
     private var effectiveInputPeriod: Double { isPaced ? max(inputPeriod, activePeriod) : inputPeriod }
 
-    init(metered: Bool, deliver: @escaping (CMSampleBuffer, Bool, Bool) -> Bool) {
+    init(metered: Bool, deliver: @escaping (CMSampleBuffer, Bool, Bool) -> (previewEnqueued: Bool, readerAccepted: Bool)) {
         self.metered = metered
         self.deliver = deliver
         pending.reserveCapacity(2)
@@ -99,10 +185,28 @@ final class FramePlayout {
         queue.sync {
             self.preview = preview
             self.reader = reader
+            previewCompositeWatch?.setVisible(preview && previewWindowVisible)
             lock.withLock {
                 enabled = preview || reader
                 if !enabled { clearLocked() }
             }
+        }
+    }
+
+    func setPreviewWindowVisible(_ visible: Bool) {
+        queue.async {
+            self.previewWindowVisible = visible
+            self.previewCompositeWatch?.setVisible(self.preview && visible)
+        }
+    }
+
+    func watchFirstComposite(renderer: AVSampleBufferVideoRenderer, report: @escaping @MainActor (Double) -> Bool) {
+        queue.async {
+            let watch = PreviewCompositeWatch(queue: self.queue, renderer: renderer, report: report) { [weak playout = self] in
+                playout?.previewCompositeWatch = nil
+            }
+            watch.setVisible(self.preview && self.previewWindowVisible)
+            self.previewCompositeWatch = watch
         }
     }
 
@@ -131,7 +235,7 @@ final class FramePlayout {
         }
     }
 
-    func offer(_ sample: CMSampleBuffer, nextFit: Double = .infinity, fitCost: Double = 0) {
+    func offer(_ sample: CMSampleBuffer, composited: Bool = false, nextFit: Double = .infinity, fitCost: Double = 0) {
         let now = CACurrentMediaTime()
         lock.withLock {
             guard enabled else { return }
@@ -139,7 +243,7 @@ final class FramePlayout {
                 pending.removeFirst()
                 overwritten += 1
             }
-            pending.append(Frame(sample:sample, ready:now, pts:sample.presentationTimeStamp.seconds,
+            pending.append(Frame(sample:sample, composited:composited, ready:now, pts:sample.presentationTimeStamp.seconds,
                                  nextFit:nextFit, fitCost:fitCost))
             if !armed {
                 armed = true
@@ -314,8 +418,11 @@ final class FramePlayout {
                 sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &output) == noErr,
                 let output else { return }
             deliveredCount += 1
-            let accepted = deliver(output, preview, reader)
-            if reader && metered && !accepted { refused += 1 }
+            let result = deliver(output, preview, reader)
+            if let watch = previewCompositeWatch, frame.composited, result.previewEnqueued, let pixel = output.imageBuffer {
+                watch.enqueued(pixel)
+            }
+            if reader && metered && !result.readerAccepted { refused += 1 }
         }
         guard metered else { return }
         let sent = CACurrentMediaTime()

@@ -69,6 +69,22 @@ struct ServiceTests {
         #expect(changes.current == [true, false])
     }
 
+    @Test func checkoutRequiresSignInAndUsesTheAppLanguage() async {
+        var api = FakeAPI()
+        api.exchangeResult = .success(grant(.free))
+        api.renewResult = .success(grant(.pro, interval: "once"))
+        let account = make(api)
+        #expect(account.checkoutURL(language: .en) == nil)
+        await account.signIn()
+        #expect(account.checkoutURL(language: .en)?.path == "/account")
+        #expect(account.checkoutURL(language: .es)?.path == "/es/account")
+        #expect(account.checkoutURL(language: .en)?.query == "checkout=1")
+        #expect(account.checkoutURL(language: .es)?.query == "checkout=1")
+        #expect(account.accountPageURL?.query == nil)
+        await account.refreshNow()
+        #expect(account.checkoutURL(language: .en) == nil)
+    }
+
     @Test("Becoming active asks at most once a minute, only when signed in and not bought")
     func activeRefresh() async {
         var api = FakeAPI(); api.exchangeResult = .success(grant(.free)); api.renewResult = .success(grant(.free))

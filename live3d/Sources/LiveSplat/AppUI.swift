@@ -1347,18 +1347,24 @@ func installProductUI(_ d: AppDelegate, directory: String, picture: PreviewSurfa
         let visibility = PreviewVisibility { visible in
             d.engine.queue.async { d.engine.previewVisible = visible; d.engine.updateCaptureDemand() }
         }
+        func updateVisibility(_ visible: Bool, immediate: Bool = false) {
+            if isOfficialBuild {
+                d.engine.queue.async { d.engine.playout.setPreviewWindowVisible(visible) }
+            }
+            visibility.update(visible, immediate: immediate)
+        }
         let nc = NotificationCenter.default
         for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didDeminiaturizeNotification] {
             nc.addObserver(forName: name, object: window, queue: .main) { _ in
-                visibility.update(window.occlusionState.contains(.visible) && !window.isMiniaturized)
+                updateVisibility(window.occlusionState.contains(.visible) && !window.isMiniaturized)
             }
         }
         for name in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification] {
             nc.addObserver(forName: name, object: window, queue: .main) { _ in
-                visibility.update(false, immediate: true)
+                updateVisibility(false, immediate: true)
             }
         }
-        visibility.update(window.occlusionState.contains(.visible))
+        updateVisibility(window.occlusionState.contains(.visible))
         // Back from the browser or System Settings: read the camera extension again, and pick up a purchase made in the browser
         // (signed in and not bought yet only, at most once a minute).
         nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak model] _ in

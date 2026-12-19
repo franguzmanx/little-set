@@ -52,7 +52,9 @@ import Testing
         r.record("buy_clicked")
         let old = body(sent.current[0])["id"] as? String
         r.isOn = false
-        r.record("buy_clicked"); r.recordOpened()
+        r.record("buy_clicked"); r.record("call_intent")
+        #expect(r.recordOpened() == nil)
+        r.recordPreviewReady(elapsed: 2, cameraElapsed: 1, first: true)
         #expect(sent.current.count == 1)
         #expect(defaults.string(forKey: UsageReporter.Key.id) == nil)
         r.isOn = true
@@ -65,6 +67,28 @@ import Testing
         reporter().recordOpened()
         let firsts = sent.current.map { (body($0)["props"] as? [String: String])?["first"] }
         #expect(firsts == ["yes", "no"])
+    }
+
+    @Test func previewUsesTheFirstOpenFlagAndCountsOncePerLaunch() throws {
+        let firstLaunch = reporter()
+        let first = try #require(firstLaunch.recordOpened())
+        firstLaunch.recordPreviewReady(elapsed: 1.25, cameraElapsed: 0.5, first: first)
+        firstLaunch.recordPreviewReady(elapsed: 2, cameraElapsed: 1.25, first: first)
+        firstLaunch.record("call_intent")
+        let secondLaunch = reporter()
+        let returning = try #require(secondLaunch.recordOpened())
+        secondLaunch.recordPreviewReady(elapsed: 0.75, cameraElapsed: 0.25, first: returning)
+
+        let events = sent.current.map(body)
+        #expect(events.compactMap { $0["event"] as? String } == [
+            "app_opened", "preview_ready", "call_intent", "app_opened", "preview_ready",
+        ])
+        let previews = events.filter { $0["event"] as? String == "preview_ready" }
+        #expect(previews.compactMap { $0["props"] as? [String: String] } == [
+            ["app": "0.1.0", "elapsed_ms": "1250", "camera_ms": "500", "first": "yes"],
+            ["app": "0.1.0", "elapsed_ms": "750", "camera_ms": "250", "first": "no"],
+        ])
+        #expect(Set(events.compactMap { $0["id"] as? String }).count == 1)
     }
 
     @Test func theCallCameraCountsOncePerLaunch() {
