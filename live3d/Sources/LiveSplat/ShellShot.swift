@@ -8,6 +8,9 @@
 // UI_SHOT=<png> UI_SCREEN=main|settings|menubar APPEARANCE=light|dark [ACCOUNT=free|pro] [RECORDING=1] [UI_WIDTH=<pt>]  LiveSplat <set> <out>
 //   menubar: the menu bar glyph as macOS tints a template image, on a light and a dark bar (no window at all).
 // UI_STATE=welcome|strip|your-rooms|camera|guide|calls|create|remote-preview|buy-rooms|making|ready|result
+// Debug room fixtures: UI_SCREEN=room-sheet UI_STATE=failed-composer|remote-preview.
+// UI_FAILURE=preview|service|connection|photo UI_REFUNDED=0|1 for failed-composer.
+// UI_EDIT_TEXT, UI_RENAME=1, UI_ROOM_NAME, UI_REVIEW_MAX_HEIGHT, UI_REVIEW_SCROLL=actions configure remote-preview.
 // UI_TOUR=<existing directory> records timestamped frames while moving through empty rooms.
 // UI_ROOMS_DIR can point at a catalog of public sample rooms, UI_CAMERA_FRAME at a synthetic test image.
 import SwiftUI
@@ -19,6 +22,23 @@ enum UIShot {
     static let env = ProcessInfo.processInfo.environment
     static var active: Bool { env["UI_SHOT"] != nil }
     static let suite = "dev.local.livesplat.uishot"
+
+    static var roomRecoveryFixture: Bool {
+        #if DEBUG
+        return active && ["failed-composer", "remote-preview"].contains(env["UI_STATE"] ?? "")
+        #else
+        return false
+        #endif
+    }
+
+    static var reviewHeight: CGFloat? {
+        guard roomRecoveryFixture, let raw = env["UI_REVIEW_MAX_HEIGHT"], let height = Double(raw),
+              height.isFinite, (240...820).contains(height) else { return nil }
+        return CGFloat(height)
+    }
+
+    static var reviewActions: Bool { roomRecoveryFixture && env["UI_REVIEW_SCROLL"] == "actions" }
+    static var reviewRename: Bool { roomRecoveryFixture && env["UI_RENAME"] == "1" }
 
     static func run() -> Never {
         let app = UIShotApp.shared
@@ -81,7 +101,16 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         let store = UserDefaults(suiteName: UIShot.suite)!
         let screen = UIShot.env["UI_SCREEN"] ?? "main"
         let dark = UIShot.env["APPEARANCE"] == "dark"
-        let model = AppUIModel(engine: nil, setDir: platesDir, defaults: store, readCatalog: {
+        let maker: any RoomMaker
+        if UIShot.roomRecoveryFixture {
+            maker = RemoteRoomMaker(configuration: .init(
+                apiBase: URL(string: "https://room-fixture.invalid")!,
+                accountState: { .init(plan: .free(email: nil), signedPlanToken: nil, roomsRemaining: 3) }
+            ))
+        } else {
+            maker = defaultRoomMaker
+        }
+        let model = AppUIModel(engine: nil, setDir: platesDir, defaults: store, maker: maker, readCatalog: {
             guard let root = UIShot.env["UI_ROOMS_DIR"] else { return discoverInstalledRooms() }
             return RoomCatalog.discover(bundled: URL(fileURLWithPath: root), user: nil, development: nil, packaged: true)
         }, roomSwitcher: ShotRoomSwitcher())
@@ -114,6 +143,17 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         }
         switch UIShot.env["UI_STATE"] {
         case "create", "photo": model.openComposer(.create)
+        case "failed-composer" where UIShot.roomRecoveryFixture:
+            model.openComposer(.create)
+            model.remoteRoomsRemaining = Int(UIShot.env["UI_ROOMS_LEFT"] ?? "") ?? 3
+            model.draft.prompt = "A bright studio with bookcases and a city view"
+            model.draft.threePreviews = true
+            if let path = UIShot.env["UI_CAMERA_FRAME"] { model.draft.photo = .file(URL(fileURLWithPath: path)) }
+            let errors: [String: RoomMakerError] = ["preview": .previewRejected, "service": .serviceUnavailable,
+                "connection": .networkUnavailable(""), "photo": .photoUnusable("")]
+            let reason = errors[UIShot.env["UI_FAILURE"] ?? "preview"] ?? .previewRejected
+            model.creationNotice = CreationNotice.failure(
+                RoomRequestFailure(reason: reason, refunded: UIShot.env["UI_REFUNDED"] != "0"), remote: true)
         case "invalid":
             model.openComposer(.create)
             if let path = UIShot.env["UI_CAMERA_FRAME"] { model.draft.photo = .file(URL(fileURLWithPath: path)) }
@@ -149,7 +189,9 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
             let imagesData: [Data] = paths.compactMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
             let fallbackData = stillPicture?.tiffRepresentation
                 .flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) } ?? Data()
-            let payloads = imagesData.isEmpty ? [fallbackData, fallbackData] : imagesData
+            let payloads = imagesData.isEmpty
+                ? Array(repeating: fallbackData, count: UIShot.roomRecoveryFixture ? 3 : 2)
+                : imagesData
             let items = payloads.enumerated().map { idx, bytes in
                 RemoteRoomPreviewItem(
                     previewId: "pv-\(idx + 1)",
@@ -169,9 +211,13 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
                 previewsUsed: items.count,
                 maxPreviews: 5,
                 roomsRemaining: remaining,
-                kind: "words",
+                kind: UIShot.roomRecoveryFixture ? "reference" : "words",
                 sourceRoomURL: nil
             )
+            if UIShot.roomRecoveryFixture {
+                model.remotePreviewEditPrompt = UIShot.env["UI_EDIT_TEXT"] ?? ""
+                model.draft.displayName = UIShot.env["UI_ROOM_NAME"] ?? ""
+            }
 
         case "buy-rooms":
             model.openBuyRooms()
@@ -212,7 +258,14 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         if screen == "menubar" { menuBarShot(); exit(0) }
 
         let w: NSWindow
-        if screen == "main" {
+        if screen == "room-sheet" && UIShot.roomRecoveryFixture {
+            let hc = NSHostingController(rootView: RoomSheet()
+                .environment(model).environment(\.controlActiveState, .key))
+            w = ShotWindow(contentViewController: hc)
+            w.styleMask = [.titled, .fullSizeContentView]
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+        } else if screen == "main" {
             let hc = NSHostingController(rootView: Viewer {
                 MainShot(picture: stillPicture, silhouette: UIShot.env["UI_SILHOUETTE"] == "1")
             }.environment(model).environment(\.controlActiveState, .key))

@@ -61,10 +61,19 @@ struct RoomSheet: View {
             if model.showBuyRooms {
                 PackPicker()
             } else if let preview = model.remotePreview {
-                ScrollView {
-                    PreviewPicker(preview: preview)
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        PreviewPicker(preview: preview)
+                        Color.clear.frame(height: 1).id("review-actions")
+                    }
+                    .task {
+                        if UIShot.reviewActions {
+                            await Task.yield()
+                            scroll.scrollTo("review-actions", anchor: .bottom)
+                        }
+                    }
                 }
-                .frame(maxHeight: min(820, max(240, (NSScreen.main?.visibleFrame.height ?? 800) - 150)))
+                .frame(maxHeight: UIShot.reviewHeight ?? min(820, max(240, (NSScreen.main?.visibleFrame.height ?? 800) - 150)))
             } else if let mode = model.composer {
                 if model.maker is RemoteRoomMaker && !UIShot.active && !AppAccount.shared.mayUseCallCamera {
                     let signedIn = AppAccount.shared.isSignedIn
@@ -222,7 +231,7 @@ private struct RoomComposer: View {
 private struct PreviewPicker: View {
     @Environment(AppUIModel.self) private var model
     let preview: AppUIModel.RemotePreviewUIState
-    @State private var renaming = false
+    @State private var renaming = UIShot.reviewRename
     @FocusState private var editFocused: Bool
     @State private var suggesting = false
 
@@ -336,7 +345,7 @@ private struct PreviewPicker: View {
                     if model.remotePreviewBusy { ProgressView().controlSize(.small) }
                     else if preview.canEdit {
                         if preview.canReroll {
-                            Button(L10n.t("maker.preview.tryAgain")) { Task { await model.rerollRemotePreview() } }
+                            Button(L10n.t("maker.preview.generateAnother")) { Task { await model.rerollRemotePreview() } }
                                 .disabled(model.hasPendingRemotePreviewEdit)
                         }
                     }
@@ -413,7 +422,7 @@ private struct PreviewPicker: View {
             }
         }
         .disabled(model.remotePreviewBusy)
-        .onAppear { editFocused = preview.canEdit && model.remoteBuildStarted == nil && !model.remoteBuildFailed }
+        .onAppear { editFocused = preview.canEdit && model.remoteBuildStarted == nil && !model.remoteBuildFailed && !UIShot.reviewActions }
     }
 }
 
