@@ -150,6 +150,21 @@ extension Engine: RoomSwitching {}
         composer == .create && credits.pending == nil && !readOnly && !UIShot.active
     }
 
+    private struct PreviewDraftKey: Equatable {
+        let mode: Composer
+        let prompt: String
+        let photos: [RoomPhotoInput]
+        let count: Int
+    }
+
+    private var initialPreview: (key: PreviewDraftKey, attempt: RemoteRoomMaker.InitialPreviewAttempt)?
+
+    var canRecoverInitialPreview: Bool {
+        guard let composer, let initialPreview else { return false }
+        return initialPreview.key == PreviewDraftKey(mode: composer, prompt: draft.prompt,
+                                                      photos: draft.photos, count: draft.threePreviews ? 3 : 1)
+    }
+
     var composer: Composer?
     var draft = RoomDraft()
     @ObservationIgnored private var draftMode: Composer?
@@ -450,6 +465,7 @@ extension Engine: RoomSwitching {}
 
     /// Close the composer. What was written stays in the draft for the next time.
     func dismissComposer() {
+        initialPreview = nil
         composer = nil
         creationNotice = nil
     }
@@ -459,6 +475,7 @@ extension Engine: RoomSwitching {}
         dismissReadyNotice()
         guard credits.pending == nil, remotePreview == nil, !remotePreviewBusy else { return }
         if case .edit(let room) = mode, !room.isUserOwned { return }
+        initialPreview = nil
         if !keepDraft || draftMode != mode { draft = RoomDraft() }
         draftMode = mode
         creationNotice = nil
@@ -608,25 +625,35 @@ extension Engine: RoomSwitching {}
                 if let remote {
                     let session: RemoteRoomPreviewSession
                     let sourceURL: URL?
+                    let key = PreviewDraftKey(mode: mode, prompt: prompt, photos: references, count: count)
+                    let attempt: RemoteRoomMaker.InitialPreviewAttempt
+                    if let initialPreview, initialPreview.key == key {
+                        attempt = initialPreview.attempt
+                    } else {
+                        attempt = RemoteRoomMaker.InitialPreviewAttempt()
+                        initialPreview = (key, attempt)
+                    }
                     switch mode {
                     case .edit(let room):
                         guard let source = room.directory else { throw RoomMakerError.generationFailed("") }
                         sourceURL = source
-                        session = try await remote.createEditPreview(sourceRoomURL: source, prompt: prompt)
+                        session = try await remote.createEditPreview(sourceRoomURL: source, prompt: prompt, attempt: attempt)
                     case .create:
                         sourceURL = nil
                         if references.isEmpty {
-                            session = try await remote.createPreview(prompt: prompt, count: count)
+                            session = try await remote.createPreview(prompt: prompt, count: count, attempt: attempt)
                         } else {
                             session = try await remote.createReferencePreview(
                                 photos: references,
                                 hint: prompt.isEmpty ? nil : prompt,
-                                count: count
+                                count: count,
+                                attempt: attempt
                             )
                         }
                     }
                     try Task.checkCancellation()
                     guard credits.pending?.id == job.id else { return }
+                    initialPreview = nil
                     if let captured = job.tempPhoto { try? FileManager.default.removeItem(at: captured) }
                     credits.finish(job.id, charge: false)
                     let remaining = session.roomsRemaining ?? remoteRoomsRemaining ?? displayedRoomsRemaining
@@ -676,6 +703,7 @@ extension Engine: RoomSwitching {}
                 guard try await installCreatedRoom(result, job: job) else { return }
             } catch {
                 guard credits.pending?.id == job.id else { return }
+                if (error as? RoomRequestFailure)?.retrySamePreview != true { initialPreview = nil }
                 credits.finish(job.id, charge: false)
                 syncRemoteRoomsRemaining()
                 closeVariants()
@@ -718,6 +746,7 @@ extension Engine: RoomSwitching {}
 
     /// Close local progress immediately. The server reports the final balance after cancellation.
     func cancelRoomCreation() {
+        initialPreview = nil
         guard let job = credits.pending else { closeVariants(); remotePreview = nil; return }
         RoomMakerLog.write("room maker: owner pressed Cancel")
         let pending = creationTask

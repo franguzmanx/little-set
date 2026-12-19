@@ -1187,6 +1187,116 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertNil(CreationNotice.failure(RoomMakerError.previewRejected, remote: true)?.detail)
     }
 
+    @MainActor func testLostInitialReferenceResponseReusesExactBodyAtZeroRooms() async throws {
+        let png = tinyPngBase64
+        let route = "/api/rooms/generate"
+        MockRoomURLProtocol.reset { req in
+            guard req.url.path == route else { return .json(404, [:]) }
+            let attempts = MockRoomURLProtocol.requests.filter { $0.url.path == route }.count
+            switch attempts {
+            case 1: throw URLError(.networkConnectionLost)
+            case 2: return .json(409, ["error": "preview_in_progress"])
+            case 3: return .json(200, ["sessionId": "reserved", "roomsRemaining": 0])
+            default: return .json(200, ["sessionId": "reserved", "previewId": "recovered",
+                                        "previewImageBase64": png, "roomsRemaining": 0])
+            }
+        }
+        let suite = "LostInitialPreview.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let input = roomsDir.appendingPathComponent("original-reference.jpg")
+        try fm.copyItem(at: sampleRoom.appendingPathComponent("beauty.jpg"), to: input)
+        let ui = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: makeMaker(),
+                            ownedRoot: roomsDir, readCatalog: { [] })
+        ui.readOnly = true
+        ui.openComposer(.create)
+        ui.draft.prompt = "Quiet studio"
+        ui.draft.photo = .file(input)
+
+        for attempt in 1...4 {
+            ui.submitComposerDraft()
+            let deadline = ContinuousClock.now + .seconds(3)
+            while ui.credits.pending != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            if attempt == 1 {
+                try fm.removeItem(at: input)
+                ui.remoteRoomsRemaining = 0
+            }
+            if attempt < 4 {
+                XCTAssertTrue(ui.canRecoverInitialPreview)
+                XCTAssertTrue(ui.creationNotice?.actions.contains(.retry) == true)
+            }
+            if attempt == 2 {
+                XCTAssertEqual(ui.creationNotice?.title, L10n.t("maker.preview.processing"))
+            }
+        }
+
+        XCTAssertEqual(ui.remotePreview?.selectedPreviewId, "recovered")
+        XCTAssertEqual(ui.displayedRoomsRemaining, 0)
+        let attempts = MockRoomURLProtocol.requests.filter { $0.url.path == route }
+        XCTAssertEqual(attempts.count, 4)
+        let original = try XCTUnwrap(attempts.first)
+        let requestId = try XCTUnwrap(original.jsonBody?["requestId"] as? String)
+        XCTAssertEqual(requestId, UUID(uuidString: requestId)?.uuidString.lowercased())
+        XCTAssertNotNil(original.jsonBody?["photoBase64"] as? String)
+        XCTAssertTrue(attempts.allSatisfy { $0.body == original.body })
+    }
+
+    @MainActor func testInitialAttemptChangesAfterDraftEditNewComposerAndConfirmedFailure() async throws {
+        let route = "/api/rooms/generate"
+        MockRoomURLProtocol.reset { req in
+            guard req.url.path == route else { return .json(404, [:]) }
+            let attempts = MockRoomURLProtocol.requests.filter { $0.url.path == route }.count
+            if attempts == 3 {
+                return .json(502, ["error": "network_error", "refunded": true, "roomsRemaining": 3])
+            }
+            if attempts == 6 {
+                return .json(410, ["error": "preview_request_closed", "roomsRemaining": 3])
+            }
+            throw URLError(.networkConnectionLost)
+        }
+        let suite = "RotateInitialPreview.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ui = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: makeMaker(),
+                            ownedRoot: roomsDir, readCatalog: { [] })
+        ui.readOnly = true
+        ui.openComposer(.create)
+        ui.draft.prompt = "Quiet studio"
+
+        for attempt in 1...7 {
+            ui.submitComposerDraft()
+            let deadline = ContinuousClock.now + .seconds(3)
+            while ui.credits.pending != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            switch attempt {
+            case 1:
+                XCTAssertTrue(ui.canRecoverInitialPreview)
+                ui.draft.prompt = "Warmer quiet studio"
+                XCTAssertFalse(ui.canRecoverInitialPreview)
+            case 3, 6:
+                XCTAssertFalse(ui.canRecoverInitialPreview)
+            case 4:
+                XCTAssertTrue(ui.canRecoverInitialPreview)
+                ui.openComposer(.create)
+                XCTAssertFalse(ui.canRecoverInitialPreview)
+            default: break
+            }
+        }
+        let attempts = MockRoomURLProtocol.requests.filter { $0.url.path == route }
+        let ids = attempts.compactMap { $0.jsonBody?["requestId"] as? String }
+        XCTAssertEqual(ids.count, 7)
+        guard ids.count == 7 else { return }
+        XCTAssertNotEqual(ids[0], ids[1])
+        XCTAssertEqual(ids[1], ids[2])
+        XCTAssertNotEqual(ids[2], ids[3])
+        XCTAssertNotEqual(ids[3], ids[4])
+        XCTAssertEqual(ids[4], ids[5])
+        XCTAssertNotEqual(ids[5], ids[6])
+    }
+
     @MainActor func testCameraPreviewRetryReusesCapturedBytesWithoutCapturingAgain() async throws {
         let bytes = try Data(contentsOf: sampleRoom.appending(path: "beauty.jpg"))
         MockRoomURLProtocol.reset { req in

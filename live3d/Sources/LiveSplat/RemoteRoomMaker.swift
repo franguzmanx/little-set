@@ -303,7 +303,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         var cancelled = false
     }
 
-    private struct PhotoUpload: Encodable {
+    fileprivate struct PhotoUpload: Encodable, Sendable {
         let photoBase64: String
         let photoMimeType = "image/jpeg"
         let paletteOnly: Bool?
@@ -318,7 +318,8 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         }
     }
 
-    private struct PreviewRequestPayload: Encodable {
+    fileprivate struct PreviewRequestPayload: Encodable, Sendable {
+        var requestId: String?
         var sessionId: String?
         var basePreviewId: String?
         var kind: String?
@@ -334,6 +335,43 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         var aspectRatio: String?
         var previewCount: Int?
         var referencePaletteOnly: Bool?
+    }
+
+    /// Holds only the prepared request, so a retry sends the same pixels even if the original file changes.
+    final class InitialPreviewAttempt: @unchecked Sendable {
+        fileprivate struct Prepared: Sendable {
+            var payload: PreviewRequestPayload
+            let body: Data
+            let usesPalette: Bool
+            let owner: String?
+
+            init(payload: PreviewRequestPayload, usesPalette: Bool, owner: String?) throws {
+                body = try RemoteRoomMaker.encode(payload)
+                self.payload = payload
+                self.payload.photoBase64 = nil
+                self.payload.photos = nil
+                self.payload.sourceDayBase64 = nil
+                self.usesPalette = usesPalette
+                self.owner = owner
+            }
+        }
+
+        fileprivate let id = UUID().uuidString.lowercased()
+        private let lock = NSLock()
+        private var prepared: Prepared?
+
+        fileprivate var cached: Prepared? { lock.withLock { prepared } }
+
+        fileprivate func prepare(_ payload: PreviewRequestPayload, usesPalette: Bool, owner: String?) throws -> Prepared {
+            try lock.withLock {
+                if let prepared { return prepared }
+                var payload = payload
+                payload.requestId = id
+                let request = try Prepared(payload: payload, usesPalette: usesPalette, owner: owner)
+                prepared = request
+                return request
+            }
+        }
     }
 
     private struct PreviewAssetDTO: Decodable {
@@ -518,9 +556,11 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         return checkout.url
     }
 
-    func createPreview(prompt: String, aspectRatio: String = "16:9", count: Int = 1) async throws -> RemoteRoomPreviewSession {
-        try await postPreview(.init(kind: "words", prompt: Self.checkedPrompt(prompt), aspectRatio: aspectRatio,
-                                    previewCount: count == 1 ? nil : count))
+    func createPreview(prompt: String, aspectRatio: String = "16:9", count: Int = 1,
+                       attempt: InitialPreviewAttempt? = nil) async throws -> RemoteRoomPreviewSession {
+        if let cached = attempt?.cached { return try await postInitialPreview(cached, retrying: true) }
+        return try await submitInitialPreview(.init(kind: "words", prompt: Self.checkedPrompt(prompt), aspectRatio: aspectRatio,
+                                                    previewCount: count == 1 ? nil : count), attempt: attempt)
     }
 
     func createPreview(photoURL: URL, hint: String?, improved: Bool = false,
@@ -541,7 +581,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     }
 
     func createReferencePreview(photos: [RoomPhotoInput], hint: String?, count: Int = 1,
-                                paletteOnly: Bool = false) async throws -> RemoteRoomPreviewSession {
+                                paletteOnly: Bool = false,
+                                attempt: InitialPreviewAttempt? = nil) async throws -> RemoteRoomPreviewSession {
+        if let cached = attempt?.cached { return try await postInitialPreview(cached, retrying: true) }
         guard (1...3).contains(photos.count) else { throw RoomMakerError.unsupportedPhoto }
         let prompt = try Self.optionalPrompt(hint)
         let multiple = photos.count > 1
@@ -561,16 +603,17 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             gallery.append(upload)
         }
         let single = multiple ? nil : gallery.first
-        var session = try await postPreview(.init(kind: "reference", prompt: prompt, photoBase64: single?.photoBase64,
-                                                  photoMimeType: single?.photoMimeType, photos: multiple ? gallery : nil,
-                                                  localPersonCheckPassed: true, previewCount: count == 1 ? nil : count,
-                                                  referencePaletteOnly: paletteOnly || (!multiple && usesPalette) ? true : nil))
-        session.referenceUsesPalette = usesPalette
-        return session
+        return try await submitInitialPreview(.init(
+            kind: "reference", prompt: prompt, photoBase64: single?.photoBase64, photoMimeType: single?.photoMimeType,
+            photos: multiple ? gallery : nil, localPersonCheckPassed: true, previewCount: count == 1 ? nil : count,
+            referencePaletteOnly: paletteOnly || (!multiple && usesPalette) ? true : nil
+        ), usesPalette: usesPalette, attempt: attempt)
     }
 
     func createEditPreview(sourceRoomURL: URL, prompt: String,
-                           aspectRatio: String = "16:9") async throws -> RemoteRoomPreviewSession {
+                           aspectRatio: String = "16:9",
+                           attempt: InitialPreviewAttempt? = nil) async throws -> RemoteRoomPreviewSession {
+        if let cached = attempt?.cached { return try await postInitialPreview(cached, retrying: true) }
         let text = try Self.checkedPrompt(prompt)
         let id = sourceRoomURL.lastPathComponent
         var payload = PreviewRequestPayload(kind: "edit", prompt: text, sourceRoomId: id, aspectRatio: aspectRatio)
@@ -582,7 +625,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             payload.sourceDayMimeType = photo.photoMimeType
             payload.localPersonCheckPassed = true
         }
-        return try await postPreview(payload)
+        return try await submitInitialPreview(payload, attempt: attempt)
     }
 
     func rerollPreview(sessionId: String, prompt: String? = nil) async throws -> RemoteRoomPreviewSession {
@@ -913,10 +956,43 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         return image
     }
 
-    private func postPreview(_ payload: PreviewRequestPayload) async throws -> RemoteRoomPreviewSession {
+    private func submitInitialPreview(_ payload: PreviewRequestPayload, usesPalette: Bool = false,
+                                      attempt: InitialPreviewAttempt?) async throws -> RemoteRoomPreviewSession {
+        guard let attempt else {
+            var preview = try await postPreview(payload)
+            preview.referenceUsesPalette = usesPalette
+            return preview
+        }
+        let owner = await configuration.accountState().owner
+        let request = try attempt.prepare(payload, usesPalette: usesPalette, owner: owner)
+        return try await postInitialPreview(request, retrying: false)
+    }
+
+    private func postInitialPreview(_ request: InitialPreviewAttempt.Prepared,
+                                    retrying: Bool) async throws -> RemoteRoomPreviewSession {
+        if retrying, await configuration.accountState().owner != request.owner {
+            throw RoomMakerError.conflict
+        }
+        do {
+            var preview = try await postPreview(request.payload, body: request.body, retryingInitial: retrying)
+            preview.referenceUsesPalette = request.usesPalette
+            return preview
+        } catch let reason as RoomMakerError where request.payload.requestId != nil {
+            switch reason {
+            case .networkUnavailable, .generationFailed, .incompleteVariants:
+                throw RoomRequestFailure(reason: reason, refunded: false, retrySamePreview: true)
+            default:
+                throw reason
+            }
+        }
+    }
+
+    private func postPreview(_ payload: PreviewRequestPayload, body: Data? = nil,
+                             retryingInitial: Bool = false) async throws -> RemoteRoomPreviewSession {
         let route = payload.sessionId != nil ? "preview" : (payload.kind == "edit" ? "refine" : "generate")
-        let decoded: PreviewResponseDTO = try await json(endpoint(route), method: "POST", body: Self.encode(payload),
-                                                         reserving: payload.sessionId == nil, reportsOutcome: true)
+        let decoded: PreviewResponseDTO = try await json(endpoint(route), method: "POST", body: body ?? Self.encode(payload),
+                                                         reserving: payload.sessionId == nil && !retryingInitial, reportsOutcome: true,
+                                                         retriableInitial: payload.requestId != nil)
         guard !decoded.sessionId.isEmpty, payload.sessionId == nil || decoded.sessionId == payload.sessionId else {
             throw invalidResponse
         }
@@ -1042,8 +1118,10 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     }
 
     private func json<T: Decodable>(_ url: URL, method: String = "GET", body: Data? = nil,
-                                    reserving: Bool = false, reportsOutcome: Bool = false) async throws -> T {
-        let data = try await send(url, method: method, body: body, reserving: reserving, reportsOutcome: reportsOutcome)
+                                    reserving: Bool = false, reportsOutcome: Bool = false,
+                                    retriableInitial: Bool = false) async throws -> T {
+        let data = try await send(url, method: method, body: body, reserving: reserving, reportsOutcome: reportsOutcome,
+                                  retriableInitial: retriableInitial)
         guard let result = try? JSONDecoder().decode(T.self, from: data) else { throw invalidResponse }
         return result
     }
@@ -1051,7 +1129,8 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     /// Authorize each poll and download independently. A long build can outlive its first token.
     @discardableResult
     private func send(_ url: URL, method: String = "GET", body: Data? = nil,
-                      reserving: Bool = false, archive: URL? = nil, reportsOutcome: Bool = false) async throws -> Data {
+                      reserving: Bool = false, archive: URL? = nil, reportsOutcome: Bool = false,
+                      retriableInitial: Bool = false) async throws -> Data {
         guard sameOrigin(url) else { throw invalidResponse }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -1096,6 +1175,11 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
                 let error = try? JSONDecoder().decode(APIErrorPayload.self, from: data)
                 if reportsOutcome, error?.refunded == true || error?.creditRefunded == true {
                     throw RoomRequestFailure(reason: reason, refunded: true, buildNotRunning: true)
+                }
+                let code = error?.code ?? error?.error
+                if retriableInitial && (code == "preview_in_progress" || (500...599).contains(http.statusCode)) {
+                    let retryReason: RoomMakerError = code == "preview_in_progress" ? .previewInProgress : .serviceUnavailable
+                    throw RoomRequestFailure(reason: retryReason, refunded: false, retrySamePreview: true)
                 }
                 throw reason
             }

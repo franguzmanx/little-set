@@ -42,7 +42,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
     case upgradeRequired, signInRequired, rateLimited
     case previewLimitReached(used: Int, max: Int)
     case payloadTooLarge, roomTooLarge, accessDenied, expiredTicket, notFound, conflict, expired, jobExpired
-    case retryAfter(Int), serviceUnavailable, incompleteVariants, previewRejected
+    case retryAfter(Int), serviceUnavailable, incompleteVariants, previewRejected, previewInProgress
 
     var chargesCredit: Bool { false }
     var errorDescription: String? {
@@ -65,6 +65,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .signInRequired: return L10n.t("maker.signIn")
         case .rateLimited: return L10n.t("maker.rateLimit")
         case .serviceUnavailable: return L10n.t("maker.serviceUnavailable")
+        case .previewInProgress: return L10n.t("maker.preview.processing")
         case .retryAfter(let seconds): return L10n.f("maker.retryAfter", seconds)
         case .payloadTooLarge: return L10n.t("maker.photoLimit")
         case .roomTooLarge: return L10n.t("maker.roomLimit")
@@ -751,6 +752,7 @@ struct RoomRequestFailure: Error {
     let reason: RoomMakerError
     let refunded: Bool
     var buildNotRunning = false
+    var retrySamePreview = false
 }
 
 // MARK: Notices
@@ -794,7 +796,7 @@ struct CreationNotice: Equatable {
         case .incompleteVariants, .previewRejected:
             return CreationNotice(cause: .generator, title: reason.localizedDescription,
                                   detail: details(nil), actions: [.retry, .dismiss])
-        case .serviceUnavailable:
+        case .serviceUnavailable, .previewInProgress:
             return CreationNotice(cause: .connection, title: reason.localizedDescription,
                                   detail: details(nil), actions: remote ? [.retry, .dismiss] : [.dismiss])
         case .retryAfter, .payloadTooLarge, .roomTooLarge, .accessDenied, .expiredTicket, .notFound,

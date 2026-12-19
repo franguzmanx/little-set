@@ -188,7 +188,7 @@ private struct RoomComposer: View {
                     if busy { model.cancelRoomCreation() }
                     model.dismissComposer()
                 }.keyboardShortcut(.cancelAction)
-                if model.displayedRoomsRemaining == 0 {
+                if model.displayedRoomsRemaining == 0 && !model.canRecoverInitialPreview {
                     Button(L10n.t("ui.buyMore")) { model.openBuyRooms() }
                 } else {
                     Button(model.composerSubmitLabel) { model.submitComposerDraft() }
