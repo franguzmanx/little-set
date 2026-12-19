@@ -372,7 +372,10 @@ final class UIShotDelegate: NSObject, NSApplicationDelegate {
         guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { fail("no window capture call", 3) }
         let create = unsafeBitCast(sym, to: WindowImage.self)
         let onlyThisWindow: UInt32 = 1 << 3, boundsIgnoreShadow: UInt32 = 1 << 0, bestResolution: UInt32 = 1 << 3
-        let layers = NSApp.windows.filter { $0 !== w && $0.isVisible && $0.frame.width > 50 }
+        let otherWindows = NSApp.windows.filter { $0 !== w && $0.isVisible && $0.frame.width > 50 }
+        let layers = UIShot.roomRecoveryFixture && UIShot.env["UI_SCREEN"] == "room-sheet"
+            ? otherWindows.filter { $0.frame.intersects(w.frame.insetBy(dx: -100, dy: -100)) }
+            : otherWindows
         let cg: CGImage
         if !layers.isEmpty {
             guard layers.allSatisfy({ $0.frame.intersects(w.frame.insetBy(dx: -100, dy: -100)) }) else {
