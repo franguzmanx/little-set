@@ -117,18 +117,12 @@ private struct CreationFailure: View {
 private struct RoomComposer: View {
     @Environment(AppUIModel.self) private var model
     let mode: AppUIModel.Composer
-    @State private var dropID = UUID()
+    @State private var dropID: UUID?
     private var busy: Bool { model.credits.pending != nil }
     private var invalid: Bool {
         model.creationNotice?.cause == .person || model.creationNotice?.cause == .photo
     }
-    private var photo: NSImage? {
-        switch model.draft.photo {
-        case .file(let url): return NSImage(contentsOf: url)
-        case .image(let bytes): return NSImage(data: bytes)
-        default: return nil
-        }
-    }
+    private var hasPhotos: Bool { !model.draft.photos.isEmpty }
 
     var body: some View {
         @Bindable var model = model
@@ -140,29 +134,29 @@ private struct RoomComposer: View {
                     Text(model.balanceLabel).foregroundStyle(.secondary)
                 }
             }
-            if model.draft.photo != nil || model.creationNotice != nil {
-                HStack(spacing: 10) {
-                    if let photo {
-                        Image(nsImage: photo).resizable().scaledToFit().frame(width: 80, height: 45)
-                            .clipShape(.rect(cornerRadius: 6))
-                    }
-                    if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
-                    else { Text(L10n.t("maker.photoAdded")) }
-                    Spacer()
-                    if model.draft.photo != nil {
-                        Button(L10n.t("maker.removePhoto"), systemImage: "xmark.circle") {
-                            model.draft.photo = nil
+            if hasPhotos {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(Array(model.draft.photos.enumerated()), id: \.offset) { pair in
+                        let label = model.draft.photos.count == 1 ? L10n.t("maker.photoAdded")
+                            : pair.offset == 0 ? L10n.t("maker.reference.framing")
+                            : L10n.f("maker.reference.detail", pair.offset)
+                        let removeLabel = model.draft.photos.count == 1 ? L10n.t("maker.removePhoto")
+                            : L10n.f("maker.reference.remove", label)
+                        RoomReferenceTile(input: pair.element, label: label, removeLabel: removeLabel) {
+                            model.draft.photos.remove(at: pair.offset)
                             model.creationNotice = nil
-                        }.labelStyle(.iconOnly).buttonStyle(.plain).disabled(busy)
+                        }.disabled(busy || dropID != nil)
                     }
                 }
             }
-            TextField(L10n.t(mode.editing ? "maker.editPrompt" : model.draft.photo != nil ? "maker.reference.instruction" : "maker.prompt"), text: $model.draft.prompt, axis: .vertical)
+            if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
+            TextField(L10n.t(mode.editing ? "maker.editPrompt" : hasPhotos ? "maker.reference.instruction" : "maker.prompt"), text: $model.draft.prompt, axis: .vertical)
                 .lineLimit(4...6).textFieldStyle(.plain).padding(10)
                 .background(.background, in: .rect(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(.quaternary))
                 .disabled(busy)
             if model.maker is RemoteRoomMaker {
+                PromptLengthHint(text: model.draft.prompt)
                 if !mode.editing {
                     Toggle(L10n.t("maker.preview.three"), isOn: $model.draft.threePreviews).disabled(busy)
                     if model.draft.threePreviews {
@@ -176,18 +170,20 @@ private struct RoomComposer: View {
                 if !mode.editing {
                     Menu {
                         Button(L10n.t("maker.choose")) { model.chooseRoomPhoto() }
-                        if model.cameraAccess == .authorized {
+                            .disabled(model.roomPhotoLimit > 1 && model.draft.photos.count >= model.roomPhotoLimit)
+                        if model.cameraAccess == .authorized, model.roomPhotoLimit == 1 || !hasPhotos {
                             Section(L10n.t("maker.guidance")) {
                                 Button(L10n.t("maker.take")) { model.submitRoom(prompt: model.draft.prompt, photo: .camera) }
                                     .disabled(model.displayedRoomsRemaining == 0)
                             }
                         }
                     } label: {
-                        Label(L10n.t(model.draft.photo == nil ? "ui.addPhoto" : "ui.replacePhoto"), systemImage: "photo")
-                    }.fixedSize().disabled(busy)
+                        Label(L10n.t(model.roomPhotoLimit == 1 && hasPhotos ? "ui.replacePhoto" : "ui.addPhoto"), systemImage: "photo")
+                    }.fixedSize()
+                        .disabled(busy || dropID != nil || (model.roomPhotoLimit > 1 && model.draft.photos.count >= model.roomPhotoLimit))
                 }
                 Spacer()
-                if busy { ProgressView().controlSize(.small) }
+                if busy || dropID != nil { ProgressView().controlSize(.small) }
                 Button(L10n.t("maker.cancel")) {
                     if busy { model.cancelRoomCreation() }
                     model.dismissComposer()
@@ -197,33 +193,122 @@ private struct RoomComposer: View {
                 } else {
                     Button(model.composerSubmitLabel) { model.submitComposerDraft() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(busy || invalid || (model.draft.photo == nil && model.draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .disabled(busy || dropID != nil || invalid || (model.maker is RemoteRoomMaker && model.draft.prompt.utf16.count > RemoteRoomMaker.maxPromptCharacters) || (!hasPhotos && model.draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
         }
-        .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in
-            guard !busy, !mode.editing, let provider = providers.first else { return false }
+        .onDrop(of: [.fileURL, .image], isTargeted: nil, perform: receiveReferences)
+        .onChange(of: model.draft.prompt) { _, _ in
+            if model.creationNotice?.cause == .tooLong { model.creationNotice = nil }
+        }
+        .onDisappear { dropID = nil }
+    }
+
+    private func receiveReferences(_ providers: [NSItemProvider]) -> Bool {
+        guard model.canChangeRoomPhotos, dropID == nil, !providers.isEmpty else { return false }
+        let capacity = model.roomPhotoLimit == 1 ? 1 : model.roomPhotoLimit - model.draft.photos.count
+        guard providers.count <= capacity else {
+            model.creationNotice = CreationNotice(text: L10n.t("maker.reference.limit"))
+            return false
+        }
+        let request = UUID()
+        dropID = request
+        let batch = RoomReferenceDrop(count: providers.count) { inputs in
+            guard dropID == request else { return }
+            dropID = nil
+            guard model.canChangeRoomPhotos else { return }
+            if let inputs { model.attachRoomPhotos(inputs) }
+            else { model.creationNotice = CreationNotice(text: L10n.t("maker.photoTypes")) }
+        }
+        for (index, provider) in providers.enumerated() {
             let file = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-            let type = file ? UTType.fileURL : .image
-            let request = UUID()
-            dropID = request
+            let imageType = provider.registeredContentTypes.first(where: { offered in
+                AppUIModel.roomPhotoTypes.contains { offered.conforms(to: $0) }
+            })
+            let type = file ? UTType.fileURL : imageType ?? .image
             provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { bytes, _ in
                 let input: RoomPhotoInput?
                 if file, let bytes, let url = URL(dataRepresentation: bytes, relativeTo: nil), url.isFileURL,
                    let kind = UTType(filenameExtension: url.pathExtension),
                    AppUIModel.roomPhotoTypes.contains(where: { kind.conforms(to: $0) }) {
                     input = .file(url)
-                } else if !file, let bytes { input = .image(bytes) }
-                else { input = nil }
-                DispatchQueue.main.async {
-                    guard !busy, dropID == request else { return }
-                    if let input { model.creationNotice = nil; model.draft.photo = input }
-                    else { model.creationNotice = CreationNotice(text: L10n.t("maker.photoTypes")) }
-                }
+                } else if !file, let bytes, bytes.count <= RoomPhotoImage.sourceByteLimit {
+                    input = .image(bytes)
+                } else { input = nil }
+                DispatchQueue.main.async { batch.receive(input, at: index) }
             }
-            return true
         }
-        .onDisappear { dropID = UUID() }
+        return true
+    }
+}
+
+@MainActor private final class RoomReferenceDrop {
+    private var inputs: [RoomPhotoInput?]
+    private var pending: Int
+    private let completion: ([RoomPhotoInput]?) -> Void
+
+    init(count: Int, completion: @escaping ([RoomPhotoInput]?) -> Void) {
+        inputs = Array(repeating: nil, count: count)
+        pending = count
+        self.completion = completion
+    }
+
+    func receive(_ input: RoomPhotoInput?, at index: Int) {
+        inputs[index] = input
+        pending -= 1
+        guard pending == 0 else { return }
+        let photos = inputs.compactMap { $0 }
+        completion(photos.count == inputs.count ? photos : nil)
+    }
+}
+
+private struct RoomReferenceTile: View {
+    let input: RoomPhotoInput
+    let label: String
+    let removeLabel: String
+    let remove: () -> Void
+    @State private var image: NSImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Group {
+                    if let image { Image(nsImage: image).resizable().scaledToFit() }
+                    else { Image(systemName: "photo").foregroundStyle(.secondary) }
+                }
+                .frame(width: 80, height: 45)
+                .background(.quaternary, in: .rect(cornerRadius: 6))
+                .clipShape(.rect(cornerRadius: 6))
+                .accessibilityHidden(true)
+                Button(removeLabel, systemImage: "xmark.circle", action: remove)
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+            }
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .task(id: input) {
+            image = nil
+            let thumbnail = await Task.detached(priority: .utility) {
+                try? RoomPhotoImage.thumbnail(from: input, maximumSide: 180)
+            }.value
+            guard !Task.isCancelled, let thumbnail else { return }
+            image = NSImage(cgImage: thumbnail, size: .zero)
+        }
+    }
+}
+
+private struct PromptLengthHint: View {
+    let text: String
+
+    var body: some View {
+        let count = text.utf16.count
+        let limit = RemoteRoomMaker.maxPromptCharacters
+        if count >= limit - 300 {
+            Text(L10n.f("maker.prompt.count", count, limit))
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(count > limit ? Color.red : .secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
     }
 }
 
@@ -237,6 +322,7 @@ private struct PreviewPicker: View {
 
     private var canSubmitEdit: Bool {
         preview.canEdit && !model.remotePreviewBusy &&
+            model.remotePreviewEditPrompt.utf16.count <= RemoteRoomMaker.maxPromptCharacters &&
             !model.remotePreviewEditPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -390,6 +476,9 @@ private struct PreviewPicker: View {
                                         }
                                     }
                                 }
+                            }
+                            if preview.canEdit && !model.remoteBuildFailed {
+                                PromptLengthHint(text: model.remotePreviewEditPrompt)
                             }
                             if let notice = model.creationNotice { CreationFailure(notice: notice, inline: true) }
                             if !model.remoteBuildFailed {

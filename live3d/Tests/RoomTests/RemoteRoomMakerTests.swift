@@ -110,17 +110,20 @@ private final class ReferencePersonDetector: LocalPhotoPersonDetector, @unchecke
     private var passes: [Data] = []
     let remainingPerson: Bool
     let boxes: [CGRect]
+    let repeatsForEachPhoto: Bool
 
-    init(remainingPerson: Bool = false, boxes: [CGRect] = [CGRect(x: 0.2, y: 0.12, width: 0.24, height: 0.42)]) {
+    init(remainingPerson: Bool = false, boxes: [CGRect] = [CGRect(x: 0.2, y: 0.12, width: 0.24, height: 0.42)],
+         repeatsForEachPhoto: Bool = false) {
         self.remainingPerson = remainingPerson
         self.boxes = boxes
+        self.repeatsForEachPhoto = repeatsForEachPhoto
     }
     var checked: [Data] { lock.withLock { passes } }
     func containsPerson(in imageData: Data) throws -> Bool { true }
     func privacyRegions(in imageData: Data) throws -> [CGRect] {
         lock.withLock {
             passes.append(imageData)
-            if passes.count == 1 || remainingPerson {
+            if passes.count == 1 || remainingPerson || (repeatsForEachPhoto && passes.count % 2 == 1) {
                 return boxes
             }
             return []
@@ -1067,29 +1070,15 @@ final class RemoteRoomMakerTests: XCTestCase {
 
     func testExactFileBodyPixelAndTextLimits() async throws {
         let maker = makeMaker()
-        let photo = base.appending(path: "image.png")
-        var bytes = try XCTUnwrap(Data(base64Encoded: tinyPngBase64))
-        bytes.append(Data(repeating: 255, count: 3 * 1024 * 1024 - bytes.count))
-        try bytes.write(to: photo)
-        let png = tinyPngBase64
-        MockRoomURLProtocol.reset { req in
-            XCTAssertLessThanOrEqual(req.body?.count ?? Int.max, 4_400_000)
-            let encoded = try XCTUnwrap(req.jsonBody?["photoBase64"] as? String)
-            XCTAssertEqual(Data(base64Encoded: encoded)?.count, 3 * 1024 * 1024)
-            XCTAssertEqual(req.jsonBody?["localPersonCheckPassed"] as? Bool, true)
-            return .json(200, ["sessionId": "s", "previewId": "p", "previewImageBase64": png])
+        XCTAssertThrowsError(try RemoteRoomMaker.validatePhoto(Data(count: RemoteRoomMaker.maxPhotoBytes + 1))) {
+            XCTAssertEqual($0 as? RoomMakerError, .payloadTooLarge)
         }
-        _ = try await maker.createPreview(photoURL: photo, hint: String(repeating: "x", count: 500))
-        bytes.append(0)
-        try bytes.write(to: photo)
-        do {
-            _ = try await maker.createPreview(photoURL: photo, hint: nil)
-            XCTFail("Oversized file")
-        } catch { XCTAssertEqual(error as? RoomMakerError, .payloadTooLarge) }
         XCTAssertNoThrow(try RemoteRoomMaker.validatePixels(width: 8000, height: 4000))
         XCTAssertThrowsError(try RemoteRoomMaker.validatePixels(width: 8001, height: 4000))
-        XCTAssertThrowsError(try RemoteRoomMaker.checkedPrompt(String(repeating: "x", count: 501)))
-        XCTAssertThrowsError(try RemoteRoomMaker.checkedPrompt(String(repeating: "🌿", count: 251)))
+        XCTAssertNoThrow(try RemoteRoomMaker.checkedPrompt(String(repeating: "x", count: 4000)))
+        XCTAssertThrowsError(try RemoteRoomMaker.checkedPrompt(String(repeating: "x", count: 4001)))
+        XCTAssertNoThrow(try RemoteRoomMaker.checkedPrompt(String(repeating: "🌿", count: 2000)))
+        XCTAssertThrowsError(try RemoteRoomMaker.checkedPrompt(String(repeating: "🌿", count: 2001)))
         XCTAssertEqual(try RemoteRoomMaker.encode(String(repeating: "a", count: 4_399_998)).count, 4_400_000)
         XCTAssertThrowsError(try RemoteRoomMaker.encode(String(repeating: "a", count: 4_399_999)))
         do {
@@ -1100,7 +1089,7 @@ final class RemoteRoomMakerTests: XCTestCase {
             _ = try await maker.buildRoom(sessionId: String(repeating: "s", count: 4096), previewId: "p") { _ in }
             XCTFail("Oversized build")
         } catch { XCTAssertEqual(error as? RoomMakerError, .payloadTooLarge) }
-        XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+        XCTAssertTrue(MockRoomURLProtocol.requests.isEmpty)
     }
 
     @MainActor func testBuildFailureKeepsSelectionAndNameForReentry() async throws {
@@ -1398,6 +1387,244 @@ final class RemoteRoomMakerTests: XCTestCase {
         XCTAssertEqual(ui.remotePreview?.canEdit, true)
     }
 
+    func testLargeOrientedPhonePhotoSendsThreeSafePreviewsWithLongSpanishPrompt() async throws {
+        let width = 8000
+        let height = 6000
+        var pixels = Data(count: width * height)
+        pixels.withUnsafeMutableBytes { buffer in
+            if let address = buffer.baseAddress { arc4random_buf(address, buffer.count) }
+        }
+        let provider = try XCTUnwrap(CGDataProvider(data: pixels as CFData))
+        let image = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
+            bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let file = base.appending(path: "oriented-phone.jpg")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(file as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFSoftware: "private fixture marker"],
+            kCGImageDestinationLossyCompressionQuality: 0.72,
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let originalSize = try XCTUnwrap(file.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        XCTAssertGreaterThan(originalSize, RemoteRoomMaker.maxPhotoBytes)
+        XCTAssertGreaterThan(width * height, 32_000_000)
+
+        let description = "Quiero que salga ese fondo que está detrás sin esas personas, obviamente, y eso va a salir detrás mío, ¿no? Yo estaría sentado como en esa mesa que aparece ahí. " +
+            String(repeating: "Conservá los colores, la madera y la luz natural del lugar. ", count: 8).trimmingCharacters(in: .whitespaces)
+        XCTAssertGreaterThan(description.utf16.count, 500)
+        let detector = ReferencePersonDetector()
+        let png = tinyPngBase64
+        MockRoomURLProtocol.reset { req in
+            XCTAssertEqual(req.url.path, "/api/rooms/generate")
+            let body = try XCTUnwrap(req.jsonBody)
+            XCTAssertEqual(body["prompt"] as? String, description)
+            XCTAssertEqual(body["kind"] as? String, "reference")
+            XCTAssertEqual(body["previewCount"] as? Int, 3)
+            XCTAssertNil(body["photos"])
+            XCTAssertEqual(body["photoMimeType"] as? String, "image/jpeg")
+            XCTAssertEqual(body["localPersonCheckPassed"] as? Bool, true)
+            XCTAssertLessThanOrEqual(req.body?.count ?? Int.max, 4_400_000)
+            let sent = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(body["photoBase64"] as? String)))
+            XCTAssertLessThanOrEqual(sent.count, RemoteRoomMaker.maxPhotoBytes)
+            XCTAssertLessThan(sent.count, originalSize)
+            XCTAssertEqual(sent, detector.checked.last)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(sent as CFData, nil))
+            let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+            XCTAssertEqual(properties[kCGImagePropertyPixelWidth] as? Int, 1536)
+            XCTAssertEqual(properties[kCGImagePropertyPixelHeight] as? Int, 2048)
+            XCTAssertEqual(properties[kCGImagePropertyOrientation] as? Int ?? 1, 1)
+            XCTAssertFalse(String(describing: properties).contains("private fixture marker"))
+            let safe = try XCTUnwrap(CIImage(data: sent))
+            var pixel = [UInt8](repeating: 0, count: 4)
+            CIContext().render(safe, toBitmap: &pixel, rowBytes: 4,
+                               bounds: CGRect(x: 460, y: 615, width: 1, height: 1), format: .RGBA8,
+                               colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            for value in pixel.prefix(3) { XCTAssertEqual(Int(value), 122, accuracy: 4) }
+            let choices = (1...3).map { ["previewId": "phone-\($0)", "imageBase64": png] }
+            return .json(200, ["sessionId": "phone", "previews": choices])
+        }
+        let session = try await makeMaker(personDetector: detector).createReferencePreview(photoURL: file, hint: description, count: 3)
+        XCTAssertEqual(session.previews.map(\.previewId), ["phone-1", "phone-2", "phone-3"])
+        XCTAssertEqual(detector.checked.count, 2)
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+        XCTAssertEqual(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, originalSize)
+    }
+
+    func testTwoAndThreeReferencesKeepOrderNormalizeOrientationAndRecheckEveryPhoto() async throws {
+        let context = CIContext()
+        let bounds = CGRect(x: 0, y: 0, width: 96, height: 64)
+        let colors = [CIColor(red: 1, green: 0, blue: 0), CIColor(red: 0, green: 1, blue: 0), CIColor(red: 0, green: 0, blue: 1)]
+        var inputs: [RoomPhotoInput] = []
+        for (index, color) in colors.enumerated() {
+            let image = try XCTUnwrap(context.createCGImage(CIImage(color: color).cropped(to: bounds), from: bounds))
+            let data = NSMutableData()
+            let output = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+            CGImageDestinationAddImage(output, image, [kCGImagePropertyOrientation: index == 1 ? 6 : 1] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(output))
+            if index == 0 {
+                let file = base.appending(path: "framing.jpg")
+                try (data as Data).write(to: file)
+                inputs.append(.file(file))
+            } else {
+                inputs.append(.image(data as Data))
+            }
+        }
+
+        for (count, mixed) in [(2, false), (3, false), (2, true)] {
+            let detector = mixed ? ReferencePersonDetector(boxes: [CGRect(x: 0.1, y: 0.05, width: 0.85, height: 0.80)]) :
+                ReferencePersonDetector(repeatsForEachPhoto: true)
+            let png = tinyPngBase64
+            MockRoomURLProtocol.reset { req in
+                let body = try XCTUnwrap(req.jsonBody)
+                XCTAssertEqual(body["kind"] as? String, "reference")
+                XCTAssertEqual(body["previewCount"] as? Int, 3)
+                XCTAssertEqual(body["localPersonCheckPassed"] as? Bool, true)
+                XCTAssertNil(body["photoBase64"])
+                XCTAssertNil(body["photoMimeType"])
+                XCTAssertNil(body["referencePaletteOnly"])
+                let gallery = try XCTUnwrap(body["photos"] as? [[String: Any]])
+                XCTAssertEqual(gallery.count, count)
+                for (index, photo) in gallery.enumerated() {
+                    XCTAssertEqual(photo["photoMimeType"] as? String, "image/jpeg")
+                    let encoded = try XCTUnwrap(photo["photoBase64"] as? String)
+                    let bytes = try XCTUnwrap(Data(base64Encoded: encoded))
+                    let image = try XCTUnwrap(CIImage(data: bytes))
+                    if mixed && index == 0 {
+                        XCTAssertEqual(photo["paletteOnly"] as? Bool, true)
+                        XCTAssertEqual(image.extent.size, CGSize(width: 240, height: 80))
+                        XCTAssertEqual(bytes, detector.checked[1])
+                        continue
+                    }
+                    XCTAssertNil(photo["paletteOnly"])
+                    XCTAssertEqual(bytes, detector.checked[mixed ? index + 1 : index * 2 + 1])
+                    if !mixed { XCTAssertNotEqual(bytes, detector.checked[index * 2]) }
+                    XCTAssertEqual(image.extent.width, index == 1 ? 64 : 96)
+                    XCTAssertEqual(image.extent.height, index == 1 ? 96 : 64)
+                    let space = CGColorSpace(name: CGColorSpace.sRGB)
+                    func pixel(_ x: CGFloat, _ y: CGFloat) -> [UInt8] {
+                        var values = [UInt8](repeating: 0, count: 4)
+                        context.render(image, toBitmap: &values, rowBytes: 4,
+                                       bounds: CGRect(x: x, y: y, width: 1, height: 1),
+                                       format: .RGBA8, colorSpace: space)
+                        return values
+                    }
+                    XCTAssertGreaterThan(pixel(image.extent.width - 8, image.extent.height - 8)[index], 230)
+                    if !mixed {
+                        for value in pixel(image.extent.width * 0.31, image.extent.height * 0.33).prefix(3) {
+                            XCTAssertEqual(Int(value), 122, accuracy: 8)
+                        }
+                    }
+                }
+                let choices = (1...3).map { ["previewId": "gallery-\($0)", "imageBase64": png] }
+                return .json(200, ["sessionId": "gallery", "previews": choices])
+            }
+            let session = try await makeMaker(personDetector: detector)
+                .createReferencePreview(photos: Array(inputs.prefix(count)), hint: nil, count: 3)
+            XCTAssertEqual(session.referenceUsesPalette, mixed)
+            XCTAssertEqual(detector.checked.count, mixed ? count + 1 : count * 2)
+            XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+        }
+    }
+
+    func testMultiReferencePhotoBudgetAndInvalidGalleryDoNotPostPartialRequests() async throws {
+        let side = 2048
+        var noise = Data(count: side * side * 4)
+        noise.withUnsafeMutableBytes { buffer in
+            if let address = buffer.baseAddress { arc4random_buf(address, buffer.count) }
+        }
+        let provider = try XCTUnwrap(CGDataProvider(data: noise as CFData))
+        let image = try XCTUnwrap(CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let jpeg = try RoomPhotoImage.encodeJPEG(image, byteLimit: 6 * 1024 * 1024)
+        XCTAssertGreaterThan(jpeg.count * 3, RemoteRoomMaker.maxPhotoBytes)
+        let png = tinyPngBase64
+        MockRoomURLProtocol.reset { req in
+            let photos = try XCTUnwrap(req.jsonBody?["photos"] as? [[String: String]])
+            XCTAssertEqual(photos.count, 3)
+            let encoded = try photos.map { try XCTUnwrap($0["photoBase64"]) }
+            XCTAssertLessThanOrEqual(encoded.reduce(0) { $0 + $1.utf8.count }, 4_194_304)
+            XCTAssertLessThanOrEqual(req.body?.count ?? Int.max, 4_400_000)
+            for photo in encoded {
+                let bytes = try XCTUnwrap(Data(base64Encoded: photo))
+                XCTAssertNoThrow(try RemoteRoomMaker.validatePhoto(bytes))
+                XCTAssertLessThan(bytes.count, jpeg.count)
+            }
+            return .json(200, ["sessionId": "gallery", "previewId": "pick", "previewImageBase64": png])
+        }
+        let maker = makeMaker()
+        let input = RoomPhotoInput.image(jpeg)
+        _ = try await maker.createReferencePreview(photos: [input, input, input], hint: String(repeating: "é", count: 4_000))
+        XCTAssertEqual(MockRoomURLProtocol.requests.count, 1)
+
+        MockRoomURLProtocol.reset { _ in
+            XCTFail("A rejected gallery must not post any of its photos")
+            return .json(500, [:])
+        }
+        let small = RoomPhotoInput.image(try XCTUnwrap(Data(base64Encoded: png)))
+        for inputs in [[], [small, small, small, small], [small, .image(Data(jpeg.prefix(jpeg.count / 2)))]] {
+            do {
+                _ = try await maker.createReferencePreview(photos: inputs, hint: nil)
+                XCTFail("Expected invalid gallery rejection")
+            } catch { XCTAssertEqual(error as? RoomMakerError, .unsupportedPhoto) }
+        }
+        XCTAssertTrue(MockRoomURLProtocol.requests.isEmpty)
+    }
+
+    func testPhotoContainersPrepareCompleteFilesAndRejectTruncatedFilesAndBytes() async throws {
+        let jpeg = try Data(contentsOf: sampleRoom.appending(path: "beauty.jpg"))
+        let heic = try Data(contentsOf: sampleRoom.appending(path: "bg_window.heic"))
+        let png = try XCTUnwrap(Data(base64Encoded: tinyPngBase64))
+        let webp = try XCTUnwrap(Data(base64Encoded: "UklGRjQAAABXRUJQVlA4ICgAAACwAQCdASoDAAMAAgA0JZQCdAEPAzS4AP7KZxGUwQZtlbk/S6x6/AAA"))
+        for (name, complete) in [("jpeg", jpeg), ("heic", heic), ("png", png), ("webp", webp)] {
+            let goodFile = base.appending(path: "complete.\(name)")
+            try complete.write(to: goodFile)
+            for input in [RoomPhotoInput.file(goodFile), .image(complete)] {
+                XCTAssertNoThrow(try RoomPhotoImage.thumbnail(from: input, maximumSide: 180), name)
+            }
+            let invalid = Data(complete.prefix(complete.count / 2))
+            let failedFile = base.appending(path: "truncated.\(name)")
+            try invalid.write(to: failedFile)
+            for input in [RoomPhotoInput.file(failedFile), .image(invalid)] {
+                do {
+                    _ = try await makeMaker().createReferencePreview(photo: input, hint: nil)
+                    XCTFail("Expected truncated \(name) rejection")
+                } catch { XCTAssertEqual(error as? RoomMakerError, .unsupportedPhoto, name) }
+            }
+        }
+        XCTAssertNoThrow(try RoomPhotoImage.thumbnail(from: .image(jpeg + jpeg), maximumSide: 180))
+        XCTAssertTrue(MockRoomURLProtocol.requests.isEmpty)
+    }
+
+    func testReferenceRejectsCorruptAndAnimatedInputWithoutRequests() async throws {
+        let pixels = try XCTUnwrap(Data(base64Encoded: tinyPngBase64))
+        let png = try XCTUnwrap(CGImageSourceCreateWithData(pixels as CFData, nil))
+        let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(png, 0, nil))
+        let animated = NSMutableData()
+        let output = try XCTUnwrap(CGImageDestinationCreateWithData(animated, "public.png" as CFString, 2, nil))
+        CGImageDestinationSetProperties(output, [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGLoopCount: 0]] as CFDictionary)
+        for _ in 0..<2 {
+            CGImageDestinationAddImage(output, frame, [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGDelayTime: 0.1]] as CFDictionary)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(output))
+        let animatedSource = try XCTUnwrap(CGImageSourceCreateWithData(animated, nil))
+        XCTAssertEqual(CGImageSourceGetCount(animatedSource), 2)
+        let maker = makeMaker()
+        MockRoomURLProtocol.reset { _ in
+            XCTFail("Invalid input must not be sent")
+            return .json(500, [:])
+        }
+        for bytes in [Data(pixels.prefix(30)), animated as Data] {
+            do {
+                _ = try await maker.createReferencePreview(photo: .image(bytes), hint: nil)
+                XCTFail("Expected single readable still image")
+            } catch { XCTAssertEqual(error as? RoomMakerError, .unsupportedPhoto) }
+        }
+        XCTAssertTrue(MockRoomURLProtocol.requests.isEmpty)
+    }
+
     func testClutteredReferenceCoversDetectedPersonAndRechecksOnlySanitizedJPEG() async throws {
         let bounds = CGRect(x: 0, y: 0, width: 96, height: 96)
         let context = CIContext()
@@ -1503,7 +1730,9 @@ final class RemoteRoomMakerTests: XCTestCase {
             XCTAssertEqual(req.url.path, "/api/rooms/refine")
             let body = try XCTUnwrap(req.jsonBody)
             XCTAssertEqual(body["sourceRoomId"] as? String, "old")
-            XCTAssertEqual(body["sourceDayBase64"] as? String, original.base64EncodedString())
+            let prepared = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(body["sourceDayBase64"] as? String)))
+            XCTAssertLessThanOrEqual(prepared.count, RemoteRoomMaker.maxPhotoBytes)
+            XCTAssertNotNil(CIImage(data: prepared))
             XCTAssertEqual(body["sourceDayMimeType"] as? String, "image/jpeg")
             XCTAssertEqual(body["localPersonCheckPassed"] as? Bool, true)
             return .json(200, ["sessionId": "s", "previewId": "p", "previewImageBase64": png])

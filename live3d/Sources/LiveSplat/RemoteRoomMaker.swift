@@ -149,8 +149,8 @@ struct VisionPhotoPersonDetector: LocalPhotoPersonDetector {
 
     private func detections(in imageData: Data) throws -> ([VNHumanObservation], [VNFaceObservation]) {
         guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-              CGImageSourceGetCount(source) > 0,
-              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else {
+              CGImageSourceGetCount(source) == 1,
+              CGImageSourceGetStatus(source) == .statusComplete else {
             throw RoomMakerError.photoUnusable("")
         }
         let humans = VNDetectHumanRectanglesRequest()
@@ -303,10 +303,19 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         var cancelled = false
     }
 
-    private struct CheckedPhotoPayload {
-        let base64: String
-        let mimeType: String
+    private struct PhotoUpload: Encodable {
+        let photoBase64: String
+        let photoMimeType = "image/jpeg"
+        let paletteOnly: Bool?
+    }
+
+    private struct PreparedPhoto: Sendable {
+        let data: Data
         var usesPalette = false
+
+        var upload: PhotoUpload {
+            PhotoUpload(photoBase64: data.base64EncodedString(), paletteOnly: usesPalette ? true : nil)
+        }
     }
 
     private struct PreviewRequestPayload: Encodable {
@@ -317,6 +326,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         var editPrompt: String?
         var photoBase64: String?
         var photoMimeType: String?
+        var photos: [PhotoUpload]?
         var localPersonCheckPassed: Bool?
         var sourceRoomId: String?
         var sourceDayBase64: String?
@@ -432,6 +442,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         let error: String?
         let code: String?
         let retryAfterSeconds: Int?
+        let maxCharacters: Int?
         let previewsUsed: Int?
         let maxPreviews: Int?
         let roomsRemaining: Int?
@@ -515,20 +526,46 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
     func createPreview(photoURL: URL, hint: String?, improved: Bool = false,
                        aspectRatio: String? = nil) async throws -> RemoteRoomPreviewSession {
         let prompt = try Self.optionalPrompt(hint)
-        let photo = try await prepareCheckedPhoto(from: photoURL)
+        let photo = try await prepareCheckedPhoto(from: .file(photoURL)).upload
         return try await postPreview(.init(kind: improved ? "photo_improved" : "photo", prompt: prompt,
-                                           photoBase64: photo.base64, photoMimeType: photo.mimeType,
+                                           photoBase64: photo.photoBase64, photoMimeType: photo.photoMimeType,
                                            localPersonCheckPassed: true, aspectRatio: aspectRatio))
     }
 
     func createReferencePreview(photoURL: URL, hint: String?, count: Int = 1) async throws -> RemoteRoomPreviewSession {
+        try await createReferencePreview(photo: .file(photoURL), hint: hint, count: count)
+    }
+
+    func createReferencePreview(photo: RoomPhotoInput, hint: String?, count: Int = 1) async throws -> RemoteRoomPreviewSession {
+        try await createReferencePreview(photos: [photo], hint: hint, count: count)
+    }
+
+    func createReferencePreview(photos: [RoomPhotoInput], hint: String?, count: Int = 1,
+                                paletteOnly: Bool = false) async throws -> RemoteRoomPreviewSession {
+        guard (1...3).contains(photos.count) else { throw RoomMakerError.unsupportedPhoto }
         let prompt = try Self.optionalPrompt(hint)
-        let photo = try await prepareCheckedPhoto(from: photoURL, redactingPeople: true)
-        var session = try await postPreview(.init(kind: "reference", prompt: prompt, photoBase64: photo.base64,
-                                                  photoMimeType: photo.mimeType, localPersonCheckPassed: true,
-                                                  previewCount: count == 1 ? nil : count,
-                                                  referencePaletteOnly: photo.usesPalette ? true : nil))
-        session.referenceUsesPalette = photo.usesPalette
+        let multiple = photos.count > 1
+        var remaining = Self.maxPhotoBytes
+        var gallery: [PhotoUpload] = []
+        var usesPalette = paletteOnly
+        for (index, photo) in photos.enumerated() {
+            let slots = photos.count - index
+            // Round to whole base64 groups. Any unused space passes to later photos.
+            let limit = multiple ? (remaining / slots / 3) * 3 : Self.maxPhotoBytes
+            let prepared = try await prepareCheckedPhoto(from: photo, redactingPeople: true,
+                                                        byteLimit: limit, paletteOnly: paletteOnly)
+            try Task.checkCancellation()
+            let upload = prepared.upload
+            remaining -= upload.photoBase64.utf8.count / 4 * 3
+            usesPalette = usesPalette || prepared.usesPalette
+            gallery.append(upload)
+        }
+        let single = multiple ? nil : gallery.first
+        var session = try await postPreview(.init(kind: "reference", prompt: prompt, photoBase64: single?.photoBase64,
+                                                  photoMimeType: single?.photoMimeType, photos: multiple ? gallery : nil,
+                                                  localPersonCheckPassed: true, previewCount: count == 1 ? nil : count,
+                                                  referencePaletteOnly: paletteOnly || (!multiple && usesPalette) ? true : nil))
+        session.referenceUsesPalette = usesPalette
         return session
     }
 
@@ -540,9 +577,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         // Only a successful library lookup can establish that the source is local-only.
         if try await !libraryIDs().contains(id) {
             guard let beauty = RoomCatalog.beautyURL(in: sourceRoomURL) else { throw invalidResponse }
-            let photo = try await prepareCheckedPhoto(from: beauty)
-            payload.sourceDayBase64 = photo.base64
-            payload.sourceDayMimeType = photo.mimeType
+            let photo = try await prepareCheckedPhoto(from: .file(beauty)).upload
+            payload.sourceDayBase64 = photo.photoBase64
+            payload.sourceDayMimeType = photo.photoMimeType
             payload.localPersonCheckPassed = true
         }
         return try await postPreview(payload)
@@ -624,7 +661,7 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
 
     func generateVariants(photoURL: URL, hint: String?, onVariant: @escaping VariantHandler,
                           progress: @escaping RoomProgressHandler) async throws -> VariantManifest {
-        _ = try await prepareCheckedPhoto(from: photoURL)
+        _ = try await prepareCheckedPhoto(from: .file(photoURL))
         throw RoomMakerError.comingSoon
     }
 
@@ -729,10 +766,12 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         }
     }
 
+    static let maxPromptCharacters = 4_000
+
     static func checkedPrompt(_ prompt: String) throws -> String {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw RoomMakerError.emptyPrompt }
-        guard prompt.utf16.count <= 500 else { throw RoomMakerError.promptTooLong(maxCharacters: 500) }
+        guard prompt.utf16.count <= maxPromptCharacters else { throw RoomMakerError.promptTooLong(maxCharacters: maxPromptCharacters) }
         if text.range(of: #"\b(?:pornographic|pornography|sexually explicit|nike logo|logo de nike)\b"#,
                       options: [.regularExpression, .caseInsensitive]) != nil {
             throw RoomMakerError.policyRefused("")
@@ -770,47 +809,41 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         guard width > 0, height > 0, width <= 32_000_000 / height else { throw RoomMakerError.payloadTooLarge }
     }
 
-    private func prepareCheckedPhoto(from photoURL: URL, redactingPeople: Bool = false) async throws -> CheckedPhotoPayload {
-        guard photoURL.isFileURL, let handle = try? FileHandle(forReadingFrom: photoURL) else {
-            throw RoomMakerError.photoUnusable("")
+    private func prepareCheckedPhoto(from input: RoomPhotoInput, redactingPeople: Bool = false,
+                                     byteLimit: Int = RemoteRoomMaker.maxPhotoBytes,
+                                     paletteOnly: Bool = false) async throws -> PreparedPhoto {
+        let detector = configuration.personDetector
+        let preparation = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let image = try RoomPhotoImage.thumbnail(from: input, maximumSide: RoomPhotoImage.uploadSide)
+            let jpeg = try RoomPhotoImage.encodeJPEG(image, byteLimit: byteLimit)
+            try Task.checkCancellation()
+            let prepared: (data: Data, usesPalette: Bool)
+            if redactingPeople {
+                prepared = try Self.prepareReferencePixels(image, jpeg: jpeg, detector: detector,
+                                                           byteLimit: byteLimit, paletteOnly: paletteOnly)
+            } else {
+                if try detector.containsPerson(in: jpeg) { throw RoomMakerError.personInPhoto("") }
+                prepared = (jpeg, false)
+            }
+            try Task.checkCancellation()
+            try Self.validatePhoto(prepared.data)
+            return PreparedPhoto(data: prepared.data, usesPalette: prepared.usesPalette)
         }
-        defer { try? handle.close() }
-        guard var data = try handle.read(upToCount: Self.maxPhotoBytes + 1) else {
-            throw RoomMakerError.photoUnusable("")
+        return try await withTaskCancellationHandler {
+            try await preparation.value
+        } onCancel: {
+            preparation.cancel()
         }
-        try Self.validatePhoto(data)
-        if redactingPeople {
-            let sanitized = try await prepareReferencePixels(data)
-            try Self.validatePhoto(sanitized.data)
-            return CheckedPhotoPayload(base64: sanitized.data.base64EncodedString(), mimeType: "image/jpeg",
-                                       usesPalette: sanitized.usesPalette)
-        }
-        let mime: String
-        if data.starts(with: [0xFF, 0xD8, 0xFF]) {
-            mime = "image/jpeg"
-        } else if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
-            mime = "image/png"
-        } else if data.starts(with: "RIFF".utf8), data.dropFirst(8).starts(with: "WEBP".utf8) {
-            mime = "image/webp"
-        } else {
-            data = try await RoomPhotoInput.jpeg(from: data)
-            try Self.validatePhoto(data)
-            mime = "image/jpeg"
-        }
-        if try configuration.personDetector.containsPerson(in: data) { throw RoomMakerError.personInPhoto("") }
-        return CheckedPhotoPayload(base64: data.base64EncodedString(), mimeType: mime)
     }
 
-    private func prepareReferencePixels(_ data: Data) async throws -> (data: Data, usesPalette: Bool) {
+    private static func prepareReferencePixels(
+        _ image: CGImage, jpeg: Data, detector: any LocalPhotoPersonDetector, byteLimit: Int, paletteOnly: Bool
+    ) throws -> (data: Data, usesPalette: Bool) {
         do {
-            // Normalize EXIF orientation and drop metadata before Vision or the outbound request.
-            let upright = try await RoomPhotoInput.jpeg(from: data)
-            let detector = configuration.personDetector
-            let regions = try detector.privacyRegions(in: upright)
-            guard !regions.isEmpty else { return (upright, false) }
-            guard let source = CGImageSourceCreateWithData(upright as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-                  let space = CGColorSpace(name: CGColorSpace.sRGB),
+            let regions = try detector.privacyRegions(in: jpeg)
+            guard paletteOnly || !regions.isEmpty else { return (jpeg, false) }
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
                   let context = CGContext(data: nil, width: image.width, height: image.height,
                                           bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                           bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
@@ -825,14 +858,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
             context.setFillColor(red: 0.48, green: 0.48, blue: 0.48, alpha: 1)
             context.fill(covers)
             guard let masked = context.makeImage() else { throw RoomMakerError.referencePrivacy }
-            let usesPalette = coverage > 0.55
+            let usesPalette = paletteOnly || coverage > 0.55
             let output = usesPalette ? try Self.referencePalette(from: masked, space: space) : masked
-            let bytes = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil)
-            else { throw RoomMakerError.referencePrivacy }
-            CGImageDestinationAddImage(destination, output, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { throw RoomMakerError.referencePrivacy }
-            let safe = bytes as Data
+            let safe = try RoomPhotoImage.encodeJPEG(output, byteLimit: byteLimit)
             guard try detector.privacyRegions(in: safe).isEmpty else { throw RoomMakerError.referencePrivacy }
             return (safe, usesPalette)
         } catch {
@@ -1081,6 +1109,9 @@ final class RemoteRoomMaker: RoomMaker, @unchecked Sendable {
         let code = payload?.code ?? payload?.error
         let remaining = payload?.roomsRemaining ?? payload?.creditsRemaining
         recordRooms(remaining ?? (response.statusCode == 402 ? 0 : nil), packs: payload?.packs)
+        if code == "prompt_too_long" {
+            return .promptTooLong(maxCharacters: payload?.maxCharacters ?? Self.maxPromptCharacters)
+        }
         if code == "preview_cap_reached" {
             return .previewLimitReached(used: payload?.previewsUsed ?? 5, max: payload?.maxPreviews ?? 5)
         }

@@ -38,7 +38,7 @@ struct CreatedRoomResult: Sendable {
 enum RoomMakerError: Error, LocalizedError, Equatable {
     case personInPhoto(String), policyRefused(String), promptTooLong(maxCharacters: Int), emptyPrompt
     case networkUnavailable(String), cancelled, generationFailed(String), noCreditsRemaining, comingSoon
-    case photoUnusable(String), referencePrivacy
+    case photoUnusable(String), unsupportedPhoto, referencePrivacy
     case upgradeRequired, signInRequired, rateLimited
     case previewLimitReached(used: Int, max: Int)
     case payloadTooLarge, roomTooLarge, accessDenied, expiredTicket, notFound, conflict, expired, jobExpired
@@ -59,6 +59,7 @@ enum RoomMakerError: Error, LocalizedError, Equatable {
         case .incompleteVariants: return L10n.t("maker.preview.incomplete")
         case .previewRejected: return L10n.t("maker.preview.rejected")
         case .photoUnusable: return L10n.t("maker.photoBad")
+        case .unsupportedPhoto: return L10n.t("maker.photoTypes")
         case .referencePrivacy: return L10n.t("maker.reference.privacy")
         case .upgradeRequired: return L10n.t("maker.upgrade")
         case .signInRequired: return L10n.t("maker.signIn")
@@ -623,7 +624,7 @@ final class LocalScriptRoomMaker: RoomMaker, @unchecked Sendable {
     }
 }
 
-enum RoomPhotoInput {
+enum RoomPhotoInput: Equatable, Sendable {
     case file(URL), image(Data), camera
 
     var needsTemporaryFile: Bool {
@@ -807,6 +808,7 @@ struct CreationNotice: Equatable {
             return make(.connection, "connection", L10n.t("maker.network"), [.retry])
         case .personInPhoto: return make(.person, "person", L10n.t("maker.person"), [.choosePhoto])
         case .photoUnusable: return make(.photo, "photo", L10n.t("maker.photoBad"), [.choosePhoto])
+        case .unsupportedPhoto: return CreationNotice(cause: .photo, title: reason.localizedDescription, detail: nil, actions: [.choosePhoto])
         case .referencePrivacy: return make(.photo, "photo", L10n.t("maker.reference.privacy"), [.choosePhoto])
         case .policyRefused: return make(.wording, "wording", L10n.t("maker.policy"), [.editDescription])
         case .promptTooLong(let limit): return make(.tooLong, "long", L10n.f("maker.long", limit), [.editDescription])

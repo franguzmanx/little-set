@@ -136,11 +136,20 @@ extension Engine: RoomSwitching {}
     /// What the composer holds. It lives here, not in the view, so a failed or closed request can be edited and sent again.
     struct RoomDraft {
         var prompt = ""
-        var photo: RoomPhotoInput?
+        var photos: [RoomPhotoInput] = []
+        var photo: RoomPhotoInput? {
+            get { photos.first }
+            set { photos = newValue.map { [$0] } ?? [] }
+        }
         var threePreviews = false
         var displayName = ""
     }
-    static let roomPhotoTypes: [UTType] = [.png, .jpeg, .heic, .webP]
+    static let roomPhotoTypes: [UTType] = [.png, .jpeg, .heic, .heif, .webP]
+    var roomPhotoLimit: Int { maker is RemoteRoomMaker ? 3 : 1 }
+    var canChangeRoomPhotos: Bool {
+        composer == .create && credits.pending == nil && !readOnly && !UIShot.active
+    }
+
     var composer: Composer?
     var draft = RoomDraft()
     @ObservationIgnored private var draftMode: Composer?
@@ -219,7 +228,7 @@ extension Engine: RoomSwitching {}
     }
 
     @MainActor func submitComposerDraft() {
-        submitRoom(prompt: draft.prompt, photo: draft.photo)
+        submitRoom(prompt: draft.prompt, photos: draft.photos)
     }
     @ObservationIgnored private var readyNoticeTask: Task<Void, Never>?
     var remotePreviewEditPrompt = ""
@@ -481,8 +490,12 @@ extension Engine: RoomSwitching {}
             if let last = lastRequest { draft.prompt = last.prompt }
         case .choosePhoto:
             openComposer(.create, keepDraft: true)
-            draft.photo = nil
-            chooseRoomPhoto()
+            if draft.photos.count <= 1 {
+                draft.photo = nil
+                chooseRoomPhoto()
+            } else {
+                creationNotice = CreationNotice(text: L10n.t("maker.reference.replace"))
+            }
         case .upgrade:
             creationNotice = nil
             if maker is RemoteRoomMaker && !AppAccount.shared.mayUseCallCamera {
@@ -498,19 +511,36 @@ extension Engine: RoomSwitching {}
 
     /// Choose a photo of the room from disk. It is attached to the draft; Make room sends it.
     @MainActor func chooseRoomPhoto() {
-        guard !readOnly, !UIShot.active else { return }
+        guard canChangeRoomPhotos, roomPhotoLimit == 1 || draft.photos.count < roomPhotoLimit else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.roomPhotoTypes
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = roomPhotoLimit > 1
         panel.begin { [weak self] response in
-            if response == .OK, let url = panel.url { self?.creationNotice = nil; self?.draft.photo = .file(url) }
+            if response == .OK { self?.attachRoomPhotos(panel.urls.map(RoomPhotoInput.file)) }
         }
     }
 
+    @MainActor func attachRoomPhotos(_ photos: [RoomPhotoInput]) {
+        guard canChangeRoomPhotos, !photos.isEmpty else { return }
+        let selection = roomPhotoLimit == 1 ? photos : draft.photos + photos
+        guard selection.count <= roomPhotoLimit else {
+            creationNotice = CreationNotice(text: L10n.t("maker.reference.limit"))
+            return
+        }
+        creationNotice = nil
+        draft.photos = selection
+    }
+
     @MainActor func submitRoom(prompt: String, photo: RoomPhotoInput? = nil) {
+        submitRoom(prompt: prompt, photos: photo.map { [$0] } ?? [])
+    }
+
+    @MainActor private func submitRoom(prompt: String, photos: [RoomPhotoInput]) {
         guard let mode = composer, credits.pending == nil else { return }
         creationNotice = nil
+        let photo = photos.first
+        let count = draft.threePreviews ? 3 : 1
         lastRequest = (mode, prompt, photo)
         if maker is ComingSoonRoomMaker {
             reportCreationError(RoomMakerError.comingSoon)
@@ -521,7 +551,8 @@ extension Engine: RoomSwitching {}
             return
         }
         let job: PendingRoomCreation
-        do { job = try credits.reserve(capture: photo?.needsTemporaryFile == true, remote: maker is RemoteRoomMaker) }
+        let remote = maker as? RemoteRoomMaker
+        do { job = try credits.reserve(capture: remote == nil && photo?.needsTemporaryFile == true, remote: remote != nil) }
         catch { reportCreationError(error); return }
         if !(maker is RemoteRoomMaker) { composer = nil }
         if case .camera = photo {
@@ -534,35 +565,35 @@ extension Engine: RoomSwitching {}
         creationTask = Task { @MainActor in
             guard !Task.isCancelled, credits.pending?.id == job.id else { return }
             do {
+                var reference = photo
+                var references = photos
                 var input: URL?
-                switch photo {
-                case .file(let url): input = url
-                case .camera, .image:
-                    guard let captured = job.tempPhoto else { throw RoomMakerError.generationFailed("") }
-                    let bytes: Data
-                    if case .image(let data) = photo {
-                        if maker is RemoteRoomMaker {
-                            try RemoteRoomMaker.validatePhoto(data)
-                            bytes = data
-                        } else {
-                            bytes = try await RoomPhotoInput.jpeg(from: data)
-                        }
-                    } else {
-                        for second in (1...3).reversed() {
-                            creationStatus = .countdown(second)
-                            try await Task.sleep(for: .seconds(1))
-                        }
-                        guard let takeRoomPhoto else { throw RoomMakerError.generationFailed("") }
-                        bytes = try await takeRoomPhoto()
+                if case .camera = photo {
+                    for second in (1...3).reversed() {
+                        creationStatus = .countdown(second)
+                        try await Task.sleep(for: .seconds(1))
                     }
-                    try await RoomPhotoInput.save(bytes, to: captured)
+                    guard let takeRoomPhoto else { throw RoomMakerError.generationFailed("") }
+                    let bytes = try await takeRoomPhoto()
                     try Task.checkCancellation()
-                    if case .camera = photo, maker is RemoteRoomMaker {
-                        draft.photo = .image(bytes)
-                    }
-                    input = captured
+                    reference = .image(bytes)
+                    references = [.image(bytes)]
+                    if remote != nil { draft.photos = references }
                     creationStatus = .working(editing: false, stage: nil, fraction: nil)
-                case nil: break
+                }
+                if remote == nil {
+                    switch reference {
+                    case .file(let url): input = url
+                    case .image(let data):
+                        guard let captured = job.tempPhoto else { throw RoomMakerError.generationFailed("") }
+                        let bytes: Data
+                        if case .camera = photo { bytes = data }
+                        else { bytes = try await RoomPhotoInput.jpeg(from: data) }
+                        try await RoomPhotoInput.save(bytes, to: captured)
+                        try Task.checkCancellation()
+                        input = captured
+                    default: break
+                    }
                 }
                 let progress: RoomProgressHandler = { update in
                     Task { @MainActor in
@@ -574,7 +605,7 @@ extension Engine: RoomSwitching {}
                         self.creationStatus = .working(editing: mode.editing, stage: stage, fraction: update.fraction)
                     }
                 }
-                if let remote = maker as? RemoteRoomMaker {
+                if let remote {
                     let session: RemoteRoomPreviewSession
                     let sourceURL: URL?
                     switch mode {
@@ -584,14 +615,14 @@ extension Engine: RoomSwitching {}
                         session = try await remote.createEditPreview(sourceRoomURL: source, prompt: prompt)
                     case .create:
                         sourceURL = nil
-                        if let input {
-                            session = try await remote.createReferencePreview(
-                                photoURL: input,
-                                hint: prompt.isEmpty ? nil : prompt,
-                                count: draft.threePreviews ? 3 : 1
-                            )
+                        if references.isEmpty {
+                            session = try await remote.createPreview(prompt: prompt, count: count)
                         } else {
-                            session = try await remote.createPreview(prompt: prompt, count: draft.threePreviews ? 3 : 1)
+                            session = try await remote.createReferencePreview(
+                                photos: references,
+                                hint: prompt.isEmpty ? nil : prompt,
+                                count: count
+                            )
                         }
                     }
                     try Task.checkCancellation()
