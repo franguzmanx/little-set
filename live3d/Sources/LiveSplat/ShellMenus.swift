@@ -3,12 +3,14 @@
 // follows; a checkmark on the current camera and room; items not ready yet are disabled, not hidden. Shortcuts: ⌘, Settings,
 // BENCH=1 keeps the old development menus (Cameras.swift, Clips.swift).
 import AppKit
+import SwiftUI
 
 final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
     let model: AppUIModel
     weak var delegate: AppDelegate?
     private var status: NSStatusItem?
-    private let cameraMenu = NSMenu(title: L10n.t("menu.camera")), roomMenu = NSMenu(title: L10n.t("menu.room")), statusMenu = NSMenu()
+    private let cameraMenu = NSMenu(title: L10n.t("menu.camera")), roomMenu = NSMenu(title: L10n.t("menu.room"))
+    private let popover = NSPopover()
 
     init(model: AppUIModel, delegate: AppDelegate) {
         self.model = model; self.delegate = delegate
@@ -94,11 +96,10 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
         help.addItem(item(L10n.f("menu.app_help", appDisplayName), #selector(openHelp), "?", target: self))
         help.addItem(item(L10n.t("menu.send_feedback"), #selector(openFeedback), target: self))
         NSApp.helpMenu = help; top(help, in: bar)
-        statusMenu.delegate = self
         return bar
     }
 
-    // Camera, Room and the menu bar extra are built again each time they open, so they show what is true now.
+    // Camera and Room are built again each time they open, so they show what is true now.
     func menuNeedsUpdate(_ menu: NSMenu) {
         model.refresh()
         menu.removeAllItems()
@@ -112,34 +113,7 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
             }
             menu.addItem(.separator())
             addRooms(to: menu)
-        } else if menu === statusMenu {
-            menu.addItem(item(L10n.f("menu.open_app", appDisplayName), #selector(openMain), target: self))
-            menu.addItem(item(L10n.t(model.on ? "menu.turn_room_off" : "menu.turn_room_on"), #selector(toggleOn), target: self))
-            addPictureCommands(to: menu)
-            menu.addItem(.separator())
-            addRooms(to: menu, installedOnly: true)
-            menu.addItem(.separator())
-            let cams = NSMenu(), c = NSMenuItem(title: L10n.f("menu.camera_colon", model.currentCamera?.name ?? L10n.t("menu.none")), action: nil, keyEquivalent: "")
-            addCameras(to: cams); c.submenu = cams; menu.addItem(c)
-            if !isPackagedApp && ClipUI.shared.recording {
-                menu.addItem(.separator())
-                menu.addItem(item(L10n.t("menu.stop_recording_clip"), #selector(stopClip), target: self))
-            }
-            menu.addItem(.separator())
-            if MainActor.assumeIsolated({ AppUpdater.shared.available }) {
-                menu.addItem(item(L10n.t("menu.check_updates"), #selector(checkForUpdates), target: self))
-            }
-            menu.addItem(item(L10n.t("menu.send_feedback"), #selector(openFeedback), target: self))
-            menu.addItem(item(L10n.t("menu.settings"), #selector(openSettings), target: self))
-            menu.addItem(item(L10n.f("menu.quit", appDisplayName), #selector(NSApplication.terminate(_:))))
         }
-    }
-
-    /// Who is shown in the picture, for when the window is behind a call.
-    private func addPictureCommands(to menu: NSMenu) {
-        let only = item(L10n.t("menu.show_only_me"), #selector(togglePeople), target: self)
-        only.state = model.hidePeopleBehind ? .on : .off
-        menu.addItem(only)
     }
 
     private func addCameras(to menu: NSMenu) {
@@ -152,10 +126,9 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
         }
     }
 
-    /// `installedOnly`: the menu bar extra lists the rooms this Mac has, without the ones coming soon.
-    private func addRooms(to menu: NSMenu, installedOnly: Bool = false) {
+    private func addRooms(to menu: NSMenu) {
         menu.autoenablesItems = false
-        for r in model.rooms where r.available || !installedOnly {
+        for r in model.rooms {
             let label = r.localizedName
             let it = item(r.available ? label : L10n.f("menu.coming_soon_paren", label), r.available ? #selector(pickRoom(_:)) : nil, target: self)
             it.representedObject = r.id
@@ -206,7 +179,6 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
         model.showsGuide = true
     }
     @objc private func toggleOn() { model.toggle() }
-    @objc private func togglePeople() { model.hidePeopleBehind.toggle() }
     @objc private func openHelp() { if let url = URL(string: L10n.t("help.url")) { NSWorkspace.shared.open(url) } }
     @objc private func openFeedback() { MainActor.assumeIsolated { FeedbackWindow.show(model: model) } }
     @objc private func stopClip() { if ClipUI.shared.recording { model.recordClip?() } }
@@ -215,15 +187,40 @@ final class ShellMenus: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
     @objc private func pickCamera(_ s: NSMenuItem) { if let id = s.representedObject as? String { model.pick(id) } }
 
-    /// The menu bar extra: a template symbol and a plain menu of commands. "Show in menu bar" in Settings adds and removes it.
+    @MainActor @objc private func togglePopover(_ sender: NSStatusBarButton) {
+        if popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        model.refresh()
+        let menu = StatusMenu(model: model) { [weak self] action in
+            guard let self else { return }
+            self.popover.close()
+            switch action {
+            case .open: self.openMain()
+            case .settings: self.openSettings()
+            case .feedback: self.openFeedback()
+            case .updates: self.checkForUpdates()
+            case .quit: NSApp.terminate(nil)
+            case .stopClip: self.stopClip()
+            case .close: break
+            }
+        }
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(rootView: menu)
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+    }
+
     private func setStatusItem(_ show: Bool) {
         if show, status == nil {
             let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             s.button?.image = Brand.menuBarImage()          // the brand glyph, a template image: macOS tints it
             s.button?.toolTip = appDisplayName
-            s.menu = statusMenu
+            s.button?.target = self
+            s.button?.action = #selector(togglePopover(_:))
             status = s
         } else if !show, let s = status {
+            popover.close()
             NSStatusBar.system.removeStatusItem(s); status = nil
         }
     }

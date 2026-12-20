@@ -221,8 +221,9 @@ extension Engine: RoomSwitching {}
     var roomsFilter: RoomsFilter = .included {
         didSet { if oldValue != roomsFilter { ui.resetFocus() } }
     }
-    var filteredRooms: [RoomInfo] {
-        rooms.filter { $0.available && $0.isUserOwned == (roomsFilter == .yours) }
+    var filteredRooms: [RoomInfo] { rooms(in: roomsFilter) }
+    func rooms(in filter: RoomsFilter) -> [RoomInfo] {
+        rooms.filter { $0.available && $0.isUserOwned == (filter == .yours) }
     }
     var balanceLabel: String {
         if maker is RemoteRoomMaker && remoteRoomsRemaining == nil { return L10n.t("rooms.buy.title") }
