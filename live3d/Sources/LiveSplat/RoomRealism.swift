@@ -70,6 +70,33 @@ struct RoomRealism {
         return exterior?.apply(extent: base.extent, arguments: [base, plate, missing]) ?? base
     }
 
+    // In a split photo the lamp plate is black behind the glass. Use its raw
+    // coverage, before white balance, to protect furniture and practical lights.
+    // The daylight plate is a reference for missing detail, not an additive light.
+    private static let nightDetail = CIColorKernel(source: """
+        kernel vec4 nightDetail(__sample base, __sample day, __sample lamp, __sample mask,
+                                float masked, float boost, float exposure, float strength) {
+            float indoor = max(lamp.r, max(lamp.g, lamp.b));
+            float peak = max(day.r, max(day.g, day.b)) / boost;
+            float visible = max(base.r, max(base.g, base.b));
+            float floorPeak = exposure * 0.12 * peak / (1.0 + 1.8 * peak);
+            float missing = max(0.0, floorPeak - visible);
+            float glass = 1.0 - smoothstep(0.0001, 0.001, indoor);
+            if (masked > 0.5) {
+                glass = smoothstep(0.25, 0.75, mask.b - max(mask.r, mask.g));
+            }
+            return vec4(base.rgb + day.rgb * (strength * glass * missing / max(peak * boost, 0.0001)), base.a);
+        }
+        """)
+
+    static func nightView(_ base: CIImage, day: CIImage, lamp: CIImage,
+                          mask: CIImage?, boost: Double,
+                          exposure: CGFloat, daylight: CGFloat, lampLevel: CGFloat) -> CIImage {
+        let strength = min(1, lampLevel) * max(0, 1 - daylight / 0.18)
+        let args: [Any] = [base, day, lamp, mask ?? lamp, mask == nil ? 0.0 : 1.0, boost, exposure, strength]
+        return nightDetail?.apply(extent: base.extent, arguments: args) ?? base
+    }
+
     private static let emit = CIColorKernel(source: """
         kernel vec4 emit(__sample p) { return vec4(clamp(p.rgb - 1.0, 0.0, 6.0), 1.0); }
         """)

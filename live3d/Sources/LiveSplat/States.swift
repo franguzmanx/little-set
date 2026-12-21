@@ -151,6 +151,11 @@ final class StateMix {
         }
     }
     struct Recipe { var level: [CGFloat], mired: [Double], cam: Double }
+    // Older photo packs stored the night view separately, then dimmed it a second time.
+    private(set) var recoverNightView = false
+    private(set) var photoRoom = false
+    var segmentation: CIImage?
+    var glassBoost: Double = 1
     var fixtures: [Fixture] = [], states: [String: Recipe] = [:], names: [String] = []
     /// on: the set has fixtures (every pass has a colour). driven: it also has states (they choose the levels, not the clock).
     var on: Bool { !fixtures.isEmpty }
@@ -389,6 +394,18 @@ final class StateMix {
         var defaults = [Double](repeating: PersonLight.neutralM, count: mean.count)
         for f in fixtures { defaults[f.at] = f.mired }
         var recipes: [String: StateMix.Recipe] = [:]
+        let glass = (json?["seg_map"] as? [String: Any])?["fractions"] as? [String: Double]
+        let names = Set(fixtures.map(\.name))
+        let splitNight = names == ["window", "lamp", "sky"]
+            && states["blue hour"]?["window"]?["level"] == 0.04
+            && states["blue hour"]?["sky"]?["level"] == 1
+        let legacyPair = names == ["window", "lamp"]
+            && states["blue hour"]?["window"]?["level"] == 0.1
+        let photo = (splitNight || legacyPair) && (json?["hdr_glass"] != nil || json?["seg_map"] != nil)
+            && states["night"]?["window"] == nil && states["night"]?["lamp"]?["level"] == 1
+            && states["day"]?["window"]?["level"] == 1
+        let recover = photo && glass?["glass"] != 0
+            && (legacyPair || states["night"]?["sky"]?["level"] == 0.25)
         for (name, passes) in states {
             var recipe = StateMix.Recipe(level: .init(repeating: 0, count: mean.count), mired: defaults, cam: PersonLight.neutralM)
             for (name, values) in passes {
@@ -404,6 +421,9 @@ final class StateMix {
                     if let k = kelvin { recipe.mired[f.at] = 1e6 / k }
                 }
             }
+            if recover, splitNight, name == "night", let sky = fixtures.first(where: { $0.name == "sky" }) {
+                recipe.level[sky.at] = 1
+            }
             // A recipe with an explicit camera white point is already balanced.
             // Otherwise give the simulated camera bounded adaptation, as the webcam has.
             if passes["camera"] == nil, let kelvin=seatLight(recipe, mean: mean, col: col).1 {
@@ -412,7 +432,26 @@ final class StateMix {
             }
             recipes[name] = recipe
         }
+        recoverNightView = recover
+        photoRoom = photo
+        glassBoost = max(1, json?["hdr_glass"] as? Double ?? 1)
         return recipes
+    }
+
+    // The sensor sees the desk, not the sky. Limit its influence to a small
+    // fraction of a stop and quantize it so a steady room can stay cached.
+    func photoInterior(_ recipe: Recipe, seen: LightSeen) -> Recipe {
+        guard photoRoom, let lamp = fixtures.first(where: { $0.name == "lamp" }) else { return recipe }
+        var result = recipe
+        if let lux = seen.lux {
+            let gain = 1 + 0.25 * StateRule.ramp(lux, 20, 200)
+            result.level[lamp.at] *= (gain * 20).rounded() / 20
+        }
+        if let k = seen.roomK, (1800...10000).contains(k) {
+            let correction = min(35, max(-35, 1e6 / k - recipe.mired[lamp.at]))
+            result.mired[lamp.at] += (correction / 5).rounded() * 5
+        }
+        return result
     }
 
     func roomColors(for recipe: Recipe) -> [[CGFloat]] {
@@ -452,6 +491,13 @@ extension Stage {
         s.mWant = s.mNow; s.room = Array(repeating: [1, 1, 1], count: n); s.person = s.room
         guard s.on else { return }                    // an old set, or SET_STATES=0: no states, the clock drives it as before
         if let recipes = s.decodeRecipes(json, mean: mean, col: col) { replaceRecipes(recipes) }
+        if s.recoverNightView, json?["seg_map"] != nil {
+            let url = URL(fileURLWithPath: directory).appendingPathComponent("roomgen/seg_classes.png")
+            if let mask = CIImage(contentsOf: url, options: [.colorSpace: NSNull()]) {
+                s.segmentation = mask.transformed(by: CGAffineTransform(
+                    scaleX: plateExtent.width / mask.extent.width, y: plateExtent.height / mask.extent.height))
+            }
+        }
         s.refresh()
         guard s.on else { return }
         logLine("fixtures: " + s.fixtures.map { String(format: "%@ %.2f at %.0f K%@", $0.name, $0.level, 1e6 / $0.mired, $0.lit ? "" : " (off)") }.joined(separator: " · "))
@@ -573,6 +619,9 @@ extension Stage {
     /// Blend the authored front fixture between the lamp and diffuse references.
     /// Keep the authored lamp and window geometry and surface reflectances.
     private func interiorRecipe(named name:String, seen:LightSeen) -> StateMix.Recipe? {
+        if sx.photoRoom, StateRule.dimRecipes.contains(name), let recipe = sx.states[name] {
+            return sx.photoInterior(recipe, seen: seen)
+        }
         // Without a room colour temperature reading (external webcam / desktop Mac /
         // Continuity Camera), keep the authored interior kelvin and levels untouched.
         guard let roomK = seen.roomK else { return nil }
@@ -699,6 +748,14 @@ extension Stage {
                 else { ims.append(blank); ws.append(zero) }
             }
             sm = k.apply(extent: big, arguments: [sm] + ims + ws) ?? sm
+        }
+        if !front, auto, sx.recoverNightView, sx.forced == nil, !sx.lampOff,
+           let window = sx.fixtures.first(where: { $0.name == "window" }),
+           let lamp = sx.fixtures.first(where: { $0.name == "lamp" }),
+           w[window.at] < 0.18, w[lamp.at] > 0 {
+            sm = RoomRealism.nightView(sm, day: bgPlate(at: window.at), lamp: bgPlate(at: lamp.at),
+                                        mask: sx.segmentation, boost: sx.glassBoost,
+                                        exposure: expo, daylight: w[window.at], lampLevel: w[lamp.at])
         }
         if !front, exteriorDaylight > 0, let day = sx.states["day"],
            let window = sx.fixtures.first(where: { $0.name == "window" }) {

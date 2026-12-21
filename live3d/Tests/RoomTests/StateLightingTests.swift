@@ -1,8 +1,49 @@
 import Foundation
+import CoreImage
 import Testing
 @testable import LiveSplat
 
 struct StateLightingTests {
+    @Test func nightPreservesExteriorAndAdaptsOnlyInterior() throws {
+        let mix = StateMix()
+        mix.fixtures = ["window", "lamp", "sky"].enumerated().map { i, name in
+            .init(name: name, at: i, level: 1, mired: 250, baked: nil, sun: false, lit: true)
+        }
+        func decode(_ level: Double, glass: Double = 0.25) throws -> StateMix.Recipe {
+            let states: [String: [String: [String: Double]]] = [
+                "day": ["window": ["level": 1]],
+                "blue hour": ["window": ["level": 0.04], "sky": ["level": 1]],
+                "night": ["lamp": ["level": 1], "sky": ["level": level]]
+            ]
+            let json: [String: Any] = ["states": states, "seg_map": ["fractions": ["glass": glass]]]
+            let recipes = mix.decodeRecipes(json, mean: [1, 0.2, 0.1], col: Array(repeating: [1,1,1], count: 3))
+            return try #require(recipes?["night"])
+        }
+        let legacy = try decode(0.25)
+        #expect(mix.recoverNightView)
+        #expect(legacy.level == [0, 1, 1])
+        let lit = mix.photoInterior(legacy, seen: LightSeen(lux: 300, roomK: 3100, side: 0, sunAlt: -12))
+        #expect(lit.level == [0, 1.25, 1])
+        #expect(lit.mired[1] > legacy.mired[1])
+        #expect(lit.mired[2] == legacy.mired[2])
+        let absent = mix.photoInterior(legacy, seen: LightSeen(lux: nil, roomK: nil, side: 0, sunAlt: -12))
+        #expect(absent.level == legacy.level)
+        #expect(try decode(1).level == legacy.level)
+        #expect(!mix.recoverNightView)
+        #expect(try decode(0.5).level[2] == 0.5)
+        #expect(!mix.recoverNightView)
+        #expect(try decode(0.25, glass: 0).level[2] == 0.25)
+        #expect(!mix.recoverNightView)
+    }
+
+    @Test func nightDetailFilterBuilds() {
+        let input = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
+        let view = RoomRealism.nightView(input, day: CIImage(color: .white), lamp: input,
+                                         mask: nil, boost: 1, exposure: 1, daylight: 0, lampLevel: 1)
+        #expect(view !== input)
+        #expect(view.extent == input.extent)
+    }
+
     // Authored recipe names from Oak Study, Reading Room and Green Den.
     private let oak = ["day", "overcast", "blue hour", "night", "hard sun left", "hard sun right"]
     private let reading = ["day", "overcast", "night"]
