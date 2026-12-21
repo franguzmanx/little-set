@@ -521,7 +521,12 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
         let out = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: mask,
                                       frame: 0, useMetal: true, explicitHistory: history)
-        XCTAssertLessThan(rgb(out, width: w, x: 50, y: 64).x, 0.04)
+        // A 98% confident mask inside opaque fabric must not transmit 2% of
+        // the bright replacement wall. Inspect all channels in linear light.
+        let fabric = rgb(out, width: w, x: 50, y: 64)
+        XCTAssertEqual(fabric.x, jacket.x, accuracy: 0.002)
+        XCTAssertEqual(fabric.y, jacket.y, accuracy: 0.002)
+        XCTAssertEqual(fabric.z, jacket.z, accuracy: 0.002)
         XCTAssertEqual(rgb(out, width: w, x: 110, y: 64).x, 0.5, accuracy: 0.01)
     }
 

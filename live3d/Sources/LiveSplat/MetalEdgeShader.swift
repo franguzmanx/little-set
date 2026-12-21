@@ -1102,6 +1102,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     float4 clear = at(history, q);
     float roomMatch = 0;
     float interiorChange = 0;
+    float patchChange = 1;
     if (nativeA < .995 && clear.a > .40) {
         float3 current = sqrt(max(rgbAt(photo, q), float3(0)));
         float3 empty = sqrt(max(clear.rgb / clear.a, float3(0)));
@@ -1144,14 +1145,27 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
             float tolerance = mix(.038, .10, max(detail, soft));
             float confidence = max(soft, smoothstep(.1, 1.75, agreement));
             roomMatch = (1.0 - smoothstep(tolerance * .68, tolerance, error)) * confidence;
-            // A dark sleeve can match one pixel of a dark shelf while covering
-            // its texture. Trust dense interiors only when the patch changed.
-            if (nativeA > .84 && high(current) < .25 && changed > 1.5 && roomMatch > 0) {
-                float core = nativeA;
-                for (int k = 0; k < 4; k++)
-                    core = min(core, at(alphaS, q + offsets[k]).r);
-                interiorChange = smoothstep(.84, .95, core) * smoothstep(1.5, 3.0, changed)
-                    * (1.0 - smoothstep(.18, .25, high(current)));
+            patchChange = max(smoothstep(.01, .025, error), smoothstep(.5, 1.5, changed));
+        }
+    }
+    // Low contrast makes foreground/background color separation unstable.
+    // Keep the camera sample inside dense dark patches, unless the recorded
+    // room still matches. Leave mixed edges and strand history to their solvers.
+    float2 delta = q - face.xy;
+    bool head = face.z > 0 && abs(delta.x) < 1.35 * face.z &&
+                delta.y > -.65 * face.w && delta.y < 1.7 * face.w;
+    float opaqueCore = 0;
+    if (!head && nativeA > .70 && nativeA < .995 && patchChange > 0) {
+        float3 camera = rgbAt(photo, q);
+        float peak = high(camera);
+        if (peak < .0625) {
+            float core = min(min(at(alphaS, q + float2(4,0)).r, at(alphaS, q - float2(4,0)).r),
+                             min(at(alphaS, q + float2(0,4)).r, at(alphaS, q - float2(0,4)).r));
+            opaqueCore = smoothstep(.70, .86, min(core, nativeA)) * patchChange
+                * (1.0 - smoothstep(.0324, .0625, peak));
+            if (opaqueCore >= 1) {
+                output.write(float4(camera, 1), p);
+                return;
             }
         }
     }
@@ -1181,7 +1195,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float weight = weak ? smoothstep(.5, 2.0, nearby) : smoothstep(.25, 1.6, nearby);
         roomMatch = max(roomMatch, weight * (1.0 - smoothstep(.80, .95, nativeA)));
     }
-    if ((weak && roomMatch > .25) || (roomMatch >= .999 && interiorChange == 0)) {
+    if ((weak && roomMatch > .25) || (roomMatch >= .999 && interiorChange == 0 && opaqueCore == 0)) {
         output.write(float4(0), p);
         return;
     }
@@ -1284,6 +1298,8 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float4 restored = float4(clamp(premul, float3(0), float3(nativeA)), nativeA);
         subject = mix(subject, restored * (1.0 - seam), interiorChange);
     }
+    if (opaqueCore > 0)
+        subject = mix(subject, float4(rgbAt(photo, q), 1), opaqueCore);
     writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject, background.rgb, photo, here, face,
               support, backdrop.a, localSupport.g, seam, rim);
 }
