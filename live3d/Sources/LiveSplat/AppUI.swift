@@ -352,21 +352,45 @@ extension Engine: RoomSwitching {}
         NSWorkspace.shared.open(folder)
     }
 
-    /// The owner chose a room (strip, arrows, keys, Room menu, menu bar extra): load it and remember it.
+    /// All room pickers, including keyboard navigation, come through here.
     func pickRoom(_ room: RoomInfo) {
-        dismissReadyNotice()
-        guard room.directory != nil else { return }
-        guard (!readOnly || UIShot.active), roomSwitcher != nil else { return }
-        roomsFilter = room.isUserOwned ? .yours : .included
-        if !on { setOn(true) }
+        guard !readOnly || UIShot.active, roomSwitcher != nil else { return }
+        guard room.available, rooms.contains(room) else { syncCommitted(); return }
         if loadingRoom { pendingLoad = room; return }
-        guard room.id != roomID || shownRoomID != roomID else { syncCommitted(); return }
+        if on && room.id == roomID && shownRoomID == roomID {
+            syncCommitted()
+            return
+        }
+        guard sendingVideo else {
+            applyRoom(room)
+            return
+        }
+        // The shelf optimistically commits clicks and arrow keys. Keep the current
+        // selection until this particular room has been approved.
+        syncCommitted()
+        confirmCallChange(to: room) { [weak self] in
+            self?.applyRoom(room)
+        }
+    }
+
+    private func applyRoom(_ room: RoomInfo) {
+        dismissReadyNotice()
+        roomsFilter = room.isUserOwned ? .yours : .included
+        guard room.id != roomID || shownRoomID != roomID else {
+            setOn(true)
+            syncCommitted()
+            return
+        }
         // A test clip names one room in its header and is replayed with that room.
         guard !ClipUI.shared.recording else {
             flash(Notice(id: "room-load", symbol: "record.circle", text: L10n.t("notice.stop_clip_for_room")))
             syncCommitted(); return
         }
-        load(room)
+        // If the effect is off, don't flash the previous room while decoding the new one.
+        let activateAfterLoad = !on
+        load(room) { [weak self] loaded in
+            if loaded && activateAfterLoad { self?.setOn(true) }
+        }
     }
 
     /// A room is loading while another is chosen: the newest choice loads next, so no click is lost and nothing is locked.
@@ -418,7 +442,7 @@ extension Engine: RoomSwitching {}
     }
 
     func closeStrip() { dismissReadyNotice(); ui.closeStrip() }
-    func selectRoom(_ id: String) { dismissReadyNotice(); perform(ui.select(id)) }
+    func selectRoom(_ id: String) { perform(ui.select(id)) }
     func stepRoom(_ delta: Int) {
         let ids = filteredRooms.map(\.id)
         perform(ui.step(delta, within: ids))
@@ -1101,8 +1125,6 @@ extension Engine: RoomSwitching {}
 
     func tryCreatedRoom() {
         guard case .ready(let id) = creationStatus else { return }
-        dismissReadyNotice()
-        roomsFilter = .yours
         selectRoom(id)
     }
 
@@ -1271,24 +1293,68 @@ extension Engine: RoomSwitching {}
         engine?.queue.async { [weak self] in self?.engine?.matched = value }
     }
 
+    var sendingVideo: Bool {
+        callCameraLive || engine?.vcam.state == "enviando"
+    }
+
     func toggle() {
-        guard on && (callCameraLive || engine?.vcam.state == "enviando") else {
+        guard sendingVideo else {
             setOn(!on)
             return
         }
-        guard let viewer, viewer.attachedSheet == nil else { return }
+        if on {
+            confirmCallChange(to: nil) { [weak self] in self?.setOn(false) }
+        } else if let room, !loadingRoom {
+            confirmCallChange(to: room) { [weak self] in self?.setOn(true) }
+        }
+    }
+
+    /// A nil target means revealing the real background. Only an explicit click
+    /// on the second button may change the video being sent.
+    private func confirmCallChange(to target: RoomInfo?, apply: @escaping () -> Void) {
+        guard let viewer else { return }
+        let parent: NSWindow
+        if let sheet = viewer.attachedSheet {
+            // A newly generated room can be selected inside the creation sheet.
+            guard case .ready(let id) = creationStatus, id == target?.id,
+                  remotePreview != nil, sheet.attachedSheet == nil else { return }
+            parent = sheet
+        } else {
+            parent = viewer
+        }
         if !UIShot.active {
             viewer.makeKeyAndOrderFront(nil)
             NSApp.activate()
         }
         let alert = NSAlert()
-        alert.messageText = L10n.t("calls.reveal")
-        alert.informativeText = L10n.t("calls.revealDetail")
-        alert.addButton(withTitle: L10n.t("maker.cancel")).keyEquivalent = "\r"
-        alert.addButton(withTitle: L10n.t("menu.turn_room_off"))
-        alert.beginSheetModal(for: viewer) { [weak self] response in
-            if response == .alertSecondButtonReturn { self?.setOn(false) }
+        if let target {
+            alert.messageText = L10n.f("calls.useRoom", target.displayTitle)
+            alert.informativeText = L10n.t("calls.useRoomDetail")
+            if let image = roomPictures[target.id] { alert.icon = image }
+        } else {
+            alert.messageText = L10n.t("calls.reveal")
+            alert.informativeText = L10n.t("calls.revealDetail")
         }
+        let cancel = alert.addButton(withTitle: L10n.t("maker.cancel"))
+        alert.addButton(withTitle: L10n.t(target == nil ? "menu.turn_room_off" : "ui.useRoom"))
+        let originalID = roomID
+        let wasOn = on
+        // Keep Escape available even when Cancel is the default Return button.
+        let escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak cancel] event in
+            guard event.keyCode == 53, let cancel, let window = cancel.window,
+                  event.window === window else { return event }
+            cancel.performClick(nil)
+            return nil
+        }
+        alert.beginSheetModal(for: parent) { [weak self] response in
+            if let escape { NSEvent.removeMonitor(escape) }
+            guard response == .alertSecondButtonReturn, let self,
+                  self.roomID == originalID, self.on == wasOn else { return }
+            if let target, !self.rooms.contains(target) || self.loadingRoom { return }
+            apply()
+        }
+        // AppKit assigns the alert's shortcuts when the sheet opens.
+        alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
     }
 
     /// Fade the update prompt after inactivity. The selector stays available until View > Hide Controls.

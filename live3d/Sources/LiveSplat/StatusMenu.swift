@@ -56,8 +56,9 @@ struct StatusMenu: View {
             }
             divider
             Toggle(isOn: Binding(get: { model.on }, set: { value in
-                // Preserve the confirmation before revealing a real room during a call.
-                if value != model.on { model.toggle() }
+                guard value != model.on else { return }
+                if model.sendingVideo { perform(.close) }
+                model.toggle()
             })) {
                 label(L10n.t("menu.background"), "photo")
             }
@@ -97,12 +98,14 @@ struct StatusMenu: View {
     }
 
     private var rooms: some View {
-        let choices = model.rooms(in: filter)
+        let yours = model.rooms(in: .yours)
+        let included = model.rooms(in: .included)
+        let choices = filter == .yours ? yours : included
         return VStack(spacing: 0) {
             back(L10n.t("ui.rooms"))
             Picker(L10n.t("ui.rooms"), selection: $filter) {
-                Text(L10n.t("ui.yours")).tag(AppUIModel.RoomsFilter.yours)
-                Text(L10n.t("ui.included")).tag(AppUIModel.RoomsFilter.included)
+                Text("\(L10n.t("ui.yours")) (\(yours.count))").tag(AppUIModel.RoomsFilter.yours)
+                Text("\(L10n.t("ui.included")) (\(included.count))").tag(AppUIModel.RoomsFilter.included)
             }
             .labelsHidden().pickerStyle(.segmented).controlSize(.large).padding(.horizontal, 6).padding(.bottom, 8)
             if choices.isEmpty && filter == .yours {
@@ -120,7 +123,7 @@ struct StatusMenu: View {
                     }
                     .frame(height: CGFloat(min(3, (choices.count + 1) / 2)) * 104 + 2)
                     .id(filter)
-                    .onAppear { proxy.scrollTo(model.roomID, anchor: .top) }
+                    .onAppear { proxy.scrollTo(model.roomID) }
                 }
             }
         }
@@ -129,8 +132,9 @@ struct StatusMenu: View {
     private func tile(_ room: RoomInfo) -> some View {
         let selected = model.on && model.roomID == room.id
         return Button {
-            model.pickRoom(room)
             page = .home
+            if model.sendingVideo { perform(.close) }
+            model.pickRoom(room)
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Color.clear.frame(height: 75)

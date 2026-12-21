@@ -180,6 +180,12 @@ final class RoomCreationTests: XCTestCase {
         XCTAssertTrue(ui.rooms.contains { $0.id == "from-words" && $0.isUserOwned })
         XCTAssertEqual(ui.credits.previewRoomCreditsRemaining, 4)
         ui.tryCreatedRoom()
+        XCTAssertFalse(ui.loadingRoom)
+        XCTAssertEqual(ui.ui.committed, "original")
+        XCTAssertEqual(ui.creationStatus, .ready("from-words"))
+        XCTAssertNil(frames.directory)
+        ui.callCameraLive = false
+        ui.tryCreatedRoom()
         try await waitUntil("chosen room loaded") { ui.roomID == "from-words" && !ui.loadingRoom }
         XCTAssertEqual(frames.directory?.resolvingSymlinksInPath().path, self.personal.appendingPathComponent("from-words").resolvingSymlinksInPath().path)
     }

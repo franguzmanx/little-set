@@ -211,9 +211,17 @@ final class RoomsUIStateTests: XCTestCase {
         let suite = "RoomsUIStateTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let model = AppUIModel(engine: nil, setDir: "test", defaults: defaults, maker: ComingSoonRoomMaker(),
-                               ownedRoot: FileManager.default.temporaryDirectory, readCatalog: { [] })
+        let root = FileManager.default.temporaryDirectory
+        let rooms = ["studio", "loft"].map { id in
+            RoomInfo(id: id, name: id, detail: "", symbol: "house", directory: root.appendingPathComponent(id))
+        }
+        let switcher = CountingSwitcher()
+        let model = AppUIModel(engine: nil, setDir: root.appendingPathComponent("studio").path, defaults: defaults,
+                               maker: ComingSoonRoomMaker(), ownedRoot: root, readCatalog: { rooms }, roomSwitcher: switcher)
         model.callCameraLive = true
+        model.stepRoom(1)
+        XCTAssertEqual(model.ui.committed, "studio")
+        XCTAssertTrue(switcher.loads.isEmpty)
         model.toggle()
         XCTAssertTrue(model.on)
         model.callCameraLive = false
@@ -221,7 +229,13 @@ final class RoomsUIStateTests: XCTestCase {
         XCTAssertFalse(model.on)
         model.callCameraLive = true
         model.toggle()
-        XCTAssertTrue(model.on)
+        XCTAssertFalse(model.on)
+        model.pickRoom(rooms[1])
+        XCTAssertFalse(model.on)
+        XCTAssertTrue(switcher.loads.isEmpty)
+        model.callCameraLive = false
+        model.pickRoom(rooms[1])
+        XCTAssertEqual(switcher.loads, ["loft"])
     }
 
     func testRemoteJobDoesNotUseLocalAllowance() throws {
@@ -258,7 +272,7 @@ final class RoomsUIStateTests: XCTestCase {
     // MARK: Strings
 
     func testRoomsStringsInEveryLanguageWithoutLongDashes() throws {
-        let keys = ["ui.rooms", "ui.show_rooms", "ui.hide_rooms", "ui.previous_room", "ui.next_room", "ui.more",
+        let keys = ["calls.useRoom", "calls.useRoomDetail", "ui.rooms", "ui.show_rooms", "ui.hide_rooms", "ui.previous_room", "ui.next_room", "ui.more",
                     "ui.who_in_picture", "ui.zoom", "ui.live_in", "ui.live", "maker.wait", "maker.cancelFree", "maker.done",
                     "maker.clear", "maker.photo", "maker.removePhoto", "maker.title.new", "maker.title.edit"]
                     + RoomCreationStage.allCases.map { "maker.stage.\($0.rawValue)" } + ["maker.stage.changing"]
