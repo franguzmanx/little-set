@@ -147,6 +147,19 @@ final class RoomToneTests: XCTestCase {
         XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
         XCTAssertEqual(ramp[255], 255, accuracy: 0.01)
         let held = tone.value.fill
+        // A small amount of available highlight headroom used to disable
+        // ambient matching entirely on the city plate.
+        let shadows = Array(repeating: SIMD3<Float>(repeating: 0.04), count: 100)
+        let walls = Array(repeating: SIMD3<Float>(repeating: 0.32), count: 200)
+        let lights = Array(repeating: SIMD3<Float>(repeating: 0.74), count: 30)
+        let bright = try XCTUnwrap(RoomTone.Daylight(rgb: shadows + Array(repeating: SIMD3(repeating: 0.80), count: 230),
+                                                     faceKey: 0.60, ambient: camera))
+        let city = try XCTUnwrap(RoomTone.Daylight(rgb: shadows + walls + lights, ambient: dim))
+        var adjusted = RoomTone()
+        adjusted.observeInterior(camera: bright, room: city, seatEV: 0)
+        adjusted.step(5, daylight: 0)
+        XCTAssertLessThan(adjusted.value.daylight.y, 0)
+        XCTAssertGreaterThan(adjusted.value.fill.x, held.x * 0.95)
         tone.step(5, daylight: 0.5)
         XCTAssertEqual(tone.value.fill, held * 0.5)
         tone.step(5, daylight: 1)

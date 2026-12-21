@@ -1,5 +1,6 @@
 // Scene-linear operations on the room plate. Camera colour and alpha never enter these filters.
 import CoreImage
+import simd
 
 struct RoomRealism {
     let softness, shadow, veil, clock, exposure: Bool
@@ -95,6 +96,57 @@ struct RoomRealism {
         let strength = min(1, lampLevel) * max(0, 1 - daylight / 0.18)
         let args: [Any] = [base, day, lamp, mask ?? lamp, mask == nil ? 0.0 : 1.0, boost, exposure, strength]
         return nightDetail?.apply(extent: base.extent, arguments: args) ?? base
+    }
+
+    // A desk light can illuminate both cheeks without reaching the Mac's lid
+    // sensor. Use only settled cheek pairs. Hold the last reading through turns.
+    struct FrontLight {
+        private var target = SIMD3<Double>.zero
+        private(set) var value = SIMD3<Double>.zero
+
+        mutating func step(face: RoomMatch.Face?, kelvin: Double?, seconds: Double) {
+            if let face {
+                let frontal = 1 - StateRule.ramp(abs(Double(face.side)), 0.12, 0.42)
+                let bright = StateRule.ramp(Double(face.luminance), 0.16, 0.40)
+                let strength = frontal * bright
+                // The camera has already balanced most of the light. Preserve
+                // a modest residual cast, independent of skin colour.
+                var warmth = 0.0
+                if let kelvin, (1800...10000).contains(kelvin) {
+                    let shift = 1e6 / kelvin - 1e6 / 5200.0
+                    warmth = min(0.34, max(-0.18, shift * 0.0024))
+                }
+                let next = strength * SIMD3<Double>(1 + warmth, 1 - 0.14 * warmth, 1 - warmth)
+                if simd_abs(next - target).max() > 0.10 || strength == 0 { target = next }
+            }
+            value += (target - value) * -expm1(-max(0, seconds) / 0.55)
+            if simd_abs(value - target).max() < 0.006 { value = target }
+        }
+    }
+
+    // Scene-linear reflected light. The lamp pass contains only the interior
+    // on split packs. On older single exposures the HDR day pane is our proxy.
+    private static let bounce = CIColorKernel(source: """
+        kernel vec4 frontBounce(__sample base, __sample lamp, __sample day, __sample depth,
+                                vec3 light, float singlePlate) {
+            float indoor = max(lamp.r, max(lamp.g, lamp.b));
+            float pane = singlePlate * smoothstep(0.65, 1.0, max(day.r, max(day.g, day.b)));
+            float surface = smoothstep(0.002, 0.025, indoor) * (1.0 - pane);
+            float peak = max(base.r, max(base.g, base.b));
+            float headroom = 1.0 - smoothstep(0.18, 0.65, peak);
+            float z = max(1.0, depth.r);
+            float falloff = 1.0 / (1.0 + 0.09 * z * z);
+            float y = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+            vec3 diffuse = mix(base.rgb, vec3(y), 0.55);
+            return vec4(base.rgb + diffuse * light * (surface * headroom * falloff), base.a);
+        }
+        """)
+
+    static func frontBounce(_ base: CIImage, lamp: CIImage, day: CIImage?, depth: CIImage,
+                            light: SIMD3<Double>) -> CIImage {
+        let color = CIVector(x: light.x, y: light.y, z: light.z)
+        let args: [Any] = [base, lamp, day ?? lamp, depth, color, day == nil ? 0.0 : 1.0]
+        return bounce?.apply(extent: base.extent, arguments: args) ?? base
     }
 
     private static let emit = CIColorKernel(source: """

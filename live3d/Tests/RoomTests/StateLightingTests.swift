@@ -4,6 +4,49 @@ import Testing
 @testable import LiveSplat
 
 struct StateLightingTests {
+    @Test func frontLightRespondsToCheeksEvenWhenTheLidSensorMissesTheLight() {
+        var light = RoomRealism.FrontLight()
+        let bright = RoomMatch.Face(luminance: 0.39, side: -0.04)
+        light.step(face: bright, kelvin: 2870, seconds: 0.033)
+        #expect(light.value.y > 0 && light.value.y < 0.1)
+        light.step(face: bright, kelvin: 2870, seconds: 6)
+        let warm = light.value
+        #expect(warm.x > warm.y && warm.y > warm.z && warm.y > 0.8)
+        light.step(face: nil, kelvin: nil, seconds: 2)
+        light.step(face: .init(luminance: 0.38, side: 0.02), kelvin: 2880, seconds: 1)
+        #expect(light.value == warm)
+        light.step(face: .init(luminance: 0.39, side: 0.6), kelvin: 2870, seconds: 6)
+        #expect(light.value == .zero)
+        light.step(face: bright, kelvin: nil, seconds: 6)
+        #expect(light.value.x == light.value.z && light.value.y > 0.8)
+        light.step(face: .init(luminance: 0.1, side: 0), kelvin: 2870, seconds: 6)
+        #expect(light.value == .zero)
+    }
+
+    @Test func frontBounceProtectsGlassAndEmissivePixels() {
+        let context = CIContext(options: [.workingFormat: CIFormat.RGBAf.rawValue])
+        func sample(_ level: Float, depth: Double, glass: Bool = false, combined: Bool = false) -> SIMD4<Float> {
+            let pixel = SIMD4<Float>(level, level, level, 1)
+            let image = CIImage(bitmapData: withUnsafeBytes(of: pixel) { Data($0) }, bytesPerRow: 16,
+                                size: CGSize(width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+            let lit = RoomRealism.frontBounce(image, lamp: glass && !combined ? .black : image,
+                day: combined ? CIImage(color: .white) : nil, depth: RoomRealism.wallDepth(depth),
+                light: SIMD3(1.2, 1, 0.8))
+            var result = SIMD4<Float>.zero
+            context.render(lit, toBitmap: &result, rowBytes: 16, bounds: image.extent,
+                           format: .RGBAf, colorSpace: nil)
+            return result
+        }
+        let near = sample(0.12, depth: 1)
+        let far = sample(0.12, depth: 5)
+        #expect(near.x > near.y && near.y > near.z)
+        #expect(near.y > far.y && far.y > 0.12)
+        #expect(abs(sample(0.12, depth: 1, glass: true).y - 0.12) < 0.001)
+        #expect(abs(sample(0.12, depth: 1, glass: true, combined: true).y - 0.12) < 0.001)
+        #expect(abs(sample(0.95, depth: 1).y - 0.95) < 0.001)
+        #expect(sample(0, depth: 1).y == 0)
+    }
+
     @Test func nightPreservesExteriorAndAdaptsOnlyInterior() throws {
         let mix = StateMix()
         mix.fixtures = ["window", "lamp", "sky"].enumerated().map { i, name in

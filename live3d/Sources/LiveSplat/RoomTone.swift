@@ -202,8 +202,14 @@ struct RoomTone {
         interiorCamera = camera
         let fit = camera.interiorCorrection(for: room)
         var fill = SIMD4<Float>.zero
-        if fit.y == 0, let key = camera.faceKey, let source = camera.ambient, let plate = room.ambient {
+        if let key = camera.faceKey, let source = camera.ambient, let plate = room.ambient {
+            // A tiny highlight adjustment used to cancel all ambient fill.
+            // Subtract the lift already supplied by the highlight curve.
             fill = source.correction(for: plate, faceKey: key)
+            if fill.x > 0 {
+                let remaining = max(0, fill.x + fit.y)
+                fill *= remaining / fill.x
+            }
         }
         interior = (seatEV, fit, fill)
     }

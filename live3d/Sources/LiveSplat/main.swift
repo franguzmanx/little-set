@@ -693,6 +693,7 @@ final class Stage {
     private var sensorFit = RoomRealism.Sensor()
     private var shadowSide = 0.0
     private var metricDepth: CIImage?
+    private var frontLight = RoomRealism.FrontLight()
     private lazy var fallbackDepth = RoomRealism.wallDepth(wallMetres)
     private var bandwidth = RoomBandwidth.Fit()
     private var plateCleanup = 0.0
@@ -898,6 +899,7 @@ final class Stage {
         roomCamera = previous.roomCamera
         cameraHalf = previous.cameraHalf
         cameraLight = previous.cameraLight
+        frontLight = previous.frontLight
         roomMatch = previous.roomMatch
         captureResponse = previous.captureResponse
         captureLuma = previous.captureLuma
@@ -985,6 +987,7 @@ final class Stage {
                       255 * (tone.value.destination.y - tone.value.source.y), grainCalibration.rms, grainCalibration.appliedRMS,
                       grainCalibration.chromaRMS.x, grainCalibration.chromaRMS.y, grainCalibration.source,
                       cameraLight.residual, cctText, toneOpening.reason, String(describing: tone.value.daylight), String(describing: tone.value.fill))
+            + String(format: " frontRGB=%.2f/%.2f/%.2f", frontLight.value.x, frontLight.value.y, frontLight.value.z)
     }
 
     func refitLens() {
@@ -1071,6 +1074,7 @@ final class Stage {
         grainCalibration.recalibrate(at: calls)
         localWant = 0; localNow = 0; satWant = 1; satNow = 1
         cameraLight = CameraLight()
+        frontLight = RoomRealism.FrontLight()
         roomBalance = SIMD3(repeating: 1)
         nextSurfaceTime = -.infinity
         nightReference = nil
@@ -1953,6 +1957,24 @@ final class Stage {
         let nominal = big.insetBy(dx: big.width * (1 - 1 / over.width) / 2,
                                   dy: big.height * (1 - 1 / over.height) / 2)
         tonePlate = drawn ? nil : sm.cropped(to: nominal)
+        // Apply after metering the authored plate so metering cannot cancel
+        // the bounce. The room's optics and the presenter's shadow follow.
+        if !drawn, sx.photoRoom, auto, sx.forced == nil, !sx.lampOff, frontLight.value.y > 0,
+           let lamp = sx.fixtures.first(where: { $0.name == "lamp" }),
+           let window = sx.fixtures.first(where: { $0.name == "window" }),
+           w[lamp.at] > 0, w[window.at] < 1 {
+            let depth: CIImage
+            if let metricDepth {
+                depth = metricDepth.transformed(by: CGAffineTransform(
+                    scaleX: big.width / metricDepth.extent.width, y: big.height / metricDepth.extent.height))
+            } else {
+                depth = fallbackDepth
+            }
+            let weight = min(1, w[lamp.at]) * (1 - w[window.at])
+            sm = RoomRealism.frontBounce(sm, lamp: bgPlate(at: lamp.at),
+                day: sx.fixtures.count == 2 ? bgPlate(at: window.at) : nil,
+                depth: depth, light: frontLight.value * weight)
+        }
         let sharpWide = (drawn ? sm.transformed(by: sensorPose) : view(sm, sensor: roomTransform)).cropped(to: setExt)
         return (sharpWide, keep)
     }
@@ -1978,6 +2000,10 @@ final class Stage {
         let n = w.count
         if sx.driven {
             stateStep()
+            if sx.photoRoom, sx.personOn, sx.forced == nil, auto {
+                frontLight.step(face: toneOpening.validFrame ? roomMatch.exposureFace : nil,
+                                kelvin: sx.roomK, seconds: captureInterval)
+            }
         }
         else if auto {
             if timelapse { hour += 1.0 / 40; if hour >= 24 { hour -= 24 } }       // an hour every 1.3 seconds
@@ -2051,7 +2077,7 @@ final class Stage {
         let still = tiltNow == tiltWas && rollNow == rollWas && zip(w, target).allSatisfy { $0 == $1 } && (live == nil || roomTiltNow == roomWas) && sx.still
         func makeRoomKey(_ softness: Double) -> String {
             still ? (w.map { String(format: "%.3f", $0) } + [String(format: "%.2f %.1f %.2f", tiltNow, viewHalf, rollNow), mirror ? "m" : "n", dayKey + sx.key + String(format: "%.3f", exteriorDaylight), String(format: "%.2f %.2f %.2f %.2f", softness, lens.detail, outputDetail, plateCleanup)]
-                       + ["zoom \(crop.a) \(crop.tx) \(crop.ty)"]
+                       + ["zoom \(crop.a) \(crop.tx) \(crop.ty)", "front \(frontLight.value)"]
                        + (live == nil ? [] : [String(format: "splat %.2f", roomTiltNow)])).joined(separator: ",") : ""
         }
         var key = makeRoomKey(effectiveLensSoftness)
