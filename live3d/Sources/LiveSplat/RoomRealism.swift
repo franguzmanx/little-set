@@ -80,8 +80,11 @@ struct RoomRealism {
             float indoor = max(lamp.r, max(lamp.g, lamp.b));
             float peak = max(day.r, max(day.g, day.b)) / boost;
             float visible = max(base.r, max(base.g, base.b));
-            float floorPeak = exposure * 0.12 * peak / (1.0 + 1.8 * peak);
-            float missing = max(0.0, floorPeak - visible);
+            // A hard floor flattens a whole skyline into the same grey.
+            // Taper recovery with slope >= -0.5 so even faint night detail survives.
+            float detail = exposure * 0.04 * peak / (1.0 + peak);
+            float fade = max(0.0, 1.0 - visible / max(4.0 * detail, 0.0001));
+            float missing = detail * fade * fade;
             float glass = 1.0 - smoothstep(0.0001, 0.001, indoor);
             if (masked > 0.5) {
                 glass = smoothstep(0.25, 0.75, mask.b - max(mask.r, mask.g));
@@ -104,6 +107,12 @@ struct RoomRealism {
         private var target = SIMD3<Double>.zero
         private(set) var value = SIMD3<Double>.zero
 
+        // Keep the cached room through changes too small to see. Use the
+        // same rounded light for rendering and for the cache key.
+        var applied: SIMD3<Double> {
+            (value * 32).rounded(.toNearestOrEven) / 32
+        }
+
         mutating func step(face: RoomMatch.Face?, kelvin: Double?, seconds: Double) {
             if let face {
                 let frontal = 1 - StateRule.ramp(abs(Double(face.side)), 0.12, 0.42)
@@ -114,7 +123,7 @@ struct RoomRealism {
                 var warmth = 0.0
                 if let kelvin, (1800...10000).contains(kelvin) {
                     let shift = 1e6 / kelvin - 1e6 / 5200.0
-                    warmth = min(0.34, max(-0.18, shift * 0.0024))
+                    warmth = min(0.14, max(-0.10, shift * 0.001))
                 }
                 let next = strength * SIMD3<Double>(1 + warmth, 1 - 0.14 * warmth, 1 - warmth)
                 if simd_abs(next - target).max() > 0.10 || strength == 0 { target = next }
@@ -131,9 +140,10 @@ struct RoomRealism {
                                 vec3 light, float singlePlate) {
             float indoor = max(lamp.r, max(lamp.g, lamp.b));
             float pane = singlePlate * smoothstep(0.65, 1.0, max(day.r, max(day.g, day.b)));
-            float surface = smoothstep(0.002, 0.025, indoor) * (1.0 - pane);
+            float surface = smoothstep(0.0005, 0.008, indoor) * (1.0 - pane);
             float peak = max(base.r, max(base.g, base.b));
-            float headroom = 1.0 - smoothstep(0.18, 0.65, peak);
+            // A smooth shoulder lifts dark materials more than lit walls.
+            float headroom = (1.0 - smoothstep(0.35, 0.65, peak)) / (1.0 + 6.0 * peak);
             float z = max(1.0, depth.r);
             float falloff = 1.0 / (1.0 + 0.09 * z * z);
             float y = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));

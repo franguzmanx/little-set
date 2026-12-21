@@ -694,6 +694,9 @@ final class Stage {
     private var shadowSide = 0.0
     private var metricDepth: CIImage?
     private var frontLight = RoomRealism.FrontLight()
+    #if LIGHT_METER
+    let lightMeter = LiveLightMeter()
+    #endif
     private lazy var fallbackDepth = RoomRealism.wallDepth(wallMetres)
     private var bandwidth = RoomBandwidth.Fit()
     private var plateCleanup = 0.0
@@ -1483,6 +1486,9 @@ final class Stage {
 
     /// Release re-materializable GPU surfaces (plates, held renders, pools, edge history) while keeping calibrated room state.
     func releaseIdleMemory() {
+        #if LIGHT_METER
+        lightMeter.reset()
+        #endif
         plateStore.releaseIdlePlates()
         heldKey = ""
         heldB = nil
@@ -1957,9 +1963,12 @@ final class Stage {
         let nominal = big.insetBy(dx: big.width * (1 - 1 / over.width) / 2,
                                   dy: big.height * (1 - 1 / over.height) / 2)
         tonePlate = drawn ? nil : sm.cropped(to: nominal)
+        #if LIGHT_METER
+        lightMeter.unlit = drawn ? nil : view(sm, sensor: roomTransform).cropped(to: ext)
+        #endif
         // Apply after metering the authored plate so metering cannot cancel
         // the bounce. The room's optics and the presenter's shadow follow.
-        if !drawn, sx.photoRoom, auto, sx.forced == nil, !sx.lampOff, frontLight.value.y > 0,
+        if !drawn, sx.photoRoom, auto, sx.forced == nil, !sx.lampOff, frontLight.applied.y > 0,
            let lamp = sx.fixtures.first(where: { $0.name == "lamp" }),
            let window = sx.fixtures.first(where: { $0.name == "window" }),
            w[lamp.at] > 0, w[window.at] < 1 {
@@ -1973,7 +1982,7 @@ final class Stage {
             let weight = min(1, w[lamp.at]) * (1 - w[window.at])
             sm = RoomRealism.frontBounce(sm, lamp: bgPlate(at: lamp.at),
                 day: sx.fixtures.count == 2 ? bgPlate(at: window.at) : nil,
-                depth: depth, light: frontLight.value * weight)
+                depth: depth, light: frontLight.applied * weight)
         }
         let sharpWide = (drawn ? sm.transformed(by: sensorPose) : view(sm, sensor: roomTransform)).cropped(to: setExt)
         return (sharpWide, keep)
@@ -2077,7 +2086,7 @@ final class Stage {
         let still = tiltNow == tiltWas && rollNow == rollWas && zip(w, target).allSatisfy { $0 == $1 } && (live == nil || roomTiltNow == roomWas) && sx.still
         func makeRoomKey(_ softness: Double) -> String {
             still ? (w.map { String(format: "%.3f", $0) } + [String(format: "%.2f %.1f %.2f", tiltNow, viewHalf, rollNow), mirror ? "m" : "n", dayKey + sx.key + String(format: "%.3f", exteriorDaylight), String(format: "%.2f %.2f %.2f %.2f", softness, lens.detail, outputDetail, plateCleanup)]
-                       + ["zoom \(crop.a) \(crop.tx) \(crop.ty)", "front \(frontLight.value)"]
+                       + ["zoom \(crop.a) \(crop.tx) \(crop.ty)", "front \(frontLight.applied)"]
                        + (live == nil ? [] : [String(format: "splat %.2f", roomTiltNow)])).joined(separator: ",") : ""
         }
         var key = makeRoomKey(effectiveLensSoftness)
@@ -2351,7 +2360,7 @@ final class Stage {
                 let camera = tone.interiorCamera ?? RoomTone.Daylight(image: frame.cropped(to: ext), face: lensFace,
                                                                       excluding: people.cropped(to: ext))
                 let room = RoomTone.Daylight(image: reference, excluding: visibleMatte().cropped(to: ext))
-                tone.observeInterior(camera: camera, room: room, seatEV: seatEV)
+                tone.observeInterior(camera: camera, room: room, seatEV: seatEV, photoRoom: sx.photoRoom)
             }
             if camOn || cameraGain != 1 {
                 // Replay probes only: "optics" is the set after gain, corner darkening and glare (the lens), before the room's
@@ -2411,6 +2420,18 @@ final class Stage {
         }
         if let line = toneLog.update(at: time, line: toneStateDescription) { logLine(line) }
         replayProbe?("finished-room", B)
+        #if LIGHT_METER
+        if let raw = lightMeter.unlit, let sharp = lastSharp, let pts = lastCaptureTime {
+            lightMeter.sample(pts: pts, state: toneOpening.reason) {
+                func exposed(_ image: CIImage) -> CIImage {
+                    let adjusted = scaled(image, [CGFloat(balance.x), CGFloat(balance.y), CGFloat(balance.z)])
+                    return roomView.render(adjusted, glare: dark, sensor: sensor, center: mid, gain: cameraGain, extent: ext)
+                }
+                let lit = exposed(sharp)
+                return [visibleMatte().cropped(to: ext), fittedCamera, exposed(raw), lit, tone.apply(lit)]
+            }
+        }
+        #endif
         if let veto, let front = Self.rejectedRoom?.apply(extent:ext,arguments:[F,B,veto]) {
             F = front
         }
@@ -3370,7 +3391,11 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if let inputs = boundaryInputs, let metalOutput {
             let generation = renderGeneration
             let pendingMatteCB = loadedMetalMatte?.takePendingCommandBuffer()
-            let timing: ((Double) -> Void)? = onReplayGPU.map { record in
+            var gpuObserver = onReplayGPU
+            #if LIGHT_METER
+            if gpuObserver == nil { gpuObserver = stage?.lightMeter.recordMetal }
+            #endif
+            let timing: ((Double) -> Void)? = gpuObserver.map { record in
                 { ms in self.queue.async { if ms > 0 { record(ms) } } }
             }
             let submitted = metalOutput.submit(inputs, into: pb, existingCommandBuffer: pendingMatteCB, gpuTime: timing) { ok, history in
@@ -3463,6 +3488,9 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         else { previewRenderer?.enqueuePreview(buf) }
         frameMeter?.presented(pts: timing.presentationTimeStamp.seconds)
+        #if LIGHT_METER
+        stage?.lightMeter.delivered(pb, pts: timing.presentationTimeStamp.seconds)
+        #endif
     }
 
     // smoothed state

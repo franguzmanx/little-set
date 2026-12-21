@@ -64,19 +64,45 @@ struct StateLightingTests {
         }
         let legacy = try decode(0.25)
         #expect(mix.recoverNightView)
-        #expect(legacy.level == [0, 1, 1])
+        #expect(legacy.level == [0, 1, 0.25])
         let lit = mix.photoInterior(legacy, seen: LightSeen(lux: 300, roomK: 3100, side: 0, sunAlt: -12))
-        #expect(lit.level == [0, 1.25, 1])
+        #expect(lit.level == [0, 1.25, 0.25])
         #expect(lit.mired[1] > legacy.mired[1])
         #expect(lit.mired[2] == legacy.mired[2])
+        let original = 1e6 / 4975.0
+        mix.fixtures[1] = .init(name: "lamp", at: 1, level: 1, mired: original, baked: 4975, sun: false, lit: true)
+        var tower = legacy
+        tower.mired[1] = 1e6 / 3800
+        let warm = mix.photoInterior(tower, seen: LightSeen(lux: 30, roomK: 3000, side: 0, sunAlt: -12))
+        #expect(warm.mired[1] <= original + 35)
+        #expect(warm.mired[2] == tower.mired[2])
         let absent = mix.photoInterior(legacy, seen: LightSeen(lux: nil, roomK: nil, side: 0, sunAlt: -12))
         #expect(absent.level == legacy.level)
-        #expect(try decode(1).level == legacy.level)
+        #expect(try decode(1).level[2] == 1)
         #expect(!mix.recoverNightView)
         #expect(try decode(0.5).level[2] == 0.5)
         #expect(!mix.recoverNightView)
         #expect(try decode(0.25, glass: 0).level[2] == 0.25)
         #expect(!mix.recoverNightView)
+    }
+
+    @Test func nightDetailKeepsShadowOrderingAndBrightReflections() {
+        let context = CIContext(options: [.workingFormat: CIFormat.RGBAf.rawValue])
+        func sample(_ level: Float) -> Float {
+            let pixel = SIMD4<Float>(level, level, level, 1)
+            let image = CIImage(bitmapData: withUnsafeBytes(of: pixel) { Data($0) }, bytesPerRow: 16,
+                                size: CGSize(width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+            let view = RoomRealism.nightView(image, day: CIImage(color: .white), lamp: .black, mask: nil,
+                                            boost: 1, exposure: 1, daylight: 0, lampLevel: 1)
+            var result = SIMD4<Float>.zero
+            context.render(view, toBitmap: &result, rowBytes: 16, bounds: image.extent,
+                           format: .RGBAf, colorSpace: nil)
+            return result.y
+        }
+        let dark = sample(0)
+        #expect(dark > 0 && dark < 0.025)
+        #expect(sample(0.01) - dark >= 0.005)
+        #expect(abs(sample(0.5) - 0.5) < 0.001)
     }
 
     @Test func nightDetailFilterBuilds() {

@@ -197,16 +197,23 @@ struct RoomTone {
         interior?.seatEV != seatEV
     }
 
-    mutating func observeInterior(camera: Daylight?, room: Daylight?, seatEV: Double) {
+    mutating func observeInterior(camera: Daylight?, room: Daylight?, seatEV: Double, photoRoom: Bool = false) {
         guard needsInterior(seatEV: seatEV), let camera, let room else { return }
         interiorCamera = camera
-        let fit = camera.interiorCorrection(for: room)
+        // Photo rooms already have a local bounce and a colour-balanced lamp.
+        // Fit the visible background once. A whole-frame fit counts the shirt
+        // and face and can brighten the windows a second time.
+        let fit = photoRoom ? .zero : camera.interiorCorrection(for: room)
         var fill = SIMD4<Float>.zero
         if let key = camera.faceKey, let source = camera.ambient, let plate = room.ambient {
             // A tiny highlight adjustment used to cancel all ambient fill.
             // Subtract the lift already supplied by the highlight curve.
             fill = source.correction(for: plate, faceKey: key)
-            if fill.x > 0 {
+            if photoRoom {
+                // Limit the global midtone change to ~25 codes, with neutral
+                // shadows. Window contrast belongs to the night plate.
+                fill = SIMD4(min(fill.x, 0.45), min(fill.y, 0.015), 0, 0)
+            } else if fill.x > 0 {
                 let remaining = max(0, fill.x + fit.y)
                 fill *= remaining / fill.x
             }

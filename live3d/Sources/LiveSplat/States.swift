@@ -151,7 +151,7 @@ final class StateMix {
         }
     }
     struct Recipe { var level: [CGFloat], mired: [Double], cam: Double }
-    // Older photo packs stored the night view separately, then dimmed it a second time.
+    // Old photo packs can lose all detail behind glass at night.
     private(set) var recoverNightView = false
     private(set) var photoRoom = false
     var segmentation: CIImage?
@@ -421,9 +421,6 @@ final class StateMix {
                     if let k = kelvin { recipe.mired[f.at] = 1e6 / k }
                 }
             }
-            if recover, splitNight, name == "night", let sky = fixtures.first(where: { $0.name == "sky" }) {
-                recipe.level[sky.at] = 1
-            }
             // A recipe with an explicit camera white point is already balanced.
             // Otherwise give the simulated camera bounded adaptation, as the webcam has.
             if passes["camera"] == nil, let kelvin=seatLight(recipe, mean: mean, col: col).1 {
@@ -448,8 +445,11 @@ final class StateMix {
             result.level[lamp.at] *= (gain * 20).rounded() / 20
         }
         if let k = seen.roomK, (1800...10000).contains(k) {
-            let correction = min(35, max(-35, 1e6 / k - recipe.mired[lamp.at]))
-            result.mired[lamp.at] += (correction / 5).rounded() * 5
+            // The photo already contains the lamp colour. Bound the total
+            // displacement from it, including the recipe's warm shift.
+            let original = lamp.baked.map { 1e6 / $0 } ?? recipe.mired[lamp.at]
+            let correction = min(35, max(-35, 1e6 / k - original))
+            result.mired[lamp.at] = original + (correction / 5).rounded() * 5
         }
         return result
     }
