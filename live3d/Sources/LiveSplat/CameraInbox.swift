@@ -13,11 +13,11 @@ struct FrameCadencePacer {
     private var lastAcceptedPTS: Double?
     private var lastStep: Double = 0
 
-    var isActive: Bool { targetFPS > 0 && targetFPS < Self.fullFPS }
+    var isActive: Bool { targetFPS > 0 }
 
     mutating func setTargetFPS(_ fps: Double) {
         let normalized: Double
-        if !fps.isFinite || fps <= 0 || fps >= Self.fullFPS {
+        if !fps.isFinite || fps <= 0 || fps > Self.fullFPS {
             normalized = 0
         } else {
             normalized = max(1, fps)

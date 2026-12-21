@@ -113,7 +113,7 @@ struct RoomRealism {
             (value * 32).rounded(.toNearestOrEven) / 32
         }
 
-        mutating func step(face: RoomMatch.Face?, kelvin: Double?, seconds: Double) {
+        mutating func step(face: RoomMatch.Face?, kelvin: Double?, seconds: Double, diffuse: Double = 0) {
             if let face {
                 let frontal = 1 - StateRule.ramp(abs(Double(face.side)), 0.12, 0.42)
                 let bright = StateRule.ramp(Double(face.luminance), 0.16, 0.40)
@@ -128,8 +128,10 @@ struct RoomRealism {
                 let next = strength * SIMD3<Double>(1 + warmth, 1 - 0.14 * warmth, 1 - warmth)
                 if simd_abs(next - target).max() > 0.10 || strength == 0 { target = next }
             }
-            value += (target - value) * -expm1(-max(0, seconds) / 0.55)
-            if simd_abs(value - target).max() < 0.006 { value = target }
+            let fill = max(diffuse, target.y)
+            let goal = target.y > 0 ? target * (fill / target.y) : SIMD3(repeating: fill)
+            value += (goal - value) * -expm1(-max(0, seconds) / 0.55)
+            if simd_abs(value - goal).max() < 0.006 { value = goal }
         }
     }
 
@@ -137,7 +139,7 @@ struct RoomRealism {
     // on split packs. On older single exposures the HDR day pane is our proxy.
     private static let bounce = CIColorKernel(source: """
         kernel vec4 frontBounce(__sample base, __sample lamp, __sample day, __sample depth,
-                                vec3 light, float singlePlate) {
+                                vec3 light, vec3 ambient, float singlePlate) {
             float indoor = max(lamp.r, max(lamp.g, lamp.b));
             float pane = singlePlate * smoothstep(0.65, 1.0, max(day.r, max(day.g, day.b)));
             float surface = smoothstep(0.0005, 0.008, indoor) * (1.0 - pane);
@@ -148,14 +150,25 @@ struct RoomRealism {
             float falloff = 1.0 / (1.0 + 0.09 * z * z);
             float y = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
             vec3 diffuse = mix(base.rgb, vec3(y), 0.55);
-            return vec4(base.rgb + diffuse * light * (surface * headroom * falloff), base.a);
+            // Use the lamp as a receiver mask, not as a second emitter. A
+            // shared exposure estimate and a desk light can describe the same
+            // illumination. Keep the stronger contribution at each surface.
+            vec3 roomFill = ambient * (max(0.0, 1.0 - peak) / (1.0 + 3.0 * peak));
+            vec3 deskFill = light * (headroom * falloff);
+            // Preserve the material colour on dim walls. Allow a softer,
+            // less saturated reflection on surfaces near a practical light.
+            vec3 material = mix(base.rgb, diffuse, smoothstep(0.08, 0.40, peak));
+            vec3 reflected = max(material * roomFill, diffuse * deskFill);
+            reflected += material * min(roomFill, vec3(0.0));
+            return vec4(max(vec3(0.0), base.rgb + reflected * surface), base.a);
         }
         """)
 
     static func frontBounce(_ base: CIImage, lamp: CIImage, day: CIImage?, depth: CIImage,
-                            light: SIMD3<Double>) -> CIImage {
+                            light: SIMD3<Double>, ambient: SIMD3<Double> = .zero) -> CIImage {
         let color = CIVector(x: light.x, y: light.y, z: light.z)
-        let args: [Any] = [base, lamp, day ?? lamp, depth, color, day == nil ? 0.0 : 1.0]
+        let fill = CIVector(x: ambient.x, y: ambient.y, z: ambient.z)
+        let args: [Any] = [base, lamp, day ?? lamp, depth, color, fill, day == nil ? 0.0 : 1.0]
         return bounce?.apply(extent: base.extent, arguments: args) ?? base
     }
 

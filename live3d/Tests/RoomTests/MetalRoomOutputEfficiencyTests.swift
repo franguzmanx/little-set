@@ -152,6 +152,41 @@ final class MetalRoomOutputEfficiencyTests: XCTestCase {
                           "Lazy receiverDepth must still shade an already-cached room token")
     }
 
+    func testDirectMatteTracksOffCenterEdgeInCroppedFourThirdsCamera() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal hardware unavailable")
+        let w = 320, h = 180
+        let view = CGRect(x: 0, y: 0, width: w, height: h)
+        let sensor = CGRect(x: 0, y: 0, width: w, height: 240)
+        let output = try XCTUnwrap(MetalRoomOutput(width: w, height: h, cameraSize: sensor.size))
+        let mask = try XCTUnwrap(BufPool(w, h, kCVPixelFormatType_OneComponent16Half).make())
+        do {
+            CVPixelBufferLockBaseAddress(mask, [])
+            defer { CVPixelBufferUnlockBaseAddress(mask, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(mask))
+            for y in 0..<h {
+                let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(mask))
+                row.assumingMemoryBound(to: Float16.self).initialize(repeating: y < 36 ? 1 : 0, count: w)
+            }
+        }
+        let clear = CIImage(color: .clear).cropped(to: sensor)
+        let frame = BoundaryInputs(placement: CGAffineTransform(translationX: 0, y: -30),
+                                   directMask: mask, directMaskInset: 4.5, foregroundEmpty: true, historyEmpty: true,
+                                   room: CIImage(color: .white).cropped(to: view),
+                                   person: CIImage(color: .black).cropped(to: sensor),
+                                   mask: clear, foreground: clear, history: clear)
+        let pb = try XCTUnwrap(BufPool(w, h, kCVPixelFormatType_32BGRA).make())
+        submitAndWait(output, frame, into: pb, label: "cropped direct matte")
+        XCTAssertNil(output.inputs[2])
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+        // The 30-row crop maps matte row 36 to sensor row 66. Stretching
+        // the matte would move the output edge to row 18. BGRA is top-down.
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        XCTAssertLessThan(pixels[(h - 1 - 27) * stride + 4 * (w / 2)], 16)
+        XCTAssertGreaterThan(pixels[(h - 1 - 45) * stride + 4 * (w / 2)], 239)
+    }
+
     func testSharedQueueAndLibraryBetweenMatteHistoryAndRoomOutput() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal hardware unavailable")
         let matte = try XCTUnwrap(MetalMatteHistory())

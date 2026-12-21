@@ -130,6 +130,26 @@ enum StateRule {
     }
 }
 
+// Two cascaded low-pass filters integrated over the actual capture interval.
+// The first frame starts gently and the second stage keeps its momentum when
+// a new light reading arrives. A stalled camera cannot skip the whole fade.
+struct LightFade {
+    let decay: Double
+    let travel: Double
+
+    init(seconds: Double) {
+        let t = min(0.1, max(0, seconds)) / 0.65
+        decay = exp(-t)
+        travel = t * decay
+    }
+
+    func advance<T: BinaryFloatingPoint>(_ current: T, toward target: T, midpoint: inout T) -> T {
+        let start = min(max(current, target), max(min(current, target), midpoint))
+        midpoint = target + (start - target) * T(decay)
+        return target + (current - target) * T(decay) + (start - target) * T(travel)
+    }
+}
+
 final class StateMix {
     var recipeFileWatch: DispatchSourceFileSystemObject?
     var recipeDirectoryWatch: DispatchSourceFileSystemObject?
@@ -167,6 +187,9 @@ final class StateMix {
     var noPerson: Set<String> = [], moreDirs: [CGPoint] = [], fg: [Int: CIImage] = [:], free: [Int: CIImage] = [:]
     // the mix now and wanted: a colour per pass (mired) and the camera's white balance. The levels are Stage.w and Stage.target.
     var mNow: [Double] = [], mWant: [Double] = [], camNow = PersonLight.neutralM, camWant = PersonLight.neutralM
+    var levelMid = [CGFloat]()
+    var colorMid = [Double]()
+    var cameraMid = PersonLight.neutralM
     /// What each pass is multiplied by now, per channel: in the room (its colour through the set camera's white balance) and on the person.
     var room: [[CGFloat]] = [], person: [[CGFloat]] = []
     var applied: [String: Double] = [:], pending: Set<String> = [], pendingSince: Double?, sunOwner = "", started = false, dirty = true
@@ -177,7 +200,6 @@ final class StateMix {
     var confirmedSide: Double { direction.accepted ?? 0 }
     private var luxReadings = [Double]()
     var pendingDirection = ""
-    var firstFrameTime: Double?
     var receivedLocalLight = false
     var lastDecision: Double?
     var lastProposal = [String: Double]()
@@ -210,7 +232,13 @@ final class StateMix {
     static let benchMeasures = ["STATE_LUX", "STATE_K", "STATE_SIDE", "STATE_ALT"]
     var nextClock = -Double.infinity
     var test: [String: Double] = [:]
-    var still: Bool { camNow == camWant && mNow == mWant }
+    var still: Bool {
+        // Hold the last applied tint through sensor jitter (0.5 mired is about
+        // 12 K at 5000 K). Slow drift accumulates against that same sample.
+        let tolerance = 0.5
+        guard abs(camNow - camWant) < tolerance, mNow.count == mWant.count else { return false }
+        return mNow.indices.allSatisfy { abs(mNow[$0] - mWant[$0]) < tolerance }
+    }
     var key: String { on ? String(format: "c%.1f,", camNow) + fixtures.map { String(format: "%.1f", mNow[$0.at]) }.joined(separator: " ") : "" }
     var text: String { applied.isEmpty ? "" : " · estado " + applied.sorted { $0.value > $1.value }.map { $0.value > 0.995 ? $0.key : String(format: "%@ %.2f", $0.key, $0.value) }.joined(separator: " + ") + (forced != nil ? " (fijo)" : "") }
 
@@ -248,7 +276,6 @@ final class StateMix {
         direction = FaceDirection()
         openedDirection = false
         interior.removeAll()
-        firstFrameTime = nil
         receivedLocalLight = false
         lastDecision = nil
         lastProposal.removeAll(); proposalVariance = 0
@@ -299,6 +326,17 @@ final class StateMix {
 
     var daylightShare: Double {
         applied.reduce(0) { $0 + (StateRule.dimRecipes.contains($1.key) ? 0 : $1.value) }
+    }
+
+    // The broad window pass can be nearly centered even with a side window.
+    // Only use the sky to resolve orientation, never to increase the sun level.
+    func orientationKey(mean: [CGFloat]) -> Double? {
+        let key = authoredDayKey(mean: mean)
+        guard photoRoom, let key, abs(key) <= StateRule.softSide,
+              let window = fixtures.first(where: { $0.name == "window" })?.source?.x,
+              let sky = fixtures.first(where: { $0.name == "sky" })?.source?.x,
+              abs(sky) > StateRule.softSide, key * sky > 0, window * sky > 0 else { return key }
+        return sky
     }
 
     /// Dominant horizontal side (+right / -left) of the authored daytime sun or key window.
@@ -437,12 +475,14 @@ final class StateMix {
 
     // The sensor sees the desk, not the sky. Limit its influence to a small
     // fraction of a stop and quantize it so a steady room can stay cached.
-    func photoInterior(_ recipe: Recipe, seen: LightSeen) -> Recipe {
+    func photoInterior(_ recipe: Recipe, seen: LightSeen, diffuse: Double = 0) -> Recipe {
         guard photoRoom, let lamp = fixtures.first(where: { $0.name == "lamp" }) else { return recipe }
         var result = recipe
         if let lux = seen.lux {
             let gain = 1 + 0.25 * StateRule.ramp(lux, 20, 200)
             result.level[lamp.at] *= (gain * 20).rounded() / 20
+        } else {
+            result.level[lamp.at] *= 1 + 0.5 * diffuse
         }
         if let k = seen.roomK, (1800...10000).contains(k) {
             // The photo already contains the lamp colour. Bound the total
@@ -450,6 +490,11 @@ final class StateMix {
             let original = lamp.baked.map { 1e6 / $0 } ?? recipe.mired[lamp.at]
             let correction = min(35, max(-35, 1e6 / k - original))
             result.mired[lamp.at] = original + (correction / 5).rounded() * 5
+        } else if let baked = lamp.baked, diffuse > 0 {
+            // The plate already contains the practical's warmth. Fade out
+            // the extra amber grade under broad neutral camera light.
+            let i = lamp.at
+            result.mired[i] += diffuse * (1e6 / baked - result.mired[i])
         }
         return result
     }
@@ -561,17 +606,15 @@ extension Stage {
     func stateStep() {
         let s = sx
         let time = lastCaptureTime ?? 0
-        if s.firstFrameTime == nil { s.firstFrameTime = time }
         if !s.receivedLocalLight, s.lux != nil, s.roomK != nil {
             s.receivedLocalLight = true
             s.dirty = true
-            if time - (s.firstFrameTime ?? time) <= 1 { s.started = false }
         }
-        // The first qualified direction is an opening measurement. Meter and
-        // show the same authored recipe, never an arbitrary point in a fade.
+        // Once a frame is visible, even the first sensor or cheek reading
+        // must ease in. Only initialize immediately for a new room.
         let openingKey = !s.openedDirection && s.direction.accepted != nil
         if openingKey { invalidateRoomMeter() }
-        let starting = !s.started || (openingKey && time - (s.firstFrameTime ?? time) <= 2)
+        let starting = !s.started
         if time >= s.nextClock {
             clockNow()
             s.nextClock = time + 20
@@ -605,13 +648,29 @@ extension Stage {
             if openingKey { s.openedDirection = true }
             if starting { s.started = true; for f in s.fixtures { w[f.at] = target[f.at] }; s.mNow = s.mWant; s.camNow = s.camWant }      // the app opens in its state
         }
+        if starting || s.colorMid.count != s.mNow.count {
+            s.colorMid = s.mNow
+            s.cameraMid = s.camNow
+            s.levelMid = w
+        }
         guard starting || !s.still else { return }
+        let fade = LightFade(seconds: captureInterval)
         // Colours ease with levels. A dark pass can take its new colour immediately.
         for f in s.fixtures {
             let i = f.at
-            if w[i] <= 0.003 || abs(s.mWant[i] - s.mNow[i]) < 0.5 { s.mNow[i] = s.mWant[i] } else { s.mNow[i] += (s.mWant[i] - s.mNow[i]) * Double(stateFade) }
+            if w[i] <= 0.003 || abs(s.mWant[i] - s.mNow[i]) < 0.1 {
+                s.mNow[i] = s.mWant[i]
+                s.colorMid[i] = s.mWant[i]
+            } else {
+                s.mNow[i] = fade.advance(s.mNow[i], toward: s.mWant[i], midpoint: &s.colorMid[i])
+            }
         }
-        if abs(s.camWant - s.camNow) < 0.5 { s.camNow = s.camWant } else { s.camNow += (s.camWant - s.camNow) * Double(stateFade) }
+        if abs(s.camWant - s.camNow) < 0.1 {
+            s.camNow = s.camWant
+            s.cameraMid = s.camWant
+        } else {
+            s.camNow = fade.advance(s.camNow, toward: s.camWant, midpoint: &s.cameraMid)
+        }
         s.refresh()
     }
 
@@ -620,7 +679,7 @@ extension Stage {
     /// Keep the authored lamp and window geometry and surface reflectances.
     private func interiorRecipe(named name:String, seen:LightSeen) -> StateMix.Recipe? {
         if sx.photoRoom, StateRule.dimRecipes.contains(name), let recipe = sx.states[name] {
-            return sx.photoInterior(recipe, seen: seen)
+            return sx.photoInterior(recipe, seen: seen, diffuse: diffuseFill)
         }
         // Without a room colour temperature reading (external webcam / desktop Mac /
         // Continuity Camera), keep the authored interior kelvin and levels untouched.

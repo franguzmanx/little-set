@@ -165,7 +165,7 @@ final class RoomToneTests: XCTestCase {
         photo.step(5, daylight: 0)
         XCTAssertEqual(photo.value.daylight, .zero)
         XCTAssertGreaterThan(photo.value.fill.x, 0)
-        XCTAssertEqual(photo.value.fill.z, 0)
+        XCTAssertEqual(photo.value.fill.x, photo.value.fill.z, accuracy: 0.001)
         let corrected = render((0...255).map(Float.init), photo)
         XCTAssertTrue(zip(corrected, corrected.dropFirst()).allSatisfy(<))
         XCTAssertLessThanOrEqual(corrected[128], 154)
@@ -176,18 +176,115 @@ final class RoomToneTests: XCTestCase {
         XCTAssertEqual(tone.value.fill, .zero)
     }
 
+    func testPhotoRoomRecoversKnownChannelAttenuationWithoutCheekReadings() throws {
+        let levels: [Float] = [0.06, 0.15, 0.23, 0.31, 0.42, 0.49, 0.56, 0.64]
+        let camera = (0..<512).map { index in
+            let gray = levels[index % levels.count]
+            return SIMD4(gray, gray, gray, 1)
+        }
+        let size = CGSize(width: 32, height: 16)
+        let area = CGRect(origin: .zero, size: size)
+        func image(_ pixels: [SIMD4<Float>]) -> CIImage {
+            CIImage(bitmapData: pixels.withUnsafeBytes { Data($0) }, bytesPerRow: 32 * 16,
+                    size: size, format: .RGBAf, colorSpace: linear)
+        }
+        let context = CIContext(options: [.workingColorSpace: linear, .workingFormat: CIFormat.RGBAf.rawValue])
+        let mask = CIImage.black.cropped(to: area)
+        let reference = try XCTUnwrap(RoomTone.Daylight(image: image(camera), excluding: mask, context: context))
+        for scale in [SIMD4<Float>(1, 1, 1, 1), SIMD4(0.60, 0.50, 0.40, 1), SIMD4(0.70, 0.80, 0.90, 1)] {
+            let plate = image(camera.map { $0 * scale })
+            let reading = try XCTUnwrap(RoomTone.Daylight(image: plate, excluding: mask, context: context))
+            var tone = RoomTone()
+            tone.observeInterior(camera: reference, room: reading, seatEV: 0, photoRoom: true)
+            tone.step(5, daylight: 0)
+            var output = camera
+            context.render(tone.apply(plate), toBitmap: &output, rowBytes: 32 * 16,
+                           bounds: area, format: .RGBAf, colorSpace: linear)
+            for channel in 0..<3 {
+                let errors = zip(camera, output).map { abs($0[channel] - $1[channel]) }
+                XCTAssertLessThan(try XCTUnwrap(errors.max()), 0.025)
+            }
+            if scale.x == 1 { XCTAssertEqual(tone.value, .neutral) }
+            var split = RoomTone()
+            split.observeInterior(camera: reference, room: reading, seatEV: 0, photoRoom: true, separateSky: true)
+            split.step(0.033, daylight: 0)
+            let firstGain = split.lampGain
+            split.step(5, daylight: 0)
+            XCTAssertEqual(split.value, .neutral, "The sky must not receive the lamp's correction")
+            XCTAssertFalse(split.needsInterior(seatEV: 0.5))
+            for channel in 0..<3 {
+                XCTAssertLessThanOrEqual(firstGain[channel], split.lampGain[channel])
+                XCTAssertEqual(split.lampGain[channel] * scale[channel], 1, accuracy: 0.04)
+            }
+            split.step(5, daylight: 1)
+            XCTAssertEqual(split.lampGain, SIMD3(repeating: 1))
+        }
+    }
+
+    func testSoftCaptureKeepsShadowDetailAndWhiteWhenCheeksAreUnavailable() throws {
+        func field(_ rgb: SIMD3<Float>) throws -> RoomTone.Daylight {
+            let pixels = Array(repeating: rgb, count: 512)
+            return try XCTUnwrap(RoomTone.Daylight(rgb: pixels, ambient: RoomTone.Ambient(pixels: pixels)))
+        }
+        let highKey = try field(.init(repeating: 0.84))
+        let dim = try field(.init(0.23, 0.15, 0.11))
+        XCTAssertEqual(highKey.softLightFit(for: highKey), .zero)
+        XCTAssertEqual(dim.softLightFit(for: highKey), .zero)
+        for daylight in [0.0, 1.0] {
+            var tone = RoomTone()
+            tone.observeInterior(camera: highKey, room: dim, seatEV: 0, photoRoom: true)
+            tone.observeDaylight(camera: highKey, room: dim, stableCheeks: false)
+            tone.step(5, daylight: daylight)
+            XCTAssertGreaterThan(tone.value.daylight.z, 0)
+            let ramp = render((0...255).map(Float.init), tone)
+            XCTAssertLessThanOrEqual(ramp[0], 10.01)
+            XCTAssertGreaterThan(ramp[64], 64)
+            XCTAssertEqual(ramp[255], 255, accuracy: 0.01)
+            XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
+        }
+    }
+
     func testNightAmbientIgnoresWardrobeAndNeedsVisibleBackground() throws {
         let grid = RoomTone.Range.grid
-        let person = CGRect(x: 0, y: 0, width: 64, height: 54)
+        let person = CGRect(x: 0, y: 0, width: 24, height: 54)
+        let head = CGRect(x: 4, y: 32, width: 16, height: 18)
+        let face = head.applying(CGAffineTransform(scaleX: 1 / grid.width, y: 1 / grid.height))
         let mask = CIImage.white.cropped(to: person).composited(over: CIImage.black.cropped(to: grid))
-        let wall = CIImage(color: CIColor(red: 0.3, green: 0.3, blue: 0.3, colorSpace: srgb)!).cropped(to: grid)
-        let context = CIContext()
-        for shirt in [CIImage.white, CIImage.black] {
-            let image = shirt.cropped(to: person).composited(over: wall)
-            let reading = try XCTUnwrap(RoomTone.Daylight(image: image, excluding: mask, context: context)?.ambient)
-            XCTAssertEqual(reading.middle, 0.3, accuracy: 0.01)
-            XCTAssertNil(RoomTone.Daylight(image: image, excluding: CIImage.white.cropped(to: grid), context: context)?.ambient)
+        func tile(_ level: CGFloat, _ rect: CGRect) -> CIImage {
+            CIImage(color: CIColor(red: level, green: level, blue: level, colorSpace: srgb)!).cropped(to: rect)
         }
+        let wall = tile(0.10, CGRect(x: 24, y: 0, width: 6, height: 54))
+            .composited(over: tile(0.70, CGRect(x: 86, y: 0, width: 10, height: 54)))
+            .composited(over: tile(0.45, grid))
+        func shoulder(_ reading: RoomTone.Range) -> Float {
+            var tone = RoomTone()
+            for _ in 0..<5 { tone.observeCameraWhite(reading) }
+            tone.observeWhite(room: range(0.006, 0.20, 0.98))
+            return tone.value.shoulder
+        }
+        let context = CIContext()
+        for skin: CGFloat in [0.30, 0.72] {
+            for shirt: CGFloat in [0.05, 0.915] {
+                let image = tile(skin, head).composited(over: tile(shirt, person)).composited(over: wall)
+                let reading = try XCTUnwrap(RoomTone.Daylight(image: image, face: face, excluding: mask, context: context))
+                XCTAssertEqual(try XCTUnwrap(reading.faceKey), Float(skin), accuracy: 0.01)
+                XCTAssertEqual(try XCTUnwrap(reading.ambient).middle, 0.45, accuracy: 0.01)
+                XCTAssertEqual(reading.black, 0.10, accuracy: 0.01)
+                XCTAssertEqual(reading.shadow, 0.10, accuracy: 0.01)
+                XCTAssertEqual(reading.upperMid, 0.45, accuracy: 0.01)
+                XCTAssertEqual(reading.highlight, 0.70, accuracy: 0.01)
+
+                let masked = try XCTUnwrap(RoomTone.Range(image: image, excluding: mask, context: context))
+                XCTAssertEqual(masked.white, 0.448, accuracy: 0.01)
+                XCTAssertEqual(shoulder(masked), 0)
+                // Without the matte the bright shirt masquerades as diffuse white.
+                let unmasked = try XCTUnwrap(RoomTone.Range(image: image, context: context))
+                XCTAssertEqual(shoulder(unmasked), shirt > 0.9 ? 1 : 0, accuracy: 0.01)
+            }
+        }
+        let covered = CIImage.white.cropped(to: grid)
+        XCTAssertNil(RoomTone.Daylight(image: wall, excluding: covered, context: context)?.ambient)
+        XCTAssertNil(RoomTone.Range(image: wall, excluding: covered, context: context))
     }
 
     func testRoomSwitchCarriesOnlyAcceptedCheeksUntilLightingChanges() {

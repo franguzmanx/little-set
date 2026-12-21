@@ -26,12 +26,22 @@ struct RoomTone {
                 .cropped(to: grid)
         }
 
-        init?(image: CIImage) {
+        static func coverage(_ people: CIImage?, context: CIContext) -> [UInt8] {
+            guard let people else { return [] }
+            var mask = [UInt8](repeating: 0, count: Int(grid.width * grid.height))
+            context.render(thumbnail(people), toBitmap: &mask, rowBytes: Int(grid.width),
+                           bounds: grid, format: .L8, colorSpace: nil)
+            return mask
+        }
+
+        init?(image: CIImage, excluding people: CIImage? = nil, context: CIContext = ciContext) {
             var pixels = [SIMD4<Float>](repeating: .zero, count: Int(Self.grid.width * Self.grid.height))
-            ciContext.render(image, toBitmap: &pixels, rowBytes: Int(Self.grid.width) * 16,
-                             bounds: Self.grid, format: .RGBAf, colorSpace: linearSpace)
-            self.init(levels: pixels.compactMap { p in
-                p.w > 0.99 ? simd_dot(SIMD3(p.x, p.y, p.z), SIMD3(0.2126, 0.7152, 0.0722)) : nil
+            context.render(image, toBitmap: &pixels, rowBytes: Int(Self.grid.width) * 16,
+                           bounds: Self.grid, format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB))
+            let coverage = Self.coverage(people, context: context)
+            self.init(levels: pixels.enumerated().compactMap { i, p in
+                guard p.w > 0.99, coverage.isEmpty || coverage[i] < 8 else { return nil }
+                return simd_dot(SIMD3(p.x, p.y, p.z), SIMD3(0.2126, 0.7152, 0.0722))
             })
         }
     }
@@ -41,6 +51,7 @@ struct RoomTone {
     struct Ambient {
         let floor, middle, upper: Float
         let warmth: Float?
+        private let midRGB, upperRGB: SIMD3<Float>
 
         init?(pixels: [SIMD3<Float>]) {
             guard pixels.count >= 256 else { return nil }
@@ -59,6 +70,48 @@ struct RoomTone {
             middle = levels[levels.count / 2]
             upper = levels[3 * levels.count / 4]
             warmth = casts.count >= pixels.count / 16 ? median(casts) : nil
+            var mid = SIMD3<Float>.zero
+            var high = SIMD3<Float>.zero
+            for channel in 0..<3 {
+                let values = pixels.map { $0[channel] }.sorted()
+                mid[channel] = Self.linear(values[values.count / 2])
+                high[channel] = Self.linear(values[3 * values.count / 4])
+            }
+            midRGB = mid
+            upperRGB = high
+        }
+
+        private static func linear(_ x: Float) -> Float {
+            x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+        }
+
+        // Estimate the common exposure deficit of two broad regions. A single
+        // bright lamp or a black window cannot set the gain on its own.
+        func photoFill(for room: Ambient) -> SIMD4<Float> {
+            guard middle < 0.96, room.middle > 0.04, room.upper < 0.96 else { return .zero }
+            let midRatio = Self.linear(middle) / Self.linear(room.middle)
+            let upperRatio = Self.linear(upper) / Self.linear(room.upper)
+            let support = Float(StateRule.ramp(Double(upper), 0.12, 0.28))
+            // A dim scene supports roughly half a stop. Reserve a larger
+            // correction for a bright surround covering most of the frame.
+            let limit = 1.45 + 1.55 * Float(StateRule.ramp(Double(middle), 0.40, 0.68))
+            let gain = min(limit, max(1, min(midRatio, upperRatio)))
+            var scale = SIMD3<Float>(repeating: gain)
+            // Only infer a colour cast when the two quantiles agree. Different
+            // materials often have very different ratios in the shadows.
+            if max(midRatio, upperRatio) <= 3, room.midRGB.min() > 0.005,
+               upperRGB.max() < 0.98, room.upperRGB.max() < 0.98 {
+                let mid = midRGB / room.midRGB
+                let high = upperRGB / room.upperRGB
+                let mismatch = simd_abs(mid / high - 1).max()
+                let trust = Float(1 - StateRule.ramp(Double(mismatch), 0.05, 0.30))
+                let ratio = (mid + high) * 0.5
+                let neutral = (midRatio + upperRatio) * 0.5
+                let relative = simd_clamp(ratio / neutral, SIMD3(repeating: 0.8), SIMD3(repeating: 1.25))
+                scale *= 1 + (relative - 1) * trust
+            }
+            let delta = (scale - 1) * support
+            return simd_abs(delta).max() < 0.005 ? .zero : SIMD4(delta, 1)
         }
 
         func correction(for room: Ambient, faceKey: Float) -> SIMD4<Float> {
@@ -86,6 +139,16 @@ struct RoomTone {
         let warmth: Float?
         let faceKey: Float?
         let ambient: Ambient?
+
+        // A large, pale, unclipped background supports a diffuse fill even
+        // if the presenter turns before a cheek pair can be accepted. Never
+        // interpret the displayed colour of a wall as incident lux or CCT.
+        var diffuseFill: Double {
+            guard let ambient, let warmth, abs(warmth) < 0.12 else { return 0 }
+            let broad = StateRule.ramp(Double(ambient.middle), 0.52, 0.81)
+            let usable = 1 - StateRule.ramp(Double(ambient.middle), 0.90, 0.98)
+            return broad * usable * (1 - StateRule.ramp(Double(abs(warmth)), 0.04, 0.12))
+        }
 
         init?(rgb: [SIMD3<Float>], faceKey: Float? = nil, ambient: Ambient? = nil) {
             self.ambient = ambient
@@ -117,25 +180,18 @@ struct RoomTone {
             let toPixels = CGAffineTransform(a: box.width, b: 0, c: 0, d: -box.height, tx: 0, ty: box.height)
             let inset = face.map { $0.insetBy(dx: $0.width * 0.16, dy: $0.height * 0.16).applying(toPixels) }
             let width = Int(box.width)
-            var coverage = [UInt8]()
-            var background = [SIMD3<Float>]()
-            if let people {
-                coverage = [UInt8](repeating: 0, count: rgba.count)
-                context.render(Range.thumbnail(people), toBitmap: &coverage, rowBytes: width,
-                               bounds: box, format: .L8, colorSpace: nil)
-            }
+            let coverage = Range.coverage(people, context: context)
             var skin = [Float]()
             var rgb = [SIMD3<Float>]()
             for (i, p) in rgba.enumerated() where p.w == 255 {
                 let color = SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)) / 255
-                rgb.append(color)
-                if !coverage.isEmpty, coverage[i] < 8 { background.append(color) }
+                if coverage.isEmpty || coverage[i] < 8 { rgb.append(color) }
                 if let inset, inset.contains(CGPoint(x: CGFloat(i % width) + 0.5, y: CGFloat(i / width) + 0.5)) {
                     skin.append(simd_dot(color, SIMD3(0.2126, 0.7152, 0.0722)))
                 }
             }
             self.init(rgb: rgb, faceKey: skin.count >= 24 ? skin.sorted()[9 * skin.count / 10] : nil,
-                      ambient: Ambient(pixels: background))
+                      ambient: coverage.isEmpty ? nil : Ambient(pixels: rgb))
         }
 
         // In an interior exposed for the presenter, leave roughly half a
@@ -152,6 +208,18 @@ struct RoomTone {
 
         private func desaturation(for room: Daylight) -> Float {
             spread > 0.05 ? min(0.25, max(0, 0.65 * (1 - spread / max(0.01, room.spread)))) : 0
+        }
+
+        // A soft, high-key capture has no dark wall from which to copy a
+        // black point. Keep the darkest glass within ten display codes of
+        // its original level and put most of the correction in the midtones.
+        func softLightFit(for room: Daylight) -> SIMD4<Float> {
+            let confidence = Float(diffuseFill * (1 - StateRule.ramp(Double(highlight - shadow), 0.2, 0.5)))
+            guard confidence > 0, let source = ambient, let plate = room.ambient else { return .zero }
+            let lift = max(0, min(10.0 / 255, source.middle / 8 - plate.floor))
+            let mids = max(0, min(0.24, source.middle * 0.65 - plate.middle))
+            let chroma = max(0, min(0.32, (room.spread - spread) * 2))
+            return SIMD4(lift, -mids, chroma, 0) * confidence
         }
 
         // A lamp or a view of the sky can dominate the bright tail. Require
@@ -192,28 +260,43 @@ struct RoomTone {
     private var windowLift: Float?
     private(set) var interiorCamera: Daylight?
     private var interior: (seatEV: Double, fit: SIMD4<Float>, fill: SIMD4<Float>)?
+    private var lampTarget: SIMD3<Float>?
+    private var lampDelta = SIMD3<Float>.zero
+    var lampGain: SIMD3<Float> { 1 + (lampDelta * 32).rounded(.toNearestOrEven) / 32 }
 
     func needsInterior(seatEV: Double) -> Bool {
-        interior?.seatEV != seatEV
+        // The measured correction is already in the next room image. Feeding
+        // that image back into the meter would toggle the gain on each EV step.
+        lampTarget == nil && interior?.seatEV != seatEV
     }
 
-    mutating func observeInterior(camera: Daylight?, room: Daylight?, seatEV: Double, photoRoom: Bool = false) {
+    mutating func observeInterior(camera: Daylight?, room: Daylight?, seatEV: Double,
+                                  photoRoom: Bool = false, separateSky: Bool = false) {
         guard needsInterior(seatEV: seatEV), let camera, let room else { return }
         interiorCamera = camera
         // Photo rooms already have a local bounce and a colour-balanced lamp.
         // Fit the visible background once. A whole-frame fit counts the shirt
         // and face and can brighten the windows a second time.
-        let fit = photoRoom ? .zero : camera.interiorCorrection(for: room)
+        if photoRoom, let source = camera.ambient, let plate = room.ambient {
+            let fill = source.photoFill(for: plate)
+            if separateSky {
+                lampTarget = SIMD3(fill.x, fill.y, fill.z)
+                interior = (seatEV, .zero, .zero)
+                return
+            }
+            let soft = camera.softLightFit(for: room)
+            // The measured exposure replaces the generic midtone boost.
+            let fit = SIMD4(soft.x, 0, soft.z, 0)
+            interior = (seatEV, fit, fill)
+            return
+        }
+        let fit = camera.interiorCorrection(for: room)
         var fill = SIMD4<Float>.zero
         if let key = camera.faceKey, let source = camera.ambient, let plate = room.ambient {
             // A tiny highlight adjustment used to cancel all ambient fill.
             // Subtract the lift already supplied by the highlight curve.
             fill = source.correction(for: plate, faceKey: key)
-            if photoRoom {
-                // Limit the global midtone change to ~25 codes, with neutral
-                // shadows. Window contrast belongs to the night plate.
-                fill = SIMD4(min(fill.x, 0.45), min(fill.y, 0.015), 0, 0)
-            } else if fill.x > 0 {
+            if fill.x > 0 {
                 let remaining = max(0, fill.x + fit.y)
                 fill *= remaining / fill.x
             }
@@ -229,7 +312,11 @@ struct RoomTone {
         guard let camera, let room else { return }
         // Meter the key once, even when a turn delays the two-cheek colour fit.
         if windowLift == nil { windowLift = camera.windowLift(for: room) }
-        if stableCheeks, opening == nil { opening = camera.correction(for: room) }
+        if opening == nil {
+            let soft = camera.softLightFit(for: room)
+            if soft != .zero { opening = soft }
+            else if stableCheeks { opening = camera.correction(for: room) }
+        }
     }
 
     struct Fit: Equatable {
@@ -363,6 +450,9 @@ struct RoomTone {
             if let windowLift, windowLift > 0 { fit.y = -windowLift }
             let goal = fit * Float(daylight) + (interior?.fit ?? .zero) * Float(1 - daylight)
             let blend = Float(-expm1(-max(0, elapsed) / 0.45))
+            if let lampTarget {
+                lampDelta += (lampTarget * Float(1 - daylight) - lampDelta) * blend
+            }
             let fill = (interior?.fill ?? .zero) * Float(1 - daylight)
             value.fill += (fill - value.fill) * blend
             if simd_abs(value.fill - fill).max() < 0.0005 { value.fill = fill }
@@ -390,6 +480,17 @@ struct RoomTone {
     vec3 roomToneRGB(vec3 rgb, vec3 s, vec3 d, vec2 join, float shoulder, vec4 look, vec4 fill) {
         // Leave the measured garment toe and diffuse white to the dedicated
         // fits when available. Taper the colour correction at either end.
+        if (fill.w > 0.0) {
+            // Scale linear RGB together. A soft shoulder preserves the hue
+            // of lights and never darkens existing highlights.
+            float peak = max(rgb.r, max(rgb.g, rgb.b));
+            vec3 corrected = rgb * (vec3(1.0) + fill.xyz);
+            float raised = max(corrected.r, max(corrected.g, corrected.b));
+            float excess = max(0.0, raised - 0.78);
+            float rolled = min(raised, 0.78) + 0.22 * excess / (0.22 + excess);
+            rgb = corrected * min(1.0, max(peak, rolled) / max(raised, 0.000001));
+            fill = vec4(0.0);
+        }
         if (dot(look, look) > 0.0 || fill.x > 0.0) {
             vec3 e = vec3(roomEncode(rgb.r), roomEncode(rgb.g), roomEncode(rgb.b));
             if (fill.x > 0.0) {

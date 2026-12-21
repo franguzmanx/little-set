@@ -84,7 +84,7 @@ final class CadencePacingTests: XCTestCase {
     }
 
     func testPTSPacingGateHandles60FPSInputSmoothly() {
-        for fps in [24.0, 20.0, 15.0] {
+        for fps in [30.0, 24.0, 20.0, 15.0] {
             var pacer = FrameCadencePacer()
             pacer.setTargetFPS(fps)
             var accepted = [Double]()
@@ -98,6 +98,17 @@ final class CadencePacingTests: XCTestCase {
             let minGap = gaps.min() ?? 0
             // Peak-to-peak interval jitter on a 60 Hz source cannot exceed 1 sensor tick (16.67 ms).
             XCTAssertLessThanOrEqual(maxGap - minGap, (1.0 / 60.0) + 1e-6)
+        }
+    }
+
+    func testLiveCeilingKeepsSlowerCamerasAndJitter() {
+        for fps in [15.0, 24.0, 29.97, 30.0] {
+            var pacer = FrameCadencePacer()
+            pacer.setTargetFPS(30)
+            for i in 0..<600 {
+                let jitter = i.isMultiple(of: 2) ? 0.0014 : -0.0014
+                XCTAssertTrue(pacer.shouldAccept(pts: Double(i) / fps + jitter))
+            }
         }
     }
 

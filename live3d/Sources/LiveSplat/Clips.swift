@@ -708,6 +708,8 @@ func runClip() -> Never {
     if let diagnosticRecorder { clipTap = diagnosticRecorder }
     let surfacePool = opt["poolLimit"].flatMap(Int.init).map { ReplaySurfacePool(limit:$0) }
     let realtimeInput = opt["liveInput"] == "1"
+    engine.deterministicReplay = !realtimeInput
+    let pendingSwitches = DispatchGroup()
     let clockedReplay = realtimeInput || opt["playout"] == "1"
     engine.cameraInbox.setActive(true)
     var zoomTrace = [[Double]]()
@@ -748,6 +750,9 @@ func runClip() -> Never {
         }
         if opt["sceneTrace"] == "1" {
             sceneTrace.append(["frame": m.clip, "pts": m.t.seconds, "mix": st.sx.applied,
+                               "mirrored": st.mirror, "steadyCheeks": st.roomMatch.exposureFace != nil,
+                               "canMirror": st.permitsMirror, "windowSide": st.authoredKeyX,
+                               "orientationLocked": engine.roomOrientation.locked, "yaw": engine.faceYaw as Any,
                                "levels": st.w.map { Double($0) }, "side": st.sx.direction.accepted as Any,
                                "cheek": st.roomMatch.face?.luminance as Any, "cheekSide": st.roomMatch.face?.side as Any,
                                "faceEV": st.roomExposure.faceEV, "targetEV": st.roomExposure.targetEV,
@@ -790,9 +795,11 @@ func runClip() -> Never {
     DispatchQueue(label: "clip feeder").async {
         var n = 0, preDone = false
         var poolClock: Double?
-        /// One frame into the engine, on the camera queue as the camera does. It waits while two frames are already being built, so no frame is thrown away.
+        // Pre-roll has no capture clock. Backpressure keeps a burst of warm-up
+        // frames from displacing each other in the live camera inbox.
         func feed(_ pb: CVPixelBuffer, _ m: Meta) {
-            if !realtimeInput { engine.waitForReplaySlot() }
+            let liveFrame = realtimeInput && m.clip >= 0
+            if !liveFrame { engine.waitForReplaySlot() }
             if clockedReplay || (surfacePool != nil && opt["poolClock"] == "1"), m.clip >= 0 {
                 if poolClock == nil {
                     poolClock = CACurrentMediaTime() - m.t.seconds
@@ -808,19 +815,23 @@ func runClip() -> Never {
             }
             let secs = max(CMTimeGetSeconds(m.t), 0)
             while m.clip >= 0, let change = roomSwitches.first, secs >= change.time {
-                engine.cameraInbox.flush()
-                engine.queue.sync {}
-                engine.awaitingOutput.wait()
-                let finished = DispatchSemaphore(value: 0)
+                // At camera speed the current room stays on screen while the
+                // next one loads. Only offline comparisons need an exact cut.
+                if !realtimeInput {
+                    engine.cameraInbox.flush()
+                    engine.queue.sync {}
+                    engine.awaitingOutput.wait()
+                }
+                pendingSwitches.enter()
                 engine.switchRoom(to: change.directory) { ok in
                     guard ok else { print("clip: room switch failed at \(secs) s"); exit(2) }
                     if let active = engine.stage {
                         active.onReplayMatte = st.onReplayMatte
                         materialPlate = materialReference(for: active)
                     }
-                    finished.signal()
+                    pendingSwitches.leave()
                 }
-                finished.wait()
+                if !realtimeInput { pendingSwitches.wait() }
                 roomSwitches.removeFirst()
             }
             engine.queue.async {
@@ -884,7 +895,7 @@ func runClip() -> Never {
                 if let displaced = engine.camQueue.sync(execute: { engine.receiveCameraFrame(sb) }) {
                     lock.lock(); meta.removeValue(forKey: Int(displaced.value)); lock.unlock()
                 }
-                if !realtimeInput { engine.cameraInbox.flush() }
+                if !liveFrame { engine.cameraInbox.flush() }
                 if !realtimeInput, !clockedReplay, opt["opticsTrace"] == "1" {
                     let readings = engine.queue.sync { engine.stage?.pendingBandwidthReadings }
                     readings?.wait()
@@ -919,10 +930,30 @@ func runClip() -> Never {
                 engine.foregroundRescue.warmUp()
                 // run-in: the first frame held, so the set is fitted (about 3 s) and the exposure has settled before the clip starts
                 for i in 0..<pre { feed(pb, Meta(clip: -1, t: .zero, raw: i == pre - 1 ? pb : nil, still: false, dump: false)) }
-                // Lock room orientation when pre-roll finishes so clip frames never flip mid-clip.
+                if realtimeInput && pre > 0 {
+                    // Submit the final warm-up composite before waiting for it.
+                    // The completion runs on engine.queue, so wait on the feeder.
+                    engine.queue.sync {}
+                    engine.awaitingOutput.wait()
+                    save.sync {}
+                }
+                // Default to a call. previewOrientation=1 with pre=0 exercises a cold preview.
                 engine.queue.sync {
-                    engine.roomOrientation.lock()
-                    engine.stage?.applyOrientation(engine.roomOrientation)
+                    if realtimeInput && pre > 0 {
+                        segs.removeAll()
+                        procs.removeAll()
+                        crossingTimes.removeAll()
+                        gpuTimes.removeAll()
+                        visionTimes.removeAll()
+                        latency.removeAll()
+                        opticsTrace.removeAll()
+                    }
+                    if pre == 0 && opt["previewOrientation"] == "1" {
+                        engine.virtualReaders = false
+                    } else {
+                        engine.roomOrientation.lock()
+                        engine.stage?.applyOrientation(engine.roomOrientation)
+                    }
                     engine.foregroundRescue.resetFrameTelemetry()
                     if opt["roomcheck"] == "1" { measuringShown = true }
                 }
@@ -943,6 +974,7 @@ func runClip() -> Never {
         engine.camQueue.sync {}; engine.cameraInbox.flush(); engine.queue.sync {}
         if MetalRoomOutput.requested { engine.awaitingOutput.wait() }
         let wall = CACurrentMediaTime() - tClip, wallAll = CACurrentMediaTime() - tStart
+        pendingSwitches.wait()
         engine.snapQueue.sync {}; save.sync {}
         movie?.finish()
         // Render the diagnostic references after Vision and the timed replay have finished.

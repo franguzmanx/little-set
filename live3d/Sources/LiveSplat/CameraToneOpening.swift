@@ -9,6 +9,11 @@ struct CameraToneOpening {
     var admitsStartupPair: Bool {
         steadyPair && (reason == "stable" || reason == "mask" || reason == "motion")
     }
+    // A moving hand changes the silhouette even when the background, gain
+    // and white balance are steady. Cheeks have their own matte and stability checks.
+    var admitsCheeks: Bool {
+        validFrame || (settled && !resuming && steadyPair && reason == "mask")
+    }
     private(set) var gain: Double?
     private(set) var cameraCCT: Double?
     private(set) var hasHardwareCCT = false

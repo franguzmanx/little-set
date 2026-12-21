@@ -44,6 +44,28 @@ final class CameraToneOpeningTests: XCTestCase {
         XCTAssertFalse(opening.admitsStartupPair)
     }
 
+    func testSilhouetteChangesAllowCheeksOnlyAfterSettlingWithStableHardware() {
+        var opening = CameraToneOpening()
+        let steady = ["AEAverage": 200.0, "AETarget": 200, "AGC": 256]
+        opening.observe(camera(), metadata: steady, at: 0)
+        opening.observe(camera(left: 2), metadata: steady, at: 0.04)
+        XCTAssertFalse(opening.admitsCheeks)
+        for i in 2...40 { opening.observe(camera(), metadata: steady, at: Double(i)/30) }
+        XCTAssertTrue(opening.validFrame)
+        // The wall repeats every eight columns. Keep its histogram identical.
+        opening.observe(camera(left: 2), metadata: steady, at: 1.4)
+        XCTAssertTrue(opening.admitsCheeks)
+        XCTAssertFalse(opening.validFrame)
+        opening.observe(camera(left: 2), metadata: ["AWBStable": 0], at: 1.45)
+        XCTAssertFalse(opening.admitsCheeks)
+        opening.observe(camera(), metadata: ["AEAverage": 100, "AETarget": 200], at: 1.5)
+        XCTAssertFalse(opening.admitsCheeks)
+        opening.suspend()
+        opening.observe(camera(), metadata: steady, at: 3)
+        opening.observe(camera(left: 2), metadata: steady, at: 3.04)
+        XCTAssertFalse(opening.admitsCheeks)
+    }
+
     func testOurOwnStopKeepsWhatWasSettledThroughTheExposureRamp() {
         var opening = CameraToneOpening()
         let steady = ["AEAverage": 200.0, "AETarget": 200, "AGC": 2048]

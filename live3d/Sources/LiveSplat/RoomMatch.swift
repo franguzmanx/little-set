@@ -140,7 +140,7 @@ struct RoomOrientation {
     mutating func advance(to time: Double) {
         lastTick = time
         guard !locked else { return }
-        guard let start else { self.start = time; return }
+        guard let start else { return }
         if time - start >= Self.decideSeconds {
             lock()
         }
@@ -155,6 +155,7 @@ struct RoomOrientation {
 
     mutating func observe(_ side: Double?, at time: Double, maximumGap: Double) {
         guard !locked else { return }
+        if start == nil { start = time }
         advance(to: time)
         guard !locked else { return }
         defer { previous = (time, side) }

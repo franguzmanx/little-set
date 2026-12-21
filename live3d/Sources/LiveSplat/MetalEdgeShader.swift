@@ -16,13 +16,14 @@ struct SampledTex {
     Tex tex;
     float2 photoSize;
     float2 scale;
+    float2 offset;
     float2 lo;
     float2 hi;
     bool clampEdge;
     bool flipY;
 };
 inline float4 at(SampledTex s, float2 p) {
-    float2 c = p * s.scale;
+    float2 c = p * s.scale + s.offset;
     if (s.flipY) c.y = float(s.tex.get_height()) - c.y;
     if (s.clampEdge) {
         float2 edge = clamp(min(p, s.photoSize - p) + 0.5f, 0.0f, 1.0f);
@@ -33,7 +34,7 @@ inline float4 at(SampledTex s, float2 p) {
     return s.tex.sample(px, c);
 }
 inline float4 sampleMaskBorder(SampledTex s, float2 p) {
-    float2 c = p * s.scale;
+    float2 c = p * s.scale + s.offset;
     if (s.flipY) c.y = float(s.tex.get_height()) - c.y;
     if (s.clampEdge) c = clamp(c, s.lo, s.hi);
     return s.tex.sample(border, c);
@@ -41,14 +42,22 @@ inline float4 sampleMaskBorder(SampledTex s, float2 p) {
 inline float3 rgbAt(SampledTex s, float2 p) { return at(s, p).rgb; }
 inline SampledTex makePhoto(Tex photo) {
     float2 ps = float2(photo.get_width(), photo.get_height());
-    return { photo, ps, float2(1.0f), float2(0.0f), float2(0.0f), false, false };
+    return { photo, ps, float2(1.0f), float2(0.0f), float2(0.0f), float2(0.0f), false, false };
 }
 inline SampledTex makeMaskSize(Tex alpha, float2 ps, float4 mp) {
     float2 ms = float2(alpha.get_width(), alpha.get_height());
     bool cl = mp.z > 0.5f;
     float2 lo = cl ? float2(mp.x, mp.y) : float2(0.0f);
     float2 hi = cl ? (ms - float2(mp.x, mp.y)) : ms;
-    return { alpha, ps, ms / ps, lo, hi, cl, mp.w > 0.5f };
+    // Direct masks come from CaptureLens.normalized's centered aspect-fill crop.
+    // Fallback masks have already been mapped back to the whole camera frame.
+    float2 scale = ms / ps;
+    float2 offset = float2(0);
+    if (cl && ms.x * ps.y != ms.y * ps.x) {
+        scale = float2(max(scale.x, scale.y));
+        offset = (ms - ps * scale) * 0.5f;
+    }
+    return { alpha, ps, scale, offset, lo, hi, cl, mp.w > 0.5f };
 }
 inline SampledTex makeMask(Tex alpha, Tex photo, float4 mp) {
     return makeMaskSize(alpha, float2(photo.get_width(), photo.get_height()), mp);
@@ -918,7 +927,7 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
                device const HairSample *previous,
                uint frame, int4 currRect, int4 prevRect,
                uint2 p, float4 subject, float3 room, Tex photo, float2 line, float4 face,
-               float support, float backdropConfidence, float textureSupport, float seam) {
+               float support, float backdropConfidence, float textureSupport, float seam, float rim) {
     float2 q = float2(p) + .5;
     float2 offset = (q - face.xy) / max(face.zw, float2(1));
     if (face.z > 0 && abs(offset.x) < 1.35 && offset.y > -.65 && offset.y < 1.7) {
@@ -1038,7 +1047,33 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
         float boost = head * smoothstep(.02, .19, subject.a) * min(.25, max(narrow, 0.0) * 1.9);
         subject.a += (1.0 - subject.a) * boost;
     }
+    // Keep only the missing coverage. A faint rim should neither bypass
+    // the edge solve nor leave an opaque trail when the wearer turns.
+    if (rim > subject.a) subject += float4(rgbAt(photo, q), 1) * (rim - subject.a);
     output.write(subject, p);
+}
+
+// A thin glasses arm can look like a wall joint. Follow a dark ridge
+// toward the temple, requiring contrast even inside the opaque face.
+// Sample just the stroke, so the clear lens still shows the new room.
+float templeRim(Tex photo, SampledTex matte, float2 q, float4 face) {
+    float stepX = -sign(q.x - face.x) * clamp(face.z / 36.0, 2.0, 5.0);
+    float2 across = float2(0, clamp(face.w / 42.0, 3.0, 7.0));
+    float contrast = flank(photo, q, across) - L(photo, q);
+    if (contrast < .10) return 0;
+    float2 probe = q;
+    for (int i = 0; i < 6; i++) {
+        probe.x += stepX;
+        float center = L(photo, probe);
+        float above = L(photo, probe + float2(0, 1));
+        float below = L(photo, probe - float2(0, 1));
+        if (min(above, below) < center - .015) probe.y += above < below ? 1 : -1;
+        float ridge = flank(photo, probe, across) - min(center, min(above, below));
+        if (ridge < .065) return 0;
+        if (at(matte, probe).r > .90 && i >= 1)
+            return smoothstep(.10, .26, contrast) * smoothstep(.065, .16, ridge);
+    }
+    return 0;
 }
 
 kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
@@ -1066,19 +1101,39 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     // either edge reconstruction or the hair solver can promote those lines.
     float4 clear = at(history, q);
     float roomMatch = 0;
+    float interiorChange = 0;
     if (nativeA < .995 && clear.a > .40) {
         float3 current = sqrt(max(rgbAt(photo, q), float3(0)));
         float3 empty = sqrt(max(clear.rgb / clear.a, float3(0)));
         float error = high(abs(current - empty));
+        // A moving highlight can have nearly the wall's brightness. A change
+        // in chromaticity inside a dense matte contradicts a stationary wall.
+        // Project out brightness so a shadow alone cannot restore a gap.
+        // A saturated wall can have one bright channel even in a blurred
+        // gap. Require at least two bright channels before trusting the matte.
+        float middle = max(min(empty.r, empty.g), min(max(empty.r, empty.g), empty.b));
+        if (nativeA > .50 && clear.a > .51 && error > .015 && high(empty) > .70 &&
+            middle > .56 && high(current) > .58) {
+            float gain = dot(current, empty) / max(.0001, dot(empty, empty));
+            float chroma = high(abs(current - gain * empty));
+            float around = min(min(at(alphaS, q + float2(4,0)).r, at(alphaS, q - float2(4,0)).r),
+                               min(at(alphaS, q + float2(0,4)).r, at(alphaS, q - float2(0,4)).r));
+            interiorChange = smoothstep(.50, .70, nativeA) * smoothstep(.36, .56, around)
+                * smoothstep(.56, .68, middle) * smoothstep(.015, .030, error)
+                * smoothstep(.012, .030, chroma) * smoothstep(.51, .72, clear.a)
+                * smoothstep(.70, .80, high(empty)) * smoothstep(.58, .72, high(current));
+        }
         if (error < .1) {
-            float agreement = 0, texture = 0;
+            float agreement = 0, texture = 0, changed = 0;
             const float2 offsets[4] = {float2(4, 0), float2(-4, 0), float2(0, 4), float2(0, -4)};
             for (int k = 0; k < 4; k++) {
                 float2 pos = q + offsets[k];
                 float4 old = at(history, pos);
                 float3 now = sqrt(max(rgbAt(photo, pos), float3(0)));
                 float3 ref = sqrt(max(old.rgb / max(old.a, .001), float3(0)));
-                float match = step(.40, old.a) * (1.0 - smoothstep(.055, .11, high(abs(now - ref))));
+                float difference = high(abs(now - ref));
+                float match = step(.40, old.a) * (1.0 - smoothstep(.055, .11, difference));
+                changed += step(.40, old.a) * smoothstep(.010, .020, difference);
                 agreement += match;
                 texture = max(texture, match * high(abs(ref - empty)));
             }
@@ -1089,6 +1144,15 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
             float tolerance = mix(.038, .10, max(detail, soft));
             float confidence = max(soft, smoothstep(.1, 1.75, agreement));
             roomMatch = (1.0 - smoothstep(tolerance * .68, tolerance, error)) * confidence;
+            // A dark sleeve can match one pixel of a dark shelf while covering
+            // its texture. Trust dense interiors only when the patch changed.
+            if (nativeA > .84 && high(current) < .25 && changed > 1.5 && roomMatch > 0) {
+                float core = nativeA;
+                for (int k = 0; k < 4; k++)
+                    core = min(core, at(alphaS, q + offsets[k]).r);
+                interiorChange = smoothstep(.84, .95, core) * smoothstep(1.5, 3.0, changed)
+                    * (1.0 - smoothstep(.18, .25, high(current)));
+            }
         }
     }
     // A gap beside a moving silhouette can open where there was no
@@ -1117,11 +1181,17 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float weight = weak ? smoothstep(.5, 2.0, nearby) : smoothstep(.25, 1.6, nearby);
         roomMatch = max(roomMatch, weight * (1.0 - smoothstep(.80, .95, nativeA)));
     }
-    if ((weak && roomMatch > .25) || roomMatch >= .999) {
+    if ((weak && roomMatch > .25) || (roomMatch >= .999 && interiorChange == 0)) {
         output.write(float4(0), p);
         return;
     }
     float2 here = ridgeAt(lines, q);
+    float rim = 0;
+    if (face.z > 0 && nativeA < .92 && abs(q.y - face.y) < .19 * face.w &&
+        abs(q.x - face.x) > .34 * face.z && abs(q.x - face.x) < .73 * face.z &&
+        (nativeA > .04 || clear.a > .51) && roomMatch < .1) {
+        rim = templeRim(photo, alphaS, q, face);
+    }
     // Pool nearby observations of the wall, not nearby foreground.
     // A gap between locks should not cut a moving strand into pieces.
     float2 cell = q / 8.0;
@@ -1180,7 +1250,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         if (backdrop.a > .001)
             hair = resolveHair(hair, photo, lines, q, here, backdrop);
         writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam) * (1.0 - roomMatch), float3(0), photo, here, face,
-                  support, backdrop.a, localSupport.g, seam);
+                  support, backdrop.a, localSupport.g, seam, rim);
         return;
     }
     float v = 0;
@@ -1208,8 +1278,14 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     if (nativeA < .995 && backdrop.a > .001)
         subject = resolveHair(subject, photo, lines, q, here, backdrop);
     seam *= smoothstep(.001, .12, backdrop.a);
-    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject * (1.0 - seam) * (1.0 - roomMatch), background.rgb, photo, here, face,
-              support, backdrop.a, localSupport.g, seam);
+    subject *= (1.0 - seam) * (1.0 - roomMatch);
+    if (interiorChange > 0 && subject.a < nativeA) {
+        float3 premul = rgbAt(photo, q) - (1.0 - nativeA) * clear.rgb / clear.a;
+        float4 restored = float4(clamp(premul, float3(0), float3(nativeA)), nativeA);
+        subject = mix(subject, restored * (1.0 - seam), interiorChange);
+    }
+    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject, background.rgb, photo, here, face,
+              support, backdrop.a, localSupport.g, seam, rim);
 }
 
 // When reducing the sensor image, integrate the fractional edge before

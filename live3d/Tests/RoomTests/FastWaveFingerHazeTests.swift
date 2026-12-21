@@ -457,6 +457,99 @@ final class FastWaveFingerHazeTests: XCTestCase {
         }
     }
 
+    func testProfileKeepsAttachedFrameButNotGlassOrWallSeam() throws {
+        let w = 256, h = 192
+        let face = CGRect(x: 64, y: 32, width: 128, height: 128)
+        func gray(_ v: Float) -> SIMD4<Float> { SIMD4(v, v, v, 1) }
+        let room = try makeImage(width: w, height: h) { _, _ in gray(0.8) }
+        let history = try makeImage(width: w, height: h) { _, y in
+            gray((87...89).contains(y) ? 0.035 : 0.42)
+        }
+        let camera = try makeImage(width: w, height: h) { x, y in
+            let frame = (104...106).contains(y) && (42...214).contains(x)
+            let seam = (87...89).contains(y)
+            let detached = (96...98).contains(y) && (199...220).contains(x)
+            if frame || seam || detached { return gray(0.035) }
+            return gray((64..<192).contains(x) ? 0.24 : 0.42)
+        }
+        let mask = try makeImage(width: w, height: h) { x, _ in
+            gray((64..<192).contains(x) ? 1 : 0.10)
+        }
+        let out = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: mask,
+                                      frame: 0, useMetal: true, explicitHistory: history, sensorFace: face)
+        for x in [51, 205] {
+            XCTAssertLessThan(rgb(out, width: w, x: x, y: 105).x, 0.2)
+            for y in [88, 93, 97, 110] {
+                XCTAssertGreaterThan(rgb(out, width: w, x: x, y: y).x, 0.70)
+            }
+        }
+    }
+
+    func testWarmHighlightInsideFingerIsNotAnEmptyGap() throws {
+        let w = 160, h = 128
+        let wall = SIMD4<Float>(0.68, 0.47, 0.28, 1)
+        let highlight = SIMD4<Float>(0.81, 0.47, 0.31, 1)
+        let history = try makeImage(width: w, height: h) { _, _ in wall }
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(0.03, 0.03, 0.03, 1) }
+        // Identical uncertain coverage on a bright fingertip and on the
+        // photographed wall between fingers. Only the former changed colour.
+        let mask = try makeImage(width: w, height: h) { x, y in
+            let a: Float = (20..<140).contains(x) && (16..<112).contains(y) ? 0.79 : 0
+            return SIMD4(a, a, a, 1)
+        }
+        let camera = try makeImage(width: w, height: h) { x, y in
+            (32..<70).contains(x) && (24..<104).contains(y) ? highlight : wall
+        }
+        let out = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: mask,
+                                      frame: 0, useMetal: true, explicitHistory: history)
+        XCTAssertGreaterThan(rgb(out, width: w, x: 50, y: 64).x, 0.49)
+        XCTAssertEqual(rgb(out, width: w, x: 100, y: 64).x, 0.03, accuracy: 0.01)
+    }
+
+    func testDarkJacketCoversSimilarShelfButStationaryShelfStaysHidden() throws {
+        let w = 160, h = 128
+        let shelf = SIMD4<Float>(0.01, 0.01, 0.01, 1)
+        let jacket = SIMD4<Float>(0.0064, 0.0144, 0.01, 1)
+        let history = try makeImage(width: w, height: h) { _, _ in shelf }
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(0.5, 0.5, 0.5, 1) }
+        let camera = try makeImage(width: w, height: h) { x, _ in
+            x < 80 ? jacket : shelf
+        }
+        let mask = try makeImage(width: w, height: h) { x, _ in
+            let a: Float = (20..<140).contains(x) ? 0.98 : 0
+            return SIMD4(a, a, a, 1)
+        }
+        let out = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: mask,
+                                      frame: 0, useMetal: true, explicitHistory: history)
+        XCTAssertLessThan(rgb(out, width: w, x: 50, y: 64).x, 0.04)
+        XCTAssertEqual(rgb(out, width: w, x: 110, y: 64).x, 0.5, accuracy: 0.01)
+    }
+
+    func testFaintGlassesRimDoesNotFlashAtContrastThreshold() throws {
+        let w = 256, h = 192
+        let face = CGRect(x: 64, y: 32, width: 128, height: 128)
+        func gray(_ v: Float) -> SIMD4<Float> { SIMD4(v, v, v, 1) }
+        let room = try makeImage(width: w, height: h) { _, _ in gray(0.8) }
+        let wall = try makeImage(width: w, height: h) { _, _ in gray(0.42) }
+        let mask = try makeImage(width: w, height: h) { x, _ in
+            gray((64..<192).contains(x) ? 1 : 0.58)
+        }
+        // Hold the attachment fixed while a reflection changes the contrast at the tip.
+        func tip(_ contrast: Float) throws -> Float {
+            let light = sqrt(Float(0.42)) - contrast
+            let camera = try makeImage(width: w, height: h) { x, y in
+                if (104...106).contains(y) && (150...205).contains(x) {
+                    return gray(x == 205 ? light * light : 0.035)
+                }
+                return gray((64..<192).contains(x) ? 0.24 : 0.42)
+            }
+            let out = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: mask,
+                                          frame: 0, useMetal: true, explicitHistory: wall, sensorFace: face)
+            return rgb(out, width: w, x: 205, y: 105).x
+        }
+        XCTAssertEqual(try tip(0.098), try tip(0.102), accuracy: 0.03)
+    }
+
     func testRecordedRoomTextureAddsZeroPixelsBetweenMovingFingers() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
         let w = 256, h = 192
@@ -497,6 +590,7 @@ final class FastWaveFingerHazeTests: XCTestCase {
         let skin = SIMD3<Float>(0.42, 0.22, 0.16)
         let backdrops: [(String, SIMD3<Float>)] = [
             ("green_studio", SIMD3<Float>(0.22, 0.48, 0.30)),
+            ("bright_green", SIMD3<Float>(0.22, 0.68, 0.30)),
             ("kitchen_wall", SIMD3<Float>(0.36, 0.35, 0.36)),
         ]
         let room = try makeImage(width: w, height: h) { _, _ in SIMD4(roomSky, 1) }

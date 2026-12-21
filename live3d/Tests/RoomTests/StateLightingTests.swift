@@ -4,6 +4,102 @@ import Testing
 @testable import LiveSplat
 
 struct StateLightingTests {
+    @Test func tintCacheIgnoresSensorJitterButRespondsToAccumulatedDrift() {
+        let mix = StateMix()
+        mix.fixtures = [.init(name: "lamp", at: 0, level: 1, mired: 200, baked: nil, sun: false, lit: true)]
+        mix.mNow = [1e6 / 4956]
+        mix.camNow = 200
+        mix.camWant = 200
+        let heldKey = mix.key
+        for kelvin in [4955.0, 4953, 4951, 4949, 4947, 4945] {
+            mix.mWant = [1e6 / kelvin]
+            #expect(mix.still)
+            #expect(mix.key == heldKey)
+        }
+        mix.mWant = [1e6 / 4943]
+        #expect(!mix.still)
+        mix.mWant = mix.mNow
+        mix.camWant = 200.4
+        #expect(mix.still)
+        mix.camWant = 200.6
+        #expect(!mix.still)
+    }
+
+    @Test func exposureAndTintEaseAtTheSameSpeedAcrossFrameRates() {
+        for fps in [15, 24, 30, 60] {
+            let fade = LightFade(seconds: 1 / Double(fps))
+            var mid = 0.0, value = 0.0
+            for _ in 0..<fps {
+                let next = fade.advance(value, toward: 1, midpoint: &mid)
+                #expect(next > value && next < 1)
+                if value == 0 { #expect(next < 0.006) }
+                value = next
+            }
+            let t = 1.0 / 0.65
+            #expect(abs(value - (1 - (1 + t) * exp(-t))) < 1e-10)
+            let reversed = LightFade(seconds: 2).advance(value, toward: 0, midpoint: &mid)
+            #expect(reversed < value && reversed > value * 0.98)
+        }
+    }
+
+    @Test func skyOnlyDisambiguatesAWeakWindowOnTheSameSide() throws {
+        let mix = StateMix()
+        mix.fixtures = ["window", "lamp", "sky"].enumerated().map { i, name in
+            .init(name: name, at: i, level: 1, mired: 250, baked: nil, sun: false, lit: true)
+        }
+        let states: [String: [String: [String: Double]]] = [
+            "day": ["window": ["level": 1]],
+            "blue hour": ["window": ["level": 0.04], "sky": ["level": 1]],
+            "night": ["lamp": ["level": 1], "sky": ["level": 0.25]]
+        ]
+        let mean: [CGFloat] = [0.26, 0.10, 0.002]
+        mix.states = try #require(mix.decodeRecipes(["states": states, "seg_map": [:] as [String: Any]],
+            mean: mean, col: Array(repeating: [1,1,1], count: 3)))
+        func source(_ x: Double) -> SeatSource {
+            SeatSource(direction: CGPoint(x: x, y: 0), kind: "area")
+        }
+        mix.fixtures[0].source = source(-0.11)
+        mix.fixtures[2].source = source(-0.68)
+        #expect(mix.orientationKey(mean: mean) == -0.68)
+        let key = try #require(mix.authoredDayKey(mean: mean))
+        #expect(abs(key + 0.11) < 0.001)
+        mix.fixtures[2].source = source(0.68)
+        #expect(mix.orientationKey(mean: mean) == key)
+        mix.fixtures[0].source = source(-0.55)
+        #expect(mix.orientationKey(mean: mean) == mix.authoredDayKey(mean: mean))
+    }
+
+    @Test func diffuseFillUsesVisiblePaleWallsEvenWithoutCheeks() throws {
+        let grid = RoomTone.Range.grid
+        let torso = CGRect(x: 0, y: 0, width: 64, height: grid.height)
+        let mask = CIImage.white.cropped(to: torso).composited(over: CIImage.black.cropped(to: grid))
+        let context = CIContext()
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        func surface(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) throws -> CIImage {
+            let color = try #require(CIColor(red: r, green: g, blue: b, colorSpace: srgb))
+            return CIImage(color: color).cropped(to: grid)
+        }
+        let pale = try surface(0.84, 0.84, 0.84)
+        let colored = try surface(0.92, 0.81, 0.77)
+        func fill(wall: CIImage, shirt: CIImage) throws -> Double {
+            let frame = shirt.cropped(to: torso).composited(over: wall)
+            let reading = try #require(RoomTone.Daylight(image: frame, excluding: mask, context: context))
+            return reading.diffuseFill
+        }
+        let diffuse = try fill(wall: pale, shirt: .black)
+        #expect(diffuse > 0.99)
+        #expect(try fill(wall: pale, shirt: colored) == diffuse)
+        for wall in [CIImage.black.cropped(to: grid), CIImage.white.cropped(to: grid), colored] {
+            #expect(try fill(wall: wall, shirt: pale) == 0)
+        }
+
+        var light = RoomRealism.FrontLight()
+        light.step(face: nil, kelvin: nil, seconds: 0.033, diffuse: diffuse)
+        #expect(light.value.y > 0 && light.value.y < 0.1)
+        light.step(face: nil, kelvin: nil, seconds: 6, diffuse: diffuse)
+        #expect(light.value == SIMD3(repeating: diffuse))
+    }
+
     @Test func frontLightRespondsToCheeksEvenWhenTheLidSensorMissesTheLight() {
         var light = RoomRealism.FrontLight()
         let bright = RoomMatch.Face(luminance: 0.39, side: -0.04)
@@ -25,13 +121,14 @@ struct StateLightingTests {
 
     @Test func frontBounceProtectsGlassAndEmissivePixels() {
         let context = CIContext(options: [.workingFormat: CIFormat.RGBAf.rawValue])
-        func sample(_ level: Float, depth: Double, glass: Bool = false, combined: Bool = false) -> SIMD4<Float> {
+        func sample(_ level: Float, depth: Double, glass: Bool = false, combined: Bool = false,
+                    ambient: Double = 0) -> SIMD4<Float> {
             let pixel = SIMD4<Float>(level, level, level, 1)
             let image = CIImage(bitmapData: withUnsafeBytes(of: pixel) { Data($0) }, bytesPerRow: 16,
                                 size: CGSize(width: 1, height: 1), format: .RGBAf, colorSpace: nil)
             let lit = RoomRealism.frontBounce(image, lamp: glass && !combined ? .black : image,
                 day: combined ? CIImage(color: .white) : nil, depth: RoomRealism.wallDepth(depth),
-                light: SIMD3(1.2, 1, 0.8))
+                light: SIMD3(1.2, 1, 0.8), ambient: SIMD3(repeating: ambient))
             var result = SIMD4<Float>.zero
             context.render(lit, toBitmap: &result, rowBytes: 16, bounds: image.extent,
                            format: .RGBAf, colorSpace: nil)
@@ -45,6 +142,11 @@ struct StateLightingTests {
         #expect(abs(sample(0.12, depth: 1, glass: true, combined: true).y - 0.12) < 0.001)
         #expect(abs(sample(0.95, depth: 1).y - 0.95) < 0.001)
         #expect(sample(0, depth: 1).y == 0)
+        #expect(sample(0.12, depth: 1, ambient: 2).y > near.y)
+        #expect(abs(sample(0.12, depth: 1, glass: true, ambient: 2).y - 0.12) < 0.001)
+        #expect(abs(sample(1, depth: 1, ambient: 2).y - 1) < 0.001)
+        let ramp = (0...32).map { sample(Float($0) / 32, depth: 1, ambient: 2).y }
+        #expect(zip(ramp, ramp.dropFirst()).allSatisfy(<))
     }
 
     @Test func nightPreservesExteriorAndAdaptsOnlyInterior() throws {
@@ -78,6 +180,11 @@ struct StateLightingTests {
         #expect(warm.mired[2] == tower.mired[2])
         let absent = mix.photoInterior(legacy, seen: LightSeen(lux: nil, roomK: nil, side: 0, sunAlt: -12))
         #expect(absent.level == legacy.level)
+        let diffuse = mix.photoInterior(tower, seen: LightSeen(lux: nil, roomK: nil, side: 0, sunAlt: -12), diffuse: 1)
+        #expect(diffuse.level == [0, 1.5, 0.25])
+        #expect(abs(diffuse.mired[1] - original) < 0.001)
+        #expect(diffuse.mired[0] == tower.mired[0] && diffuse.mired[2] == tower.mired[2])
+        #expect(diffuse.cam == tower.cam)
         #expect(try decode(1).level[2] == 1)
         #expect(!mix.recoverNightView)
         #expect(try decode(0.5).level[2] == 0.5)

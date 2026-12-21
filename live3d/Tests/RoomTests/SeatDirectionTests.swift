@@ -5,6 +5,16 @@ import XCTest
 @testable import LiveSplat
 
 final class SeatDirectionTests: XCTestCase {
+    func testEmptyPreviewDoesNotUseUpTheFirstLightVote() {
+        var choice = RoomOrientation()
+        for i in 0...90 { choice.advance(to: Double(i) / 30) }
+        XCTAssertFalse(choice.locked)
+        choice.observe(0.61, at: 3.2, maximumGap: 1)
+        choice.observe(0.63, at: 3.8, maximumGap: 1)
+        choice.advance(to: 4.3)
+        XCTAssertEqual(choice.mirror(forKeyX: -0.68), true)
+    }
+
     func testOrientationLocksToSustainedLeftLightAndSurvivesReversal() {
         var choice = RoomOrientation()
         choice.observe(-0.4, at: 0.0, maximumGap: 1)
@@ -271,7 +281,7 @@ final class SeatDirectionTests: XCTestCase {
         return (mix, mean, col)
     }
 
-    func testUnconfirmedSidePreservesRenderedAuthoredLevelsInAllThreeRooms() throws {
+    func testUnconfirmedSidePreservesDiffuseLevelsInAllThreeRooms() throws {
         guard let root = ProcessInfo.processInfo.environment["SIDE_TEST_PLACES"] else {
             throw XCTSkip("The room fixtures are installed separately.")
         }
@@ -294,11 +304,21 @@ final class SeatDirectionTests: XCTestCase {
                     return try XCTUnwrap(mix.targetRecipe).level.map { Double($0).bitPattern }
                 }
                 XCTAssertEqual(try step(nil, 0), authored, name)
-                for tick in 1...12 { XCTAssertEqual(try step(-0.19, tick), authored, name) }
-                for tick in 13...24 { XCTAssertEqual(try step(Double(Float(0.20)), tick), authored, name) }
-                for tick in 25...34 { XCTAssertEqual(try step(0.8, tick), authored, name) }
-                XCTAssertNotEqual(try step(0.8, 35), authored, name)
-                XCTAssertEqual(try step(0.05, 36), authored, name)
+                // A soft measurement replaces direct sun with diffuse light.
+                // A missing reading above must still preserve the original recipe.
+                let diffuse = try step(-0.19, 1)
+                let expected = mix.states["overcast"] ?? recipe
+                for (bits, level) in zip(diffuse, expected.level) {
+                    XCTAssertEqual(Double(bitPattern: bits), level, accuracy: 0.00051, name)
+                }
+                for tick in 2...12 { XCTAssertEqual(try step(-0.19, tick), diffuse, name) }
+                for tick in 13...24 { XCTAssertEqual(try step(Double(Float(0.20)), tick), diffuse, name) }
+                for tick in 25...34 { XCTAssertEqual(try step(0.8, tick), diffuse, name) }
+                XCTAssertNotEqual(try step(0.8, 35), diffuse, name)
+                XCTAssertNotEqual(try step(0.05, 36), diffuse, name)
+                XCTAssertEqual(mix.confirmedSide, 0.8)
+                for tick in 37...120 { _ = try step(0.05, tick) }
+                XCTAssertEqual(try step(0.05, 121), diffuse, name)
             }
         }
     }
@@ -308,10 +328,11 @@ final class SeatDirectionTests: XCTestCase {
         mix.applied = ["day": 1]
         mix.sunOwner = "day"
         let recipe = mix.blendedRecipe(count: mean.count)
+        let diffuse = mix.fitDirection(recipe, side: 0, altitude: 35, mean: mean, col: col)
         for sign in [-1.0, 1.0] {
             let side = sign * (StateRule.softSide + 1e-10)
             let fitted = mix.fitDirection(recipe, side: side, altitude: 35, mean: mean, col: col)
-            for (original, adjusted) in zip(recipe.level, fitted.level) {
+            for (original, adjusted) in zip(diffuse.level, fitted.level) {
                 XCTAssertEqual(adjusted, original, accuracy: 1e-6, folder.lastPathComponent)
             }
         }
@@ -335,8 +356,8 @@ final class SeatDirectionTests: XCTestCase {
         XCTAssertEqual(left.level, try levels(-0.5,sensors:false).level)
         XCTAssertEqual(right.level, try levels(0.5,sensors:false).level)
         XCTAssertEqual(even.level, try levels(0,sensors:false).level)
-        let wb = PersonLight.gain(mired: recipe.cam)
         func light(_ fitted: StateMix.Recipe) -> (power: Double, moment: Double) {
+            let wb = PersonLight.gain(mired: fitted.cam)
             var power = 0.0, moment = 0.0
             for f in mix.fixtures {
                 let i = f.at, tint = f.plateGain(mired: fitted.mired[i])
@@ -349,8 +370,15 @@ final class SeatDirectionTests: XCTestCase {
         }
         XCTAssertLessThan(light(left).moment, 0, folder.lastPathComponent)
         XCTAssertGreaterThan(light(right).moment, 0, folder.lastPathComponent)
-        XCTAssertEqual(even.level, recipe.level)
-        for levels in [left,right,even] { XCTAssertEqual(light(levels).power,light(recipe).power,accuracy:1e-9) }
+        // Direction redistributes the available power after the daylight mix
+        // has selected its white point and the share of direct sunlight.
+        let keySign = (mix.authoredDayKey(mean: mean) ?? 0) < 0 ? -1.0 : 1.0
+        for (side, fitted) in [(-0.5, left), (0.5, right), (0.0, even)] {
+            let sun = StateRule.ramp(side * keySign, StateRule.softSide, StateRule.hardSideFull)
+            let base = mix.states["overcast"] == nil ? recipe :
+                mix.blendedRecipe(count: mean.count, shares: ["day": sun, "overcast": 1 - sun])
+            XCTAssertEqual(light(fitted).power, light(base).power, accuracy: 1e-9)
+        }
         _ = try levels(0.5, sensors: false)
         mix.test["STATE_SIDE"] = -0.5
         let turn = mix.seen(at: 120.5, solarAltitude: 35)
@@ -373,7 +401,7 @@ final class SeatDirectionTests: XCTestCase {
         XCTAssertEqual(warm.level, try levels(0.19,sensors:false,altitude:-25).level)
         print("Warm sensor and nil \(folder.lastPathComponent): " + zip(mix.fixtures,warm.level).map { String(format:"%@ %.6f",$0.name,$1) }.joined(separator:" "))
         for f in mix.fixtures where f.source?.kind == "sun" {
-            XCTAssertEqual(even.level[f.at], recipe.level[f.at])
+            XCTAssertEqual(even.level[f.at], 0)
             XCTAssertEqual(night.level[f.at], 0)
         }
     }
