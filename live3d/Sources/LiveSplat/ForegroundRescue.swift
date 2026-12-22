@@ -27,11 +27,14 @@ final class ForegroundRescue {
     static let fgProbeIdleHzEnvKey = "LS_FG_PROBE_IDLE_HZ"
     static let fgProbeIdleHzDefaultsKey = "LSFgProbeHz"
     static let defaultFgProbeIdleHz: Double = 16.7
+    /// Adaptive idle Vision probe interval (~5.5 Hz) used in `.gated` mode once consecutive
+    /// clean probes confirm no active rescue or trigger, unless an explicit rate is configured.
+    static let idleBackoffInterval: Double = 0.180
 
-    static func resolveFgProbeIdleHz(
+    private static func explicitFgProbeIdleHz(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         defaults: UserDefaults = .standard
-    ) -> Double {
+    ) -> Double? {
         if let raw = environment[fgProbeIdleHzEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
            let v = Double(raw), v.isFinite, v > 0 {
             return v
@@ -44,7 +47,14 @@ final class ForegroundRescue {
                 return v
             }
         }
-        return defaultFgProbeIdleHz
+        return nil
+    }
+
+    static func resolveFgProbeIdleHz(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> Double {
+        explicitFgProbeIdleHz(environment: environment, defaults: defaults) ?? defaultFgProbeIdleHz
     }
 
     struct DepthTelemetry: Equatable, Sendable {
@@ -161,6 +171,7 @@ final class ForegroundRescue {
 
     let depthMode: DepthMode
     let fgProbeIdleHz: Double
+    private let hasExplicitFgProbeIdleHz: Bool
     private let queue = DispatchQueue(label: "foreground-rescue", qos: .userInitiated)
     private let depthQueue = DispatchQueue(label: "foreground-rescue.depth", qos: .userInitiated)
     private let depth: NearFieldDepth
@@ -184,6 +195,7 @@ final class ForegroundRescue {
     private var lastDepthFrameSlept = false
     private var busy = false
     private var generation = 0
+    private var idleEmptyProbes = 0
     private var latestBuffer: CVPixelBuffer?
     private var latestTime: Double = -Double.infinity
     private var latestVersion: UInt64 = 0
@@ -219,10 +231,12 @@ final class ForegroundRescue {
         mode: DepthMode = .current,
         computeMode: NearFieldDepth.ComputeMode = NearFieldDepth.resolveComputeMode(),
         gateCooldown: Double = 1.0,
-        fgProbeIdleHz: Double = ForegroundRescue.resolveFgProbeIdleHz()
+        fgProbeIdleHz: Double? = nil
     ) {
         self.depthMode = mode
-        self.fgProbeIdleHz = fgProbeIdleHz
+        let configuredIdleHz = Self.explicitFgProbeIdleHz()
+        self.hasExplicitFgProbeIdleHz = fgProbeIdleHz != nil || configuredIdleHz != nil
+        self.fgProbeIdleHz = fgProbeIdleHz ?? configuredIdleHz ?? Self.defaultFgProbeIdleHz
         self.depth = NearFieldDepth(mode: mode, computeMode: computeMode)
         self.depthGate = DepthGate(cooldownSeconds: gateCooldown)
         let attrs: [String: Any] = [
@@ -324,6 +338,7 @@ final class ForegroundRescue {
         let wallNow = CACurrentMediaTime()
         let (woke, wakeNum): (Bool, Int) = lock.withLock {
             if let expectedGeneration, generation != expectedGeneration { return (false, 0) }
+            idleEmptyProbes = 0
             let w = depthGate.trigger(reason, at: timestamp)
             if w {
                 pendingWakeWallStart = wallNow
@@ -469,6 +484,7 @@ final class ForegroundRescue {
         let timestamp = now.isFinite ? now : CACurrentMediaTime()
         let wallStart = CACurrentMediaTime()
         let (woke, wakeNum): (Bool, Int) = lock.withLock {
+            idleEmptyProbes = 0
             let w = depthGate.trigger(reason, at: timestamp)
             if w {
                 pendingWakeWallStart = wallStart
@@ -542,6 +558,7 @@ final class ForegroundRescue {
     // Reject work still in flight as well as both cached representations.
     private func clearMasksLocked() {
         generation += 1
+        idleEmptyProbes = 0
         latestBuffer = nil
         latestTime = -Double.infinity
         lastSubmittedAt = -Double.infinity
@@ -597,7 +614,11 @@ final class ForegroundRescue {
             let probeActive = hasCurrentDepth
                 || depthGate.isActive(at: now)
                 || (latestBuffer != nil && (0...Self.maxAge).contains(now - latestTime))
-            let interval = fgProbeInterval(active: probeActive, lowPowerMode: lowPower)
+            if probeActive { idleEmptyProbes = 0 }
+            var interval = fgProbeInterval(active: probeActive, lowPowerMode: lowPower)
+            if depthMode == .gated, !probeActive, !hasExplicitFgProbeIdleHz, idleEmptyProbes >= 3 {
+                interval = max(interval, Self.idleBackoffInterval)
+            }
             let due = now - lastSubmittedAt >= interval
             guard !busy, due else { return nil }
             busy = true
@@ -653,6 +674,11 @@ final class ForegroundRescue {
     func publish(_ result: ProbeResult, at now: Double, generation expectedGeneration: Int) -> Bool {
         lock.withLock {
             guard generation == expectedGeneration else { return false }
+            if result.buffer != nil || result.trigger != nil || result.foreground != nil {
+                idleEmptyProbes = 0
+            } else {
+                idleEmptyProbes = min(idleEmptyProbes + 1, 100)
+            }
             latestFgAlpha256 = result.foreground?.alpha
             latestSourcePerson256 = result.foreground?.sourcePerson
             latestFgTime = result.foreground == nil ? -.infinity : now

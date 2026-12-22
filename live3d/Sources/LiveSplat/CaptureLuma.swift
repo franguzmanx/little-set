@@ -70,6 +70,9 @@ struct CaptureLuma {
         let knownTransfer: Bool
         private(set) var backgroundWarmth: Float?
         private(set) var backgroundNoise: SIMD2<Float>?
+        private(set) var backgroundShadowNoise: Float?
+        private(set) var subjectHarshness: Float = 0
+        private(set) var subjectBilateral: Float = 0
 
         // A broad bright opening behind the person can explain a strong rim even
         // when the light meter at the desk reads low. Reject isolated highlights.
@@ -149,19 +152,108 @@ struct CaptureLuma {
                 backgroundWarmth = median(pale)
             }
             if CameraGrain.tracksTexture, knownTransfer, width >= 256, height >= 144 {
-                backgroundNoise = Self.patchNoise(rgb, width: width, height: height, rowBytes: stride,
-                                                 codes: codes, matte: matte)
+                let measured = Self.patchNoise(rgb, width: width, height: height, rowBytes: stride,
+                                               codes: codes, matte: matte)
+                backgroundNoise = measured.pair
+                backgroundShadowNoise = measured.shadow
             }
+            if knownTransfer {
+                let harsh = Self.subjectLightHarshness(rgb: rgb, width: width, height: height, stride: stride,
+                                                       mask: mask, mw: mw, mh: mh, ms: ms, srgb: srgb)
+                subjectHarshness = harsh.harshness
+                subjectBilateral = harsh.bilateral
+            }
+        }
+
+        /// Measure contrast harshness and bilateral rim symmetry on the opaque presenter
+        /// directly from the already-locked BGRA + matte buffers (24x12 subgrid, <0.02 ms).
+        private static func subjectLightHarshness(
+            rgb: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int,
+            mask: UnsafePointer<UInt8>, mw: Int, mh: Int, ms: Int, srgb: Bool
+        ) -> (harshness: Float, bilateral: Float) {
+            guard width >= 64, height >= 36, mw >= 32, mh >= 18 else { return (0, 0) }
+            var minX = mw, maxX = -1, minY = mh, maxY = -1
+            for gy in 0..<18 {
+                let my = (2 * gy + 1) * mh / 36
+                let mRow = mask + my * ms
+                for gx in 0..<32 {
+                    let mx = (2 * gx + 1) * mw / 64
+                    if mRow[mx] >= 240 {
+                        if mx < minX { minX = mx }
+                        if mx > maxX { maxX = mx }
+                        if my < minY { minY = my }
+                        if my > maxY { maxY = my }
+                    }
+                }
+            }
+            let spanX = maxX - minX, spanY = maxY - minY
+            guard spanX >= mw / 10, spanY >= mh / 6 else { return (0, 0) }
+            func toLinear(_ c: UInt8) -> Float {
+                let u = Float(c) / 255.0
+                if srgb { return u <= 0.04045 ? u / 12.92 : pow((u + 0.055) / 1.055, 2.4) }
+                return u <= 0.081 ? u / 4.5 : pow((u + 0.099) / 1.099, 1.0 / 0.45)
+            }
+            let upperEndY = minY + Int(Float(spanY) * 0.65)
+            let headEndY = minY + Int(Float(spanY) * 0.36)
+            let headLeftCut = minX + Int(Float(spanX) * 0.24)
+            let headMidLo = minX + Int(Float(spanX) * 0.35)
+            let headMidHi = minX + Int(Float(spanX) * 0.65)
+            let headRightCut = minX + Int(Float(spanX) * 0.76)
+
+            var upper = [Float]()
+            var leftHead = [Float](), midHead = [Float](), rightHead = [Float]()
+            upper.reserveCapacity(24 * 12)
+            for sy in 0..<12 {
+                let my = min(mh - 1, minY + (2 * sy + 1) * max(1, upperEndY - minY) / 24)
+                let py = min(height - 1, my * height / mh)
+                let mRow = mask + my * ms
+                let pRow = rgb + py * stride
+                let inHead = my <= headEndY
+                for sx in 0..<24 {
+                    let mx = min(mw - 1, minX + (2 * sx + 1) * spanX / 48)
+                    guard mRow[mx] >= 245 else { continue }
+                    let px = min(width - 1, mx * width / mw)
+                    let p = pRow + px * 4
+                    let y = 0.2126 * toLinear(p[2]) + 0.7152 * toLinear(p[1]) + 0.0722 * toLinear(p[0])
+                    upper.append(y)
+                    if inHead {
+                        if mx < headLeftCut { leftHead.append(y) }
+                        else if mx > headRightCut { rightHead.append(y) }
+                        else if mx >= headMidLo && mx <= headMidHi { midHead.append(y) }
+                    }
+                }
+            }
+            guard upper.count >= 40 else { return (0, 0) }
+            upper.sort()
+            let p05 = upper[upper.count / 20]
+            let p50 = upper[upper.count / 2]
+            let p95 = upper[min(upper.count - 1, upper.count * 19 / 20)]
+            let jumpEV = log2(max(p95, 1e-4) / max(p50, 0.005))
+            let rangeEV = log2(max(p95, 1e-4) / max(p05, 0.005))
+            let hiScore = Float(StateRule.ramp(Double(jumpEV), 1.15, 2.15))
+            let drScore = Float(StateRule.ramp(Double(rangeEV), 2.50, 4.20))
+            let harshness = min(1, hiScore * drScore)
+
+            var bilateral: Float = 0
+            if leftHead.count >= 4, rightHead.count >= 4, midHead.count >= 6 {
+                leftHead.sort(); midHead.sort(); rightHead.sort()
+                let l90 = leftHead[min(leftHead.count - 1, leftHead.count * 9 / 10)]
+                let r90 = rightHead[min(rightHead.count - 1, rightHead.count * 9 / 10)]
+                let m50 = midHead[midHead.count / 2]
+                let ratio = min(l90, r90) / max(m50, 0.005)
+                bilateral = Float(StateRule.ramp(Double(ratio), 1.40, 2.30))
+            }
+            return (harshness, bilateral)
         }
 
         // Read small patches while the current camera buffer is already
         // locked. Sharing the exposure grid keeps texture in sync with motion.
         private static func patchNoise(_ rgb: UnsafePointer<UInt8>, width: Int, height: Int, rowBytes: Int,
-                                       codes: [UInt8], matte: [UInt8]) -> SIMD2<Float>? {
-            var values = [[Float]](repeating: [], count: 2)
+                                       codes: [UInt8], matte: [UInt8]) -> (pair: SIMD2<Float>?, shadow: Float?) {
+            var values = [[Float]](repeating: [], count: 3)
             var patch = [Float](repeating: 0, count: 64)
             var scratch = [SIMD4<Float>](repeating: .zero, count: 8)
-            for i in codes.indices where matte[i] < 4 && codes[i] >= 96 && codes[i] < 224 {
+            for i in codes.indices where matte[i] < 4 && codes[i] >= 24 && codes[i] < 224 {
                 let x = (2 * (i % 32) + 1) * width / 64
                 let y = (2 * (i / 32) + 1) * height / 36
                 var low: Float = 255, high: Float = 0
@@ -175,12 +267,16 @@ struct CaptureLuma {
                         high = max(high, v)
                     }
                 }
-                guard high - low < 12,
+                let maxRange: Float = codes[i] < 96 ? 16 : 12
+                guard high - low < maxRange,
                       let noise = CameraGrain.patchNoise(patch, scratch: &scratch, provisional: true) else { continue }
-                values[codes[i] < 144 ? 0 : 1].append(noise)
+                let band = codes[i] < 96 ? 0 : (codes[i] < 144 ? 1 : 2)
+                values[band].append(noise)
             }
-            guard values[0].count >= 12, values[1].count >= 12 else { return nil }
-            return SIMD2(median(values[0]), median(values[1]))
+            let shadow: Float? = values[0].count >= 12 ? median(values[0]) : nil
+            let pair: SIMD2<Float>? = (values[1].count >= 12 && values[2].count >= 12)
+                ? SIMD2(median(values[1]), median(values[2])) : nil
+            return (pair, shadow)
         }
     }
 

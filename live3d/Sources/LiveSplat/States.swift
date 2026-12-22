@@ -234,6 +234,14 @@ final class StateMix {
     }
     var segmentation: CIImage?
     var glassBoost: Double = 1
+    var subjectBilateral: Double = 0
+
+    func observeBilateral(_ level: Double, seconds: Double) {
+        let clamped = min(1, max(0, level.isFinite ? level : 0))
+        let blend = -expm1(-max(0, seconds) / 0.6)
+        subjectBilateral += (clamped - subjectBilateral) * blend
+        if abs(clamped - subjectBilateral) < 0.005 { subjectBilateral = clamped }
+    }
     var fixtures: [Fixture] = [], states: [String: Recipe] = [:], names: [String] = []
     /// on: the set has fixtures (every pass has a colour). driven: it also has states (they choose the levels, not the clock).
     var on: Bool { !fixtures.isEmpty }
@@ -315,6 +323,7 @@ final class StateMix {
         direction = previous.direction
         openedDirection = previous.openedDirection
         filteredSide = previous.filteredSide
+        subjectBilateral = previous.subjectBilateral
         if reflected { reflectDirection() }
     }
 
@@ -345,6 +354,7 @@ final class StateMix {
         openedDirection = false
         interior.removeAll()
         windowLight = nil
+        subjectBilateral = 0
         receivedLocalLight = false
         lastDecision = nil
         lastProposal.removeAll(); proposalVariance = 0
@@ -831,6 +841,26 @@ extension Stage {
         if let sidelight = sx.windowLight,
            name == "day" || (name == "overcast" && sx.states["window light"] != nil) {
             return sidelight
+        }
+        if name == "day", sx.photoRoom, sx.subjectBilateral > 0.30,
+           var recipe = sx.states[name],
+           let window = sx.fixtures.first(where: { $0.name == "window" }),
+           let lamp = sx.fixtures.first(where: { $0.name == "lamp" }) {
+            // When harsh light strikes BOTH sides of the presenter's head, activate
+            // an opposite-side practical lamp (e.g. City's left floor lamp) at neutral
+            // daylight balance so both sides of the room carry visible illumination.
+            let winX = window.source?.x ?? 0
+            let lampX = lamp.source?.x ?? 0
+            let hasSky = sx.fixtures.contains { $0.name == "sky" }
+            if !hasSky && winX * lampX <= 0.05 {
+                let lift = CGFloat(0.60 * StateRule.ramp(sx.subjectBilateral, 0.30, 0.85))
+                if lift > recipe.level[lamp.at] {
+                    recipe.level[lamp.at] = lift
+                    let neutralDayMired = 1e6 / 4500.0
+                    recipe.mired[lamp.at] = min(recipe.mired[lamp.at], neutralDayMired)
+                    return recipe
+                }
+            }
         }
         if name == "overcast", let recipe = sx.photoOvercast(seen: seen, mean: mean, col: col) {
             return recipe

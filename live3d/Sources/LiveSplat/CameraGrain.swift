@@ -31,6 +31,11 @@ struct CameraGrain {
         private var target = SIMD2<Float>(repeating: 1)
         private var age = 0.0
         private(set) var scale = SIMD2<Float>(repeating: 1)
+        private var shadowReference: Float?
+        private var shadowPrevious: Float = 1
+        private var shadowTarget: Float = 1
+        private var shadowAge = 0.0
+        private(set) var shadowScale: Float = 1
 
         mutating func observe(_ sample: SIMD2<Float>, atlas: SIMD3<Float>) {
             guard sample.min() > 0, min(atlas.y, atlas.z) > 0 else { return }
@@ -60,6 +65,50 @@ struct CameraGrain {
             previous = ratio
         }
 
+        mutating func observeShadow(_ sample: Float, atlas: SIMD3<Float>, exposureRamp: Bool = false) {
+            guard sample > 0, atlas.x > 0 else { return }
+            shadowAge = 0
+            let established: Bool
+            let reference: Float
+            if let existing = shadowReference {
+                established = true
+                reference = existing
+            } else if !exposureRamp {
+                established = false
+                reference = sample
+                shadowReference = sample
+            } else {
+                established = true
+                reference = atlas.x
+            }
+            let ratio = sample / reference
+            let abruptRise = established && shadowPrevious <= 1.1 && ratio > 1.25
+            let rise = abruptRise ? ratio : min(ratio, shadowPrevious)
+            let threshold: Float = exposureRamp ? 1.05 : 1.12
+            let release: Float = exposureRamp ? 1.04 : 1.10
+            if rise > threshold {
+                shadowTarget = min(1.6, rise)
+            } else if shadowScale > threshold && ratio <= release {
+                shadowTarget = 1
+                shadowScale = 1
+            } else {
+                shadowTarget = 1
+            }
+            shadowPrevious = ratio
+        }
+
+        mutating func prepareRecalibration() {
+            brightReference = nil
+            previous = SIMD2(repeating: 1)
+            target = SIMD2(repeating: 1)
+            age = 0
+            scale = SIMD2(repeating: 1)
+        }
+
+        mutating func atlasDidUpdate() {
+            shadowReference = nil
+        }
+
         mutating func advance(seconds: Double) {
             age += seconds
             if age > 0.4 {
@@ -72,6 +121,16 @@ struct CameraGrain {
             let transitioning = abs(target.y - scale.y) > 0.2
             let tau = transitioning ? 0.016 : 0.10
             scale += (target - scale) * Float(-expm1(-seconds / tau))
+
+            shadowAge += seconds
+            if shadowAge > 0.4 {
+                shadowTarget = 1
+                shadowPrevious = 1
+                shadowReference = nil
+            }
+            let shadowTransitioning = abs(shadowTarget - shadowScale) > 0.05
+            let shadowTau = shadowTransitioning ? 0.025 : 0.08
+            shadowScale += (shadowTarget - shadowScale) * Float(-expm1(-seconds / shadowTau))
         }
     }
 
@@ -80,8 +139,15 @@ struct CameraGrain {
         texture.observe(sample, atlas: previousBands + blendStep * (measuredBands - previousBands))
     }
 
+    mutating func observeBackgroundShadow(_ sample: Float, exposureRamp: Bool = false) {
+        guard hasCalibration, (!confirmOnStable || exposureRamp) else { return }
+        texture.observeShadow(sample, atlas: previousBands + blendStep * (measuredBands - previousBands),
+                              exposureRamp: exposureRamp)
+    }
+
     private var outputScales: SIMD4<Float> {
         var result = bandScales
+        result.x *= texture.shadowScale
         result.y *= texture.scale.x
         result.z *= texture.scale.y
         return result
@@ -120,6 +186,7 @@ struct CameraGrain {
     private var quietestBand: Float = 0
     private var previousBands = SIMD3<Float>.zero
     private var measuredBands = SIMD3<Float>.zero
+    private var previousSupportedBands = SIMD3<Double>(repeating: -1)
     private var supportedBands = SIMD3<Double>(repeating: -1)
     private var previousShoulder: Float = 232, targetShoulder: Float = 232
     private var shoulderEnd: Float { previousShoulder + (targetShoulder - previousShoulder) * blendStep }
@@ -128,9 +195,25 @@ struct CameraGrain {
         guard hasCalibration, calibrated, !confirmOnStable else { return nil }
         return SIMD3<Double>(previousBands + blendStep * (measuredBands - previousBands))
     }
+    private var currentSupportedBands: SIMD3<Double> {
+        var result = SIMD3<Double>(repeating: -1)
+        let t = Double(blendStep)
+        for band in 0..<3 {
+            let a = previousSupportedBands[band], b = supportedBands[band]
+            if a >= 0 && b >= 0 {
+                result[band] = a + t * (b - a)
+            } else if b >= 0 {
+                result[band] = b
+            } else if a >= 0 && t < 1 {
+                result[band] = a
+            }
+        }
+        return result
+    }
     var measuredSensorBands: SIMD3<Double>? {
-        guard calibrated, !confirmOnStable, blendStep == 1 else { return nil }
-        return supportedBands
+        guard hasCalibration else { return nil }
+        let bands = currentSupportedBands
+        return (bands.x >= 0 || bands.y >= 0 || bands.z >= 0) ? bands : nil
     }
 
     // Bracket the camera residual even when the room exposes mostly the
@@ -473,7 +556,11 @@ struct CameraGrain {
     /// AE jump, or room switch) so grain never flashes to 0.00.
     mutating func recalibrate(at frame: Int) {
         calibrated = false
-        texture = TextureChange()
+        if hasCalibration {
+            texture.prepareRecalibration()
+        } else {
+            texture = TextureChange()
+        }
         interruptPair()
         next = frame
     }
@@ -550,13 +637,15 @@ struct CameraGrain {
                 }
             }
         }
+        previousSupportedBands = currentSupportedBands
         supportedBands = SIMD3(repeating: -1)
-        for band in 0..<3 where !backgroundOnly && consensus[band] != nil {
+        for band in 0..<3 where consensus[band] != nil {
             let measured = estimates.allSatisfy { $0.supported[band] >= 0 }
             if measured { supportedBands[band] = Double(accepted[band]) }
         }
         previousBands += blendStep * (measuredBands - previousBands)
         measuredBands = SIMD3(accepted.x, accepted.y, accepted.z)
+        texture.atlasDidUpdate()
         oldRMS = rms
         oldChroma = chromaRMS
         let correlation = median(estimates.map(\.shadowCorrelation))
@@ -585,7 +674,7 @@ struct CameraGrain {
     mutating func apply(to room: CIImage, camera: CIImage, people: CIImage, frame: Int, vignette: CGFloat,
                         protectToe: Bool, valid: Bool, reportedGain: Double?, seconds: Double = 1.0 / 30, captureAtlas: Bool = false, context: CIContext = ciContext,
                         settled: Bool = true, targetAmplitude: Double? = nil, provisionalBackground: Bool = false,
-                        bandLimits: SIMD3<Double>? = nil) -> CIImage {
+                        bandLimits: SIMD3<Double>? = nil, shadowRestoreTau: Double = 0.25) -> CIImage {
         // A local opening pair is already usable. Confirm it against fully
         // settled exposures while continuing to show the calibrated atlas.
         if valid && settled && confirmOnStable {
@@ -603,12 +692,12 @@ struct CameraGrain {
         if let targetAmplitude, rms > 0 { amplitudeScale = min(1, Float(targetAmplitude) / rms) }
         let applied = Double(appliedRMS)
         if let bandLimits, applied > 0 {
-            let share = Float(-expm1(-min(0.15, max(0, seconds))/0.25))
+            let dt = min(0.15, max(0, seconds))
+            let defaultShare = Float(-expm1(-dt / 0.25))
             for band in 0..<3 {
                 // A measured transfer can restore detail lost to the room-wide fit.
                 var ceiling = applied
                 if band == 0 && bandLimits.x.isFinite { ceiling = Double(rms) }
-                #if LS_PREVIEW_27
                 // Restore at most half the gap in stops. Leave the room fit
                 // alone when the missing variance fits in one 8-bit rounding step.
                 if band == 2 && bandLimits.z.isFinite {
@@ -616,8 +705,9 @@ struct CameraGrain {
                     let aboveRounding = sqrt(max(0, sensor * sensor - 1.0 / 12.0))
                     ceiling = max(applied, min(aboveRounding, sqrt(applied * sensor)))
                 }
-                #endif
                 let scale = Float(min(ceiling, bandLimits[band]) / applied)
+                let share = (band == 0 && bandLimits.x.isFinite && scale > bandScales[0] && shadowRestoreTau != 0.25)
+                    ? Float(-expm1(-dt / shadowRestoreTau)) : defaultShare
                 bandScales[band] = min(scale, bandScales[band] + share * (scale - bandScales[band]))
             }
         } else {

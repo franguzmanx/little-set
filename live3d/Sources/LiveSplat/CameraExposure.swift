@@ -6,10 +6,15 @@ struct CameraExposure {
     static let meterFields = ["AELimitsReached", "AEAverage", "AETarget"]
     static let awbFields = ["AWBStable", "CCT", "AWBRGain", "AWBGGain", "AWBBGain",
                             "AWBComputedRGain", "AWBComputedGGain", "AWBComputedBGain"]
+    static let liveFields = meterFields + ["AEFaceAverage", "AGC", "BrightnessValue"] + awbFields
     static let vendorFields = meterFields + ["AEFaceAverage",
                                "AGC", "BrightnessValue", "ConversionGain", "AdaptiveLuxValue"] + awbFields
     static let columns = vendorFields + ["exposureSeconds", "iso", "fNumber"]
     private(set) var values: [String: Double] = [:]
+
+    init(values: [String: Double] = [:]) {
+        self.values = values.filter { $0.value.isFinite }
+    }
 
     init(_ sample: CMSampleBuffer, diagnostics: Bool = true) {
         func attachment(_ key: CFString) -> NSDictionary? {
@@ -23,10 +28,13 @@ struct CameraExposure {
             return n
         }
         let vendor = attachment("MetadataDictionary" as CFString)
-        for key in diagnostics ? Self.vendorFields : Self.meterFields + ["AGC"] + Self.awbFields {
+        for key in diagnostics ? Self.vendorFields : Self.liveFields {
             values[key] = number(vendor?[key])
         }
         let exif = attachment(kCGImagePropertyExifDictionary) ?? vendor?[kCGImagePropertyExifDictionary] as? NSDictionary
+        if values["BrightnessValue"] == nil {
+            values["BrightnessValue"] = number(exif?[kCGImagePropertyExifBrightnessValue])
+        }
         func positive(_ v: Any?) -> Double? {
             guard let n = number(v), n > 0 else { return nil }
             return n
@@ -42,6 +50,37 @@ struct CameraExposure {
             ?? positive(vendor?["ExposureTime"])
         guard diagnostics else { return }
         values["fNumber"] = positive(exif?[kCGImagePropertyExifFNumber]) ?? positive(vendor?["FNumber"])
+    }
+
+    var aeAverage: Double? { values["AEAverage"] }
+    var aeTarget: Double? { values["AETarget"] }
+    var aeFaceAverage: Double? { values["AEFaceAverage"] }
+    var brightnessValue: Double? { values["BrightnessValue"] }
+
+    /// Ratio of metered face brightness to overall scene meter average.
+    /// Drops below 1.0 when a bright background forces auto-exposure down
+    /// relative to the caller's face.
+    var backlitFaceRatio: Double? {
+        guard let face = values["AEFaceAverage"], face.isFinite, face > 0,
+              let average = values["AEAverage"], average.isFinite, average > 0 else { return nil }
+        return face / max(average, 1.0)
+    }
+
+    /// True when the camera's AE meter is at or near target in a bright scene
+    /// (corroborated by APEX BrightnessValue >= 2.5).
+    var isBrightMeteredFrame: Bool {
+        isBrightMetered(lux: nil)
+    }
+
+    /// True when the camera's AE meter is at or near target in a genuinely bright
+    /// scene (corroborated by BrightnessValue >= 2.5 or ambient lux >= 300).
+    func isBrightMetered(lux: Double?) -> Bool {
+        guard let average = values["AEAverage"], average.isFinite, average >= 0,
+              let target = values["AETarget"], target.isFinite, target > 0,
+              average >= 0.85 * target else { return false }
+        if let bv = values["BrightnessValue"], bv.isFinite, bv >= 2.5 { return true }
+        if let lux, lux.isFinite, lux >= 300 { return true }
+        return false
     }
 
     // Replay restores only the recorded scalars on their original frame.

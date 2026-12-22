@@ -166,6 +166,12 @@ struct CameraLensFit {
         return hypot(wallDoF, max(floorPlane, measured))
     }
 
+    /// Maximum blur multiplier over `nativeOptics` allowed when `PersonSharpnessCeiling`
+    /// detects a virtual room sharper than the webcam presenter. Lets crisp 1080p rooms
+    /// settle around ~2.1-2.5 px (at 0.96-1.05 px natural DoF floor) instead of clamping
+    /// at 1.50 px, while bounding contrast outliers and keeping DSLR `wall` bokeh untouched.
+    static let maxCeilingMultiplier = 2.35
+
     /// A fitted wall plane is the complete optical measurement. Texture on a
     /// jacket must not add another defocus pass to a shallow-focus lens.
     /// Mean gradient also measures subject matter. A wide window frame can
@@ -175,11 +181,11 @@ struct CameraLensFit {
                            lowLightSigma: Double = 0) -> Double {
         let optical = max(baseline, wall ?? matched ?? lens)
         guard wall == nil, let ceiling, ceiling.isFinite, ceiling > optical else { return optical }
-        // Peak gradient falls as 1/sigma on a Gaussian edge. Apply that margin
-        // before adding the camera's resolution and low-light softness.
+        // Apply the sharpness-ceiling cap to the native optical term before adding
+        // the camera's resolution and low-light softness in quadrature.
         let cameraPlane = min(optical, hypot(cameraResolutionSigma, lowLightSigma))
         let nativeOptics = sqrt(max(0, optical * optical - cameraPlane * cameraPlane))
-        let limit = hypot(nativeOptics / PersonSharpnessCeiling.targetRatio, cameraPlane)
+        let limit = hypot(nativeOptics * Self.maxCeilingMultiplier, cameraPlane)
         return min(ceiling, limit)
     }
 

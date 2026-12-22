@@ -468,6 +468,17 @@ enum RoomBandwidth {
             }
             return Reading(sharp: edge, noise: residual, midEdgeEnergy: midEdgeEnergy, bandNoise: bandNoise)
         }
+
+        func clamped(toMeasured measured: SIMD3<Double>?) -> Reading {
+            guard let measured else { return self }
+            var clampedBands = bandNoise
+            for band in 0..<3 where measured[band] >= 0 {
+                let limit = 0.872 * measured[band]
+                clampedBands[band] = clampedBands[band] >= 0 ? min(clampedBands[band], limit) : limit
+            }
+            return Reading(sharp: sharp, noise: noise, flatPixels: flatPixels,
+                           brightnessBands: brightnessBands, midEdgeEnergy: midEdgeEnergy, bandNoise: clampedBands)
+        }
     }
 
     static func read(_ image: CIImage, coverage: [UInt8], columns: Int, rows: Int, person: Bool,
@@ -684,8 +695,8 @@ enum RoomBandwidth {
             guard mid > 80, high > 0 else { return nil }
 
             // Pass 3: Sparse exact separable blur (sigma = 1.0, radius = 3) ONLY at flat pixels.
-            let estimateShadows = !person && CameraGrain.robustShadows
-            var shadowResiduals = [Float]()
+            let robustBands = !person && CameraGrain.robustShadows
+            var bandResiduals = [[Float]](repeating: [], count: 3)
             scratch.vRowA.withUnsafeMutableBufferPointer { vABuf in
                 guard let vA = vABuf.baseAddress else { return }
                 let noiseW = noiseHalf
@@ -721,7 +732,7 @@ enum RoomBandwidth {
                             power += residual * residual
                             count += 1
                             let band = lv < 96 ? 0 : lv < 144 ? 1 : 2
-                            if estimateShadows && band == 0 { shadowResiduals.append(abs(lv - nb)) }
+                            if robustBands { bandResiduals[band].append(abs(lv - nb)) }
                             bands[band] += 1
                             bandSum[band] += residual
                             bandPower[band] += residual * residual
@@ -738,10 +749,10 @@ enum RoomBandwidth {
                 let mean = bandSum[band] / bands[band]
                 bandNoise[band] = sqrt(max(0, bandPower[band] / bands[band] - mean*mean))
             }
-            // A few dark edges can dominate mean square residual, driving
-            // smooth shadows to zero grain. Estimate sigma from median |X|.
-            if shadowResiduals.count >= 128 {
-                bandNoise.x = Double(median(shadowResiduals)) / 0.67448975
+            // A few architectural edges can dominate mean square residual, driving
+            // smooth bands to zero grain. Estimate sigma from median |X|.
+            for band in 0..<3 where bandResiduals[band].count >= 128 {
+                bandNoise[band] = Double(median(bandResiduals[band])) / 0.67448975
             }
             return Reading(sharp: high / mid, noise: sqrt(max(0, power / n - pow(sum / n, 2))),
                            flatPixels: selected, brightnessBands: person ? bands : .zero,
@@ -793,9 +804,16 @@ enum RoomBandwidth {
                 }
                 // The bare 8-bit probe includes rounding from the display
                 // conversion. The floating-point plate precedes that step.
-                let roundingPower = band == 0 && CameraGrain.accountForRounding
-                    ? (77.0*77 + 150.0*150 + 29.0*29) / (256.0*256*12) * (0.872*0.872) : 0
-                let available = max(0, target*target - max(0, baseline*baseline - roundingPower))
+                let roundingPower = (77.0*77 + 150.0*150 + 29.0*29) / (256.0*256*12) * (0.872*0.872)
+                let basePower: Double
+                if band == 0 && CameraGrain.accountForRounding {
+                    basePower = max(0, baseline*baseline - roundingPower)
+                } else if band == 2 && CameraGrain.accountForRounding {
+                    basePower = max(baseline*baseline, roundingPower)
+                } else {
+                    basePower = baseline*baseline
+                }
+                let available = max(0, target*target - basePower)
                 limits[band] = probeRMS * sqrt(min(1, available/response))
             }
             return limits
@@ -919,6 +937,7 @@ enum RoomBandwidth {
         private var sharpSamples = [Double]()
         private var recentSamples = [Reading]()
         private(set) var median: Reading?
+        var isSettled: Bool { recentSamples.count >= 12 }
         // Motion can erase a resolved edge. Require repeated evidence near the
         // sharp end of the recent window before adding optical blur to a plate.
         var sharpRange: ClosedRange<Double>? {
@@ -990,6 +1009,7 @@ enum RoomBandwidth {
         private var lastTime: Double?
         private var captureAge = 0.0
         private var grainAnchor: (sensor: Double, applied: Double)?
+        var settled: Bool { captureAge >= 3 && blur != nil && camera.isSettled }
 
         mutating func observe(_ reading: Reading) {
             camera.add(reading, acquiring: captureAge < 1.35)

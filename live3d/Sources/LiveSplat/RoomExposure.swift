@@ -11,15 +11,38 @@ struct RoomExposure {
     var seatGain: Double { exp2(autoEV) }
     var value: CGFloat { CGFloat(seatGain * exp2(appliedEV)) }
 
+    /// Negative EV offset when a genuinely bright real background forces the camera's
+    /// auto-exposure to stop down relative to the caller's face. Returns strictly 0
+    /// in normal or dim lighting so skin tone in non-backlit rooms never darkens the set.
+    static func backlitDeficitEV(cameraExposure: CameraExposure? = nil,
+                                 lux: Double? = nil,
+                                 faceLuminance: Double? = nil,
+                                 brightBackground: Bool = false) -> Double {
+        if let exposure = cameraExposure, let faceRatio = exposure.backlitFaceRatio {
+            guard exposure.isBrightMetered(lux: lux), faceRatio < 0.65 else { return 0 }
+            return max(-0.85, min(0, 0.95 * log2(max(faceRatio, 1e-4) / 0.65)))
+        }
+        guard brightBackground,
+              let lux, lux.isFinite, lux >= 500,
+              let face = faceLuminance, face.isFinite, face > 0, face < 0.18 else { return 0 }
+        return max(-0.70, min(0, 1.15 * log2(face / 0.18)))
+    }
+
     // The stand-in defines an interval of exposures, not a unique skin tone.
     // Prefer the recipe. If its surveyed daylight wall falls below the cheek,
     // use the available interval to raise it while protecting reflective highlights.
+    // When corroborated backlighting stops the camera down, allow a negative target
+    // within the reflectance interval without letting positive preferredEV cancel it.
     private(set) var faceEV = 0.0
     mutating func meter(face: Double?, seat: Double, peak: Double?, highlight: Double?,
-                        preferredEV: Double = 0) {
+                        preferredEV: Double = 0, backlitEV: Double? = nil) {
+        let backlit = backlitEV.flatMap { $0.isFinite ? min(0, $0) : nil } ?? 0
         if let face, face.isFinite, face > 0, seat.isFinite, seat >= Double(Float16.leastNormalMagnitude) {
             let reflectance = face * Self.standInReflectance / seat
-            faceEV = min(log2(reflectance / 0.12), max(log2(reflectance / 0.55), preferredEV))
+            let preferred = backlit < 0 ? min(preferredEV, backlit) : preferredEV
+            faceEV = min(log2(reflectance / 0.12), max(log2(reflectance / 0.55), preferred))
+        } else if backlit < 0 {
+            faceEV = min(faceEV, backlit)
         }
         targetEV = faceEV
         if let peak, peak.isFinite, peak > 0, let highlight, highlight.isFinite, highlight > 0 {
@@ -89,7 +112,8 @@ struct RoomExposure {
         if enteringRoom {
             autoEV = goal
         } else {
-            autoEV += (goal - autoEV) * -expm1(-max(0, seconds) / (heldEV == nil ? 2.5 : 1.5))
+            let tau: Double = heldEV == nil ? (goal < autoEV - 0.15 ? 0.75 : 2.5) : 1.5
+            autoEV += (goal - autoEV) * -expm1(-max(0, seconds) / tau)
             if abs(goal - autoEV) < 0.002 { autoEV = goal }
         }
         heldTarget = heldEV

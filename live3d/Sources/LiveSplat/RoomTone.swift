@@ -406,6 +406,7 @@ struct RoomTone {
         var daylight = SIMD4<Float>.zero
         var photoLight = SIMD4<Float>.zero
         var fill = SIMD4<Float>.zero
+        var harshness: Float = 0
         static let neutral = Fit()
     }
 
@@ -435,6 +436,13 @@ struct RoomTone {
         self = Self()
         cameraWhite = previous.cameraWhite
         interiorCamera = previous.interiorCamera
+        target.harshness = previous.target.harshness
+        value.harshness = previous.value.harshness
+    }
+
+    mutating func observeHarshness(_ level: Float) {
+        guard level.isFinite else { return }
+        target.harshness = min(1, max(0, level))
     }
 
     mutating func observeBlack(presenter: DarkMaterial?, material: DarkMaterial?) {
@@ -552,6 +560,9 @@ struct RoomTone {
             value.daylight += (goal - value.daylight) * blend
             if simd_abs(value.daylight - goal).max() < 0.0005 { value.daylight = goal }
         }
+        let harshBlend = Float(-expm1(-max(0, elapsed) / 0.55))
+        value.harshness += (target.harshness - value.harshness) * harshBlend
+        if abs(target.harshness - value.harshness) < 0.002 { value.harshness = target.harshness }
         guard validFrame else { return }
         let blend = Float(-expm1(-max(0, elapsed) / 4))
         value.source += (target.source - value.source) * blend
@@ -570,7 +581,7 @@ struct RoomTone {
     float roomDecode(float x) {
         return x <= 0.04045 ? x/12.92 : pow((x+0.055)/1.055, 2.4);
     }
-    vec3 roomToneRGB(vec3 rgb, vec3 s, vec3 d, vec2 join, float shoulder, vec4 look, vec4 fill, vec4 photo) {
+    vec3 roomToneRGB(vec3 rgb, vec3 s, vec3 d, vec2 join, float shoulder, vec4 look, vec4 fill, vec4 photo, float harshness) {
         // Leave the measured garment toe and diffuse white to the dedicated
         // fits when available. Taper the colour correction at either end.
         if (fill.w > 0.0) {
@@ -638,18 +649,35 @@ struct RoomTone {
         }
         float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
         float h = max(0.0, y - 0.5);
-        return rgb * (1.0 - (shoulder*h*h) / max(y * (1.0 + shoulder*h), 0.000001));
+        rgb = rgb * (1.0 - (shoulder*h*h) / max(y * (1.0 + shoulder*h), 0.000001));
+        if (harshness > 0.001) {
+            vec3 e = vec3(roomEncode(max(rgb.r, 0.0)), roomEncode(max(rgb.g, 0.0)), roomEncode(max(rgb.b, 0.0)));
+            float luma = clamp(dot(e, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            float pivot = 0.78;
+            float mappedY;
+            if (luma < pivot) {
+                float t = clamp(luma / pivot, 0.0, 1.0);
+                mappedY = pivot * pow(t, 1.0 + 0.70 * harshness);
+            } else {
+                float t = clamp((luma - pivot) / (1.0 - pivot), 0.0, 1.0);
+                mappedY = pivot + (1.0 - pivot) * (1.0 - pow(1.0 - t, 1.0 + 1.40 * harshness));
+            }
+            float scale = luma > 0.0001 ? mappedY / luma : 1.0;
+            e = clamp(e * scale, vec3(0.0), vec3(1.0));
+            rgb = vec3(roomDecode(e.r), roomDecode(e.g), roomDecode(e.b));
+        }
+        return rgb;
     }
 
     """
     private static let kernel = CIColorKernel(source: shader + """
-    kernel vec4 roomTone(__sample s, vec3 source, vec3 dest, vec2 join, float shoulder, vec4 look, vec4 fill, vec4 photo) {
-        return vec4(roomToneRGB(s.rgb / max(s.a, 0.0005), source, dest, join, shoulder, look, fill, photo) * s.a, s.a);
+    kernel vec4 roomTone(__sample s, vec3 source, vec3 dest, vec2 join, float shoulder, vec4 look, vec4 fill, vec4 photo, float harshness) {
+        return vec4(roomToneRGB(s.rgb / max(s.a, 0.0005), source, dest, join, shoulder, look, fill, photo, harshness) * s.a, s.a);
     }
     """)
 
     func apply(_ image: CIImage) -> CIImage {
-        guard value.source != .zero || value.shoulder != 0 || value.daylight != .zero || value.fill != .zero || value.photoLight != .zero, let kernel = Self.kernel else { return image }
+        guard value.source != .zero || value.shoulder != 0 || value.daylight != .zero || value.fill != .zero || value.photoLight != .zero || value.harshness > 0.001, let kernel = Self.kernel else { return image }
         func vector(_ v: SIMD3<Float>) -> CIVector {
             CIVector(x: CGFloat(v.x), y: CGFloat(v.y), z: CGFloat(v.z))
         }
@@ -659,7 +687,7 @@ struct RoomTone {
         return kernel.apply(extent: image.extent, arguments: [image, vector(value.source),
                                                                vector(value.destination),
                                                                CIVector(x: CGFloat(value.join.x), y: CGFloat(value.join.y)), value.shoulder,
-                                                               vector(value.daylight), vector(value.fill), vector(value.photoLight)]) ?? image
+                                                               vector(value.daylight), vector(value.fill), vector(value.photoLight), value.harshness]) ?? image
     }
 }
 

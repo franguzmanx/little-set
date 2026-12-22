@@ -585,6 +585,7 @@ final class Stage {
     private var nextWhiteTime = -Double.infinity
     private var retryBackgroundFit = -Double.infinity
     private var nextPresenterTime = -Double.infinity
+    private var presenterMisses = 0
     private var presenterBlack: DarkMaterial?
     private var roomMaterial: DarkMaterial?
     private struct RoomMaterialKey: Equatable {
@@ -741,6 +742,8 @@ final class Stage {
                 "desaturation": Double(fit.z), "tint": Double(fit.w)]
     }
     private var nextOutputMeasure = -Double.infinity
+    private var lastBandwidthGain: Double?
+    private var lastBandwidthBlur: Double?
     private var recentPeople: CIImage?
     private var meterGeneration = 0
     private var meterBusy = false
@@ -770,6 +773,8 @@ final class Stage {
         plateMeterBusy = false
         plateVersion += 1
         plateCleanup = 0
+        lastBandwidthGain = nil
+        lastBandwidthBlur = nil
     }
 
     /// Characterize a plate independently of the displayed correction. The two
@@ -864,11 +869,21 @@ final class Stage {
         return (cells, width, height)
     }
 
-    func measureBandwidth(camera: CIImage, people: CIImage, time: Double, renderQueue: DispatchQueue) {
+    func measureBandwidth(camera: CIImage, people: CIImage, time: Double, renderQueue: DispatchQueue, calibrating: Bool = true) {
         recentPeople = people
+        let currentGain = Double(cameraGain), currentBlur = effectiveLensSoftness
+        let outputChanged = lastBandwidthGain.map { abs(log2(max(currentGain, 1e-4) / max($0, 1e-4))) > 0.10 } ?? false
+            || lastBandwidthBlur.map { abs(currentBlur - $0) > 0.05 } ?? false
+        if outputChanged || replayProbe != nil {
+            nextOutputMeasure = min(nextOutputMeasure, time)
+        }
         guard finish, !meterBusy, grainCalibration.rms > 0, time >= nextOutputMeasure,
               let sharp = lastSharp, admitsBandwidth || (plateReference == nil && !plateMeterBusy) else { return }
-        nextOutputMeasure = time + (toneOpening.validFrame ? 0.12 : 0.18)
+        let steadyBandwidth = !calibrating && plateReference != nil && confirmedRoomReference
+            && bandwidth.settled && !outputChanged && replayProbe == nil
+        nextOutputMeasure = time + (toneOpening.validFrame ? (steadyBandwidth ? 0.50 : 0.12) : 0.18)
+        lastBandwidthGain = currentGain
+        lastBandwidthBlur = currentBlur
         let t = personTransform
         let input = camera.clampedToExtent().transformed(by: CaptureLens.frameTransform(from: camera.extent.size)
             .concatenating(t)).cropped(to: ext)
@@ -941,10 +956,12 @@ final class Stage {
         openingRim = orientation.confirmedRim
         sx.keepCameraLight(from: previous.sx, reflected: mirror != previous.mirror)
         roomExposure.restoreEV(previous.roomExposure.requestedEV, applied: previous.roomExposure.appliedEV)
+        lastCameraExposure = previous.lastCameraExposure
         tone.startRoom(from: previous.tone)
         presenterBlack = previous.presenterBlack
         garment = previous.garment
         nextPresenterTime = previous.nextPresenterTime
+        presenterMisses = previous.presenterMisses
         enteringRoom = previous.lastCaptureTime != nil
         toneLog = previous.toneLog
         sensorFit = previous.sensorFit
@@ -1030,6 +1047,8 @@ final class Stage {
         meterGeneration += 1
         meterBusy = false
         nextOutputMeasure = -.infinity
+        lastBandwidthGain = nil
+        lastBandwidthBlur = nil
         bandwidth.interrupt()
         lastFitBaseline = nil
         lens.discardSamples()
@@ -1075,6 +1094,7 @@ final class Stage {
         nextWhiteTime = -.infinity
         retryBackgroundFit = -.infinity
         nextPresenterTime = -.infinity
+        presenterMisses = 0
         nextSurfaceTime = -.infinity
         nextMetadataTime = -.infinity
         nextLightTime = -.infinity
@@ -1102,6 +1122,7 @@ final class Stage {
         heldGradedKey = nil
         realTint = [1,1,1]
         roomExposure.reset(trimEV: roomExposure.requestedEV, applied: roomExposure.appliedEV)
+        lastCameraExposure = nil
         faceLum = nil
         garment = DarkMaterial.Opening()
         nextWhiteTime = -.infinity
@@ -1122,6 +1143,7 @@ final class Stage {
         tone = RoomTone()
         presenterBlack = nil
         nextPresenterTime = -.infinity
+        presenterMisses = 0
         enteringRoom = false
         nextToneTime = -.infinity
     }
@@ -1137,9 +1159,25 @@ final class Stage {
         let wasSamplingCheeks = toneOpening.admitsCheeks
         let acceptedOptics = admitsBandwidth
         toneOpening.observe(sample, metadata: metadata, at: time)
-        if admitsBandwidth, let noise = sample?.backgroundNoise {
-            grainCalibration.observeBackground(noise)
-            if CameraGrain.traceTexture { print("meter24", calls, noise) }
+        let exposureRamp = toneOpening.reason == "exposure"
+        let hardwareBacklit: Float = {
+            guard let exp = lastCameraExposure, let ratio = exp.backlitFaceRatio,
+                  exp.isBrightMetered(lux: sx.lux), ratio < 0.65 else { return 0 }
+            return Float(StateRule.ramp(0.65 - ratio, 0.0, 0.25))
+        }()
+        let sampleHarsh = sample?.subjectHarshness ?? 0
+        let harshTarget = min(1.0, max(hardwareBacklit, sampleHarsh))
+        tone.observeHarshness(harshTarget)
+        sx.observeBilateral(Double(sample?.subjectBilateral ?? 0), seconds: captureInterval)
+        if admitsBandwidth || exposureRamp {
+            if let noise = sample?.backgroundNoise {
+                grainCalibration.observeBackground(noise)
+                if CameraGrain.traceTexture { print("meter24", calls, noise) }
+            }
+            if let shadow = sample?.backgroundShadowNoise {
+                grainCalibration.observeBackgroundShadow(shadow, exposureRamp: exposureRamp)
+                if CameraGrain.traceTexture { print("meter24-shadow", calls, shadow, exposureRamp) }
+            }
         }
         if realism.softness, toneOpening.hasHardwareCCT {
             let adjusting = toneOpening.reason == "AWB" || toneOpening.reason == "AE" || toneOpening.reason == "exposure"
@@ -1201,6 +1239,7 @@ final class Stage {
     var captureResponse = CaptureResponse()
     var captureLuma = CaptureLuma()
     var roomExposure=RoomExposure()
+    var lastCameraExposure: CameraExposure?
     private let limitsGeneratedWindowLift: Bool
     var lastCaptureTime: Double?
     var captureInterval=0.0
@@ -2188,8 +2227,9 @@ final class Stage {
         let placement = cameraToMatte.concatenating(t)
         let fittedCamera = source.clampedToExtent().transformed(by: placement).cropped(to: ext)
         let still = tiltNow == tiltWas && rollNow == rollWas && zip(w, target).allSatisfy { $0 == $1 } && (live == nil || roomTiltNow == roomWas) && sx.still
+        let harshBloom = Double((tone.value.harshness * 10).rounded() / 10)
         func makeRoomKey(_ softness: Double) -> String {
-            still ? (w.map { String(format: "%.3f", $0) } + [String(format: "%.2f %.1f %.2f", tiltNow, viewHalf, rollNow), mirror ? "m" : "n", dayKey + sx.key + String(format: "%.3f", exteriorDaylight), String(format: "%.2f %.2f %.2f %.2f", softness, lens.detail, outputDetail, plateCleanup)]
+            still ? (w.map { String(format: "%.3f", $0) } + [String(format: "%.2f %.1f %.2f", tiltNow, viewHalf, rollNow), mirror ? "m" : "n", dayKey + sx.key + String(format: "%.3f", exteriorDaylight), String(format: "%.2f %.2f %.2f %.2f %.1f", softness, lens.detail, outputDetail, plateCleanup, harshBloom)]
                        + ["zoom \(crop.a) \(crop.tx) \(crop.ty)", "front \(frontLight.applied)", "lamp \(tone.lampGain)"]
                        + (live == nil ? [] : [String(format: "splat %.2f", roomTiltNow)])).joined(separator: ",") : ""
         }
@@ -2246,6 +2286,11 @@ final class Stage {
             if camBloom { OV = overKernel?.apply(extent: ext, arguments: [B, CamLook.clip, CamLook.bloomCeiling])?.clampedToExtent().applyingGaussianBlur(sigma: 4).transformed(by: s8).cropped(to: small) }
             if realism.veil {
                 B = RoomRealism.air(B, depth: projectedDepth())
+            }
+            if harshBloom >= 0.15, let over = overKernel, let add = addKernel,
+               let bright = over.apply(extent: setExt, arguments: [B, 0.55, 1.4]) {
+                let halo = bright.clampedToExtent().applyingGaussianBlur(sigma: 22).cropped(to: setExt)
+                B = add.apply(extent: setExt, arguments: [B, halo, 0.28 * harshBloom]) ?? B
             }
             liveFrames += 1
             if still, keep, let hb = hold(B, setExt) { let hg = relight > 0 && !camBloom ? (hold(glow, setExt) ?? glow) : hb; heldOver = OV.flatMap { hold($0, small) } ?? OV; OV = heldOver; heldB = hb; heldGlow = hg; heldPlant = P.flatMap { hold($0, setExt) }; heldSunFree = SF.flatMap { hold($0, setExt) }; heldShade = SH.flatMap { hold($0, setExt) }; heldKey = key; B = hb; glow = hg; P = heldPlant ?? P; SF = heldSunFree ?? SF; SH = heldShade ?? SH }
@@ -2340,6 +2385,7 @@ final class Stage {
             garment = DarkMaterial.Opening()
             presenterBlack = nil
             nextPresenterTime = -.infinity
+            presenterMisses = 0
             nextToneTime = -.infinity
         }
         if toneOpening.validFrame, tone.cameraWhite == nil, time >= nextWhiteTime, tonePlate != nil {
@@ -2353,12 +2399,22 @@ final class Stage {
             garment = DarkMaterial.Opening()
             presenterBlack = nil
             nextPresenterTime = -.infinity
+            presenterMisses = 0
         } else if toneOpening.validFrame, time >= nextPresenterTime, tonePlate != nil {
             let measured = DarkMaterial.presenter(frame: frame.cropped(to: ext), mask: people, face: lensFace)
             garment.observe(measured)
             if tone.blackOffset > 0 || (garment.accepted == nil) != (presenterBlack == nil) { nextToneTime = -.infinity }
             presenterBlack = garment.accepted
-            nextPresenterTime = time + (presenterBlack == nil ? 0.25 : 5)
+            if presenterBlack != nil {
+                presenterMisses = 0
+                nextPresenterTime = time + 5
+            } else if measured != nil {
+                presenterMisses = 0
+                nextPresenterTime = time + 0.25
+            } else {
+                presenterMisses = min(presenterMisses + 1, 16)
+                nextPresenterTime = time + (presenterMisses >= 8 ? 2.5 : 0.25)
+            }
         }
         let firstRoomFrame = enteringRoom
         var heldEV: Double? = sx.driven ? seatHold.cached(in: directory) : nil
@@ -2533,8 +2589,9 @@ final class Stage {
             let protectToe = !roomView.usesCameraCurve || tone.value.source != .zero
             let limits: SIMD3<Double>?
             if let reference = plateReference, let camera = bandwidth.camera.median {
+                let effectiveCamera = camera.clamped(toMeasured: grainCalibration.measuredSensorBands)
                 limits = reference.grainLimits(at: effectiveLensSoftness, detail: outputDetail,
-                                               cleanup: plateCleanup, camera: camera)
+                                               cleanup: plateCleanup, camera: effectiveCamera)
             } else {
                 limits = nil
             }
@@ -2547,7 +2604,7 @@ final class Stage {
                                      targetAmplitude: bandwidth.amplitude,
                                      provisionalBackground: toneOpening.admitsBackgroundGrain
                                          || toneOpening.reason == "exposure" || toneOpening.reason == "AWB",
-                                     bandLimits: limits)
+                                     bandLimits: limits, shadowRestoreTau: 0.08)
             if !fgEmpty {
                 F = grainCalibration.applyOnly(to: F, vignette: 0, protectToe: protectToe, foreground: true)
             }
@@ -3248,8 +3305,12 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         get { pendingLock.lock(); defer { pendingLock.unlock() }; return calibratingValue }
         set { pendingLock.lock(); calibratingValue = newValue; pendingLock.unlock() }
     }
-    // Capture queue owns the count of frames accepted for presentation.
-    private var acceptedOrdinal: Int?
+    // Synchronized via pendingLock so capture stop/reset and buildFrame stay phase-locked.
+    private var acceptedOrdinalValue: Int?
+    private var acceptedOrdinal: Int? {
+        get { pendingLock.withLock { acceptedOrdinalValue } }
+        set { pendingLock.withLock { acceptedOrdinalValue = newValue } }
+    }
     private let faceQueue = DispatchQueue(label: "same frame face detection")
     let lid = LidSensor()
     let vcam = VirtualCam()
@@ -4079,9 +4140,12 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let tIn = CACurrentMediaTime()
         let framing = CameraFraming.read(original)?.0 ?? .neutral
         let conditions = frameMeter?.conditions.sample(raw: original, input: pb, at: tIn)
-        let first = acceptedOrdinal == nil
-        let ordinal = (acceptedOrdinal ?? frameCount) + 1
-        let needsReading = renderRoom && captureStage != nil && (first || ordinal % (calibrating ? 4 : 15) == 0)
+        let (first, ordinal, isCalibrating): (Bool, Int, Bool) = pendingLock.withLock {
+            let first = acceptedOrdinalValue == nil
+            let ordinal = (acceptedOrdinalValue ?? frameCount) + 1
+            return (first, ordinal, calibratingValue)
+        }
+        let needsReading = renderRoom && captureStage != nil && (first || ordinal % (isCalibrating ? 4 : 15) == 0)
         // Read the original sample before any geometry conversion drops vendor or EXIF attachments.
         let exposure = CameraExposure(original, diagnostics: conditions != nil)
         let photometry = CapturePhotometry(original)
@@ -4122,6 +4186,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         let label = fineSeg.qualityLevel == .balanced ? "Apple balanced" : "Apple accurate"
         let tSeg = CACurrentMediaTime()
+        if let generation, !cameraInbox.isCurrent(generation) { return }
         acceptedOrdinal = ordinal
         queued = true
         queue.async {
@@ -4186,6 +4251,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         return false
     }
     private func pauseFrameHistory() {
+        acceptedOrdinal = nil
         resetNotice()
         if frameMeter != nil { foregroundRescue.logTelemetrySummary() }
         frameMeter?.pause()
@@ -4204,6 +4270,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// A replay of a joined clip stops the camera where the recording did.
     func replayCameraStop() { logLine("capture demand: stopping (replay)"); pauseFrameHistory() }
     private func discardFrameHistory() {
+        acceptedOrdinal = nil
         resetNotice()
         if virtualReaders != true {
             roomOrientation = RoomOrientation()
@@ -4298,13 +4365,14 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if lightAtPause != nil, useSensors { sensors.readLight() }
         if roomChangedDuringPause(at: pts) { discardFrameHistory() }
         if let st = stage {
+            st.lastCameraExposure = exposure
             let measureColor = frameCount.isMultiple(of: 15) && st.photoInteriorShare > 0
             st.observeToneOpening(.init(camera: pb, people: maskPB, measureColor: measureColor),
                                   metadata: exposure.values, at: pts)
             if !st.toneOpening.admitsCheeks { roomOrientation.pause(at: pts) }
         }
         let cameraPeople = mask
-        let calibrationDue = frameCount % (calibrating ? 4 : 15) == 0 || stage?.calls == 0
+        let calibrationDue = faceReading != nil || stage?.calls == 0
         stage?.replayProbe?("apple",cameraPeople)
         let matteStart = frameMeter.map { _ in CACurrentMediaTime() }
         // Rescue over-ear headphones and held objects (phones, mugs, newspapers, books, bottles)
@@ -4547,7 +4615,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 }
             }
             st.measureBandwidth(camera: nativeCamera.map { CIImage(cvPixelBuffer: $0) } ?? frame,
-                                people: cameraPeople, time: pts, renderQueue: queue)
+                                people: cameraPeople, time: pts, renderQueue: queue, calibrating: calibrating)
             st.submitEdgeHistory(meter:frameMeter)
             if st.tapOn { onTaps?(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), st.taps) }
             let t = CACurrentMediaTime()

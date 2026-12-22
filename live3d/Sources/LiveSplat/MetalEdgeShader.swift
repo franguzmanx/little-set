@@ -225,7 +225,13 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
                 smoothstep(0.80, 0.96, rgbAt(alpha, pos + 7.0 * n).r) *
                 (1.0 - smoothstep(0.02, 0.12, rgbAt(alpha, pos - 7.0 * n).r));
             if (reliable > 0.80) {
-                float4 subject = float4(clamp(p.rgb - (1.0 - cover) * realBackground, float3(0), float3(cover)), cover);
+                float3 fastOwn = (f1 + f2 + f3) / 3.0;
+                float3 fastPremul = clamp(p.rgb - (1.0 - cover) * realBackground, float3(0), float3(cover));
+                float fastBacklit = smoothstep(0.02, 0.12, dot(realBackground - fastOwn, wFast))
+                    * smoothstep(0.08, 0.25, inner.a)
+                    * smoothstep(-0.02, 0.02, dot(p.rgb - fastOwn, wFast));
+                fastPremul = mix(fastPremul, max(fastPremul, min(min(p.rgb, fastOwn), float3(1.0)) * cover), fastBacklit);
+                float4 subject = float4(fastPremul, cover);
                 return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, float2(photo.tex.get_width(), photo.tex.get_height()), min(inner.a, outer.a), traced.r);
             }
         }
@@ -252,7 +258,13 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
                    smoothstep(0.45, 0.87, native.r);
     float backlitWarmRim = smoothstep(0.92, 0.99, a) * smoothstep(0.65, 0.90, coreAlpha)
                          * smoothstep(0.45, 0.80, dot(old, w)) * chroma;
-    float protectOpaque = max(solidInterior, backlitWarmRim);
+    float backlitWarmEdge = smoothstep(0.30, 0.78, a)
+                          * smoothstep(0.08, 0.25, inner.a)
+                          * smoothstep(0.35, 0.65, dot(old, w))
+                          * smoothstep(-0.02, 0.03, dot(p.rgb - own, w))
+                          * smoothstep(0.30, 0.70, chroma)
+                          * (1.0 - strand);
+    float protectOpaque = max(solidInterior, max(backlitWarmRim, backlitWarmEdge));
     float3 normal = mix(room.rgb, p.rgb, a);
     float inferred = max(max(strand * native.r, protectOpaque * a), mix(a, fit, confidence));
     // A camera pixel can only mix the old wall with an RGB colour in [0,1].
@@ -310,6 +322,11 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
         * (1.0 - smoothstep(0.86, 0.96, a));
     inferred = mix(inferred, max(wideCov * (1.0 - colShadEdge), protectOpaque * a), wideOverest);
     float3 premul = clamp(p.rgb - old * (1.0 - inferred), float3(0.0), float3(inferred));
+    float backlitFloor = smoothstep(0.02, 0.12, dot(old - own, w))
+        * smoothstep(0.08, 0.25, inner.a)
+        * smoothstep(-0.02, 0.02, dot(p.rgb - own, w))
+        * (1.0 - strand);
+    premul = mix(premul, max(premul, min(min(p.rgb, own), float3(1.0)) * inferred), backlitFloor);
     float3 replaced = room.rgb * (1.0 - inferred) + premul;
     // The native mask can label a strip of the old wall as fully opaque.
     // Both neighbours are still present there. Protect interiors by spatial
@@ -380,12 +397,27 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
         float hSoftMin = min(a, max(clamp(effLower * (1.0 + hChromaBoost), 0.0, 1.0),
                                     hSolidChroma * a * (1.0 - hEffShad)));
         float hCov = min(a, max(hSoftMin, mix(hSoftMin, hFit, hConf * (1.0 - hEffShad))));
+        float hBacklitFloor = smoothstep(0.02, 0.12, dot(b - own, w))
+            * smoothstep(0.08, 0.25, inner.a)
+            * smoothstep(-0.02, 0.02, dot(p.rgb - own, w))
+            * (1.0 - strand);
         float3 hPremul = clamp(p.rgb - b * (1.0 - hCov), float3(0.0), float3(hCov));
+        hPremul = mix(hPremul, max(hPremul, min(min(p.rgb, own), float3(1.0)) * hCov), hBacklitFloor);
         float3 hTarget = room.rgb * (1.0 - hCov) + hPremul;
-        float3 occTarget = p.rgb + (room.rgb - b) * min(1.0 - lower, 1.0 - a);
+        float occCov = max(lower, a);
+        float3 occFg = p.rgb - b * (1.0 - occCov);
+        occFg = mix(occFg, max(occFg, min(min(p.rgb, own), float3(1.0)) * occCov), hBacklitFloor);
+        float3 occTarget = room.rgb * (1.0 - occCov) + occFg;
         float empty = max((1.0 - smoothstep(6.0, 14.0, delta_max)) * (1.0 - solidInterior) * (1.0 - smoothstep(0.92, 0.97, a)),
                           hEffShad);
-        float overest = smoothstep(0.08, 0.20, a - hCov) * (1.0 - solidInterior);
+        float bLum = dot(b, w);
+        float bSat = (max(b.r, max(b.g, b.b)) - min(b.r, min(b.g, b.b))) / max(bLum, 0.08);
+        float backlitWarmContour = smoothstep(0.45, 0.60, bLum)
+            * (1.0 - smoothstep(0.18, 0.35, bSat))
+            * smoothstep(0.015, 0.040, dpH2)
+            * smoothstep(0.35, 0.55, a)
+            * (1.0 - hConf * smoothstep(0.10, 0.25, a - hFit) * (1.0 - smoothstep(0.01, 0.06, dot(p.rgb - own, w))));
+        float overest = smoothstep(0.08, 0.20, a - hCov) * (1.0 - solidInterior) * (1.0 - backlitWarmContour);
         float occupied = smoothstep(32.0, 64.0, delta_max) * smoothstep(0.18, 0.50, a) * smoothstep(0.02, 0.12, inner.a);
         float hUnmix = max(overest, wideZone * smoothstep(6.0, 16.0, delta_max) * (1.0 - max(hSolidChroma, ownMatch)) * (1.0 - solidInterior) * (1.0 - smoothstep(0.86, 0.96, a))) * (1.0 - smoothstep(0.02, 0.10, hCov - opacity));
         float mixed = hWeight * smoothstep(0.0, 0.055, a) * (1.0 - smoothstep(0.94, 0.995, a));
@@ -498,7 +530,7 @@ kernel void gradeRoom(Tex base [[texture(0)]], texture3d<float> viewCube [[textu
         float3 rgb = select(e / 12.92f, pow((e + 0.055f) / 1.055f, float3(2.4f)), e >= 0.04045f);
         x = preserveShadows(incident, rgb);
     }
-    x = roomToneRGB(x, u[4].xyz, u[5].xyz, float2(u[1].y, u[2].w), u[3].w, u[7], u[8], u[9]) * b.a;
+    x = roomToneRGB(x, u[4].xyz, u[5].xyz, float2(u[1].y, u[2].w), u[3].w, u[7], u[8], u[9], u[11].y) * b.a;
     float3 o = max(x * (1.0f - u[2].y * dot(d, d)), 0.0f);
     dst.write(float4(o, b.a), p);
 }
@@ -1470,6 +1502,30 @@ inline float3 placePixelRGB(Tex room, Tex subject, Tex photo, float4 face,
     if (tf & 4u) {
         float4 fg = sampleHairEdge(subject, photo, c, face, abs(placement.x));
         rgb = fg.a >= 1.0f ? fg.rgb : (fg.rgb + (1.0f - fg.a) * roomPixel(room, prior, grain, q, params).rgb);
+        // Strictly bright-gated optical light-wrap on solid silhouette edges (zero whenever surrounding room <= 0.72).
+        float wrapMask = smoothstep(0.40f, 0.90f, fg.a);
+        if (wrapMask > 0.0f) {
+            const float2 wrapDirs[8] = {
+                float2( 3.0f,  0.0f), float2(-3.0f,  0.0f), float2( 0.0f,  3.0f), float2( 0.0f, -3.0f),
+                float2( 4.0f,  4.0f), float2(-4.0f,  4.0f), float2( 4.0f, -4.0f), float2(-4.0f, -4.0f)
+            };
+            const float wrapWeights[8] = {
+                0.15f, 0.15f, 0.15f, 0.15f,
+                0.10f, 0.10f, 0.10f, 0.10f
+            };
+            float2 invPlacement = float2(1.0f) / placement.xy;
+            float3 wrapSum = float3(0.0f);
+            for (int k = 0; k < 8; k++) {
+                float3 rSample = room.sample(border, q + wrapDirs[k]).rgb;
+                float3 bright = max(rSample - float3(0.72f), float3(0.0f));
+                if (high(bright) > 0.0f) {
+                    float2 subjOff = clamp(wrapDirs[k] * invPlacement, float2(-14.0f), float2(14.0f));
+                    float openBg = clamp(1.0f - subject.sample(border, c + subjOff).a, 0.0f, 1.0f);
+                    wrapSum += bright * (openBg * wrapWeights[k]);
+                }
+            }
+            rgb += min(wrapSum * (0.26f * wrapMask), float3(0.08f));
+        }
     } else if (tf & 2u) {
         rgb = photo.sample(border, c).rgb;
     } else {

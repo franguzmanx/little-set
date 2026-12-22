@@ -342,9 +342,9 @@ final class PresenterBlurConfirmationTests: XCTestCase {
 
     func testWindowContrastCannotOverrideMeasuredBandwidthOrWallDefocus() {
         let modest = CameraLensFit.outputBlur(baseline: 0.70, lens: 0.70, matched: 0.82, wall: nil, ceiling: 3.40)
-        XCTAssertEqual(modest, 0.82 / PersonSharpnessCeiling.targetRatio, accuracy: 1e-9)
+        XCTAssertEqual(modest, 0.82 * CameraLensFit.maxCeilingMultiplier, accuracy: 1e-9)
         let river = CameraLensFit.outputBlur(baseline: 0.73, lens: 0.8, matched: 1.25, wall: nil, ceiling: 8.5)
-        XCTAssertEqual(river, 1.25 / PersonSharpnessCeiling.targetRatio, accuracy: 1e-9)
+        XCTAssertEqual(river, 1.25 * CameraLensFit.maxCeilingMultiplier, accuracy: 1e-9)
         let wall = CameraLensFit.outputBlur(baseline: 0.73, lens: 0.8, matched: 1.25, wall: 3.2, ceiling: 8.5)
         XCTAssertEqual(wall, 3.2)
     }
@@ -364,7 +364,7 @@ final class PresenterBlurConfirmationTests: XCTestCase {
         XCTAssertEqual(CameraLensFit.outputBlur(baseline: sampled, lens: sampled,
                                                 matched: nil, wall: nil, ceiling: 8,
                                                 cameraResolutionSigma: 0),
-                       sampled / PersonSharpnessCeiling.targetRatio, accuracy: 1e-9)
+                       sampled * CameraLensFit.maxCeilingMultiplier, accuracy: 1e-9)
     }
 
     func testPersonSharpnessCeilingMeasuresFaceHeadOnlyIgnoringTexturedClothes() throws {

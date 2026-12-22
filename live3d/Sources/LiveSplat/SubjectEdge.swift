@@ -1,4 +1,6 @@
 import CoreImage
+import Foundation
+import Metal
 
 // The soft edge in the camera already contains some of the original room.
 // Estimate both local colours and replace only the background contribution.
@@ -189,7 +191,8 @@ final class SubjectEdge {
         own = max(own, vec3(0.0));
         float wall = dot(old, w), subject = dot(own, w);
         float peak = smoothstep(0.0, 0.025, sqrt(max(0.0, dot(camera, w))) - sqrt(wall));
-        float backlit = smoothstep(0.02, 0.08, sqrt(wall) - sqrt(subject));
+        float backlit = smoothstep(0.02, 0.08, sqrt(wall) - sqrt(subject))
+                      * smoothstep(0.28, 0.48, wall);
         // Retain as much of the old light as the new surrounding colour can
         // supply in every channel. Ignore channels without a resolved contrast.
         vec3 loss = clamp((old - max(room, own)) / max(old - own, vec3(0.001)), 0.0, 1.0);
@@ -229,63 +232,104 @@ final class SubjectEdge {
         vec4 photographicRim(vec4 subject, vec3 room, vec3 camera, \(samplerType) photo,
                              \(samplerType) alpha, vec2 pos, vec2 size, float support, float traced) {
             if (subject.a <= 0.0 || support < 0.006 || traced >= 0.15) { return subject; }
+            float pxScale = clamp(size.x / 1280.0, 1.0, 1.5);
             // Outside the sensor there is no evidence of wall or foreground.
             vec2 margin = min(pos, size - pos) - vec2(0.5);
-            if (min(margin.x, margin.y) < 5.0) { return subject; }
-            vec2 dx = vec2(5.0, 0.0), dy = vec2(0.0, 5.0);
+            if (min(margin.x, margin.y) < 5.0 * pxScale) { return subject; }
+            vec2 dx = vec2(5.0 * pxScale, 0.0), dy = vec2(0.0, 5.0 * pxScale);
             vec2 grad = vec2(rgbAt(alpha, pos + dx).r - rgbAt(alpha, pos - dx).r,
                              rgbAt(alpha, pos + dy).r - rgbAt(alpha, pos - dy).r);
             float strength = length(grad);
             if (strength < 0.08) { return subject; }
             vec2 n = grad / strength;
-            vec2 marginLeft = margin - 10.0 * abs(n);
+            vec2 marginLeft = margin - 10.0 * pxScale * abs(n);
             if (min(marginLeft.x, marginLeft.y) < 0.0) { return subject; }
+            float outNear = rgbAt(alpha, pos - 3.5 * pxScale * n).r;
+            float outMid = rgbAt(alpha, pos - 6.0 * pxScale * n).r;
+            float edgeFade = 1.0 - smoothstep(0.05, 0.90, 0.5 * outNear + 0.5 * outMid);
             float confidence = smoothstep(0.08, 0.25, strength)
-                * smoothstep(0.75, 0.97, rgbAt(alpha, pos + 7.0*n).r)
-                * (1.0 - smoothstep(0.03, 0.25, rgbAt(alpha, pos - 7.0*n).r));
+                * smoothstep(0.75, 0.97, rgbAt(alpha, pos + 7.0 * pxScale * n).r)
+                * (1.0 - smoothstep(0.03, 0.28, rgbAt(alpha, pos - 8.0 * pxScale * n).r))
+                * edgeFade;
             if (confidence <= 0.0) { return subject; }
 
             vec3 w = vec3(0.2126, 0.7152, 0.0722);
-            float f1 = dot(rgbAt(photo, pos + 5.0*n), w), f2 = dot(rgbAt(photo, pos + 7.0*n), w),
-                  f3 = dot(rgbAt(photo, pos + 10.0*n), w);
-            float b1 = dot(rgbAt(photo, pos - 5.0*n), w), b2 = dot(rgbAt(photo, pos - 7.0*n), w),
-                  b3 = dot(rgbAt(photo, pos - 10.0*n), w);
+            vec3 f1Rgb = rgbAt(photo, pos + 5.0 * pxScale * n);
+            float f1 = dot(f1Rgb, w),
+                  f2 = dot(rgbAt(photo, pos + 7.0 * pxScale * n), w),
+                  f3 = dot(rgbAt(photo, pos + 10.0 * pxScale * n), w);
+            float b1 = dot(rgbAt(photo, pos - 5.0 * pxScale * n), w),
+                  b2 = dot(rgbAt(photo, pos - 7.0 * pxScale * n), w),
+                  b3 = dot(rgbAt(photo, pos - 10.0 * pxScale * n), w);
             // The median rejects a single crossing hair or noisy endpoint.
             float own = max(min(f1, f2), min(max(f1, f2), f3));
             float wall = max(min(b1, b2), min(max(b1, b2), b3));
             float raw = dot(camera, w), next = dot(room, w);
+            // A crisp bright collar or flat edge feature stays constant just inside the edge
+            // before dropping abruptly to a darker garment; a backlit rim falls off smoothly.
+            float fNear = dot(rgbAt(photo, pos + 2.0 * pxScale * n), w);
+            float flatCollar = (1.0 - smoothstep(0.008, 0.025, abs(raw - fNear)))
+                * smoothstep(0.06, 0.18, fNear - own);
+            confidence *= (1.0 - flatCollar);
+            if (confidence <= 0.0) { return subject; }
+
             // The immediate interior can still contain the tail of a bright
             // ridge. Extend the estimate only while that tail keeps falling
-            // inside the subject. A flat or rising profile keeps its own light.
+            // inside the subject with consistent material chromaticity.
+            // A flat, rising, or different-material profile keeps its own light.
             float peakEvidence = max(raw - max(own, wall), 0.0);
-            vec2 deep = pos + 22.0*n;
+            float rimExcess = max(raw - own, 0.0);
+            vec2 deep = pos + 22.0 * pxScale * n;
             vec2 deepMargin = min(deep, size - deep);
-            if (peakEvidence > 0.0 && f1 > f3 && min(deepMargin.x, deepMargin.y) >= 0.5) {
-                float f4 = dot(rgbAt(photo, pos + 15.0*n), w), f5 = dot(rgbAt(photo, deep), w);
-                float tail = smoothstep(0.0, 0.025, peakEvidence)
-                    * smoothstep(0.004, 0.025, f1-f3) * smoothstep(0.004, 0.025, f3-f4)
-                    * smoothstep(0.97, 0.995, rgbAt(alpha, deep).r);
-                float core = mix(max(f4, f5), f5, smoothstep(0.004, 0.025, f4-f5));
-                own = mix(own, min(own, core), tail);
+            float deepTail = 0.0;
+            if (rimExcess > 0.0 && (f1 > f3 || raw > f3) && min(deepMargin.x, deepMargin.y) >= 0.5) {
+                float f4 = dot(rgbAt(photo, pos + 15.0 * pxScale * n), w);
+                vec3 f5Rgb = rgbAt(photo, deep);
+                float f5 = dot(f5Rgb, w);
+                vec3 cRim = (camera + vec3(0.025)) / (raw + 0.025);
+                vec3 cNear = (f1Rgb + vec3(0.025)) / (f1 + 0.025);
+                vec3 cDeep = (f5Rgb + vec3(0.025)) / (f5 + 0.025);
+                vec3 dRimDeep = cRim - cDeep;
+                vec3 dNearDeep = cNear - cDeep;
+                float chromaDist2 = max(dot(dRimDeep, dRimDeep), dot(dNearDeep, dNearDeep));
+                float deepChroma = 1.0 - smoothstep(0.06, 0.14, chromaDist2);
+                float deepFall = smoothstep(0.004, 0.025, f3 - f4)
+                    * max(smoothstep(0.004, 0.025, f1 - f3),
+                          smoothstep(0.010, 0.040, raw - f3) * smoothstep(0.002, 0.015, f2 - f3));
+                float midFall = smoothstep(0.004, 0.025, f1 - f2)
+                    * smoothstep(0.004, 0.025, f2 - f3)
+                    * (1.0 - smoothstep(0.003, 0.012, max(f4, f5) - f3));
+                float monoFall = max(deepFall, midFall);
+                float tailEvidence = max(smoothstep(0.0, 0.025, peakEvidence),
+                                         smoothstep(0.015, 0.055, rimExcess));
+                deepTail = tailEvidence
+                    * monoFall
+                    * smoothstep(0.97, 0.995, rgbAt(alpha, deep).r)
+                    * deepChroma;
+                float core = mix(max(f4, f5), f5, smoothstep(0.004, 0.025, f4 - f5));
+                own = mix(own, min(own, core), deepTail);
             }
             // Preserve recorded texture along the contour. Only neighbours
             // of comparable coverage can say how bright this detail is.
             if (raw > own && subject.a > 0.1) {
-                vec2 tangent = 3.0 * vec2(n.y, -n.x);
+                vec2 tangent = 3.0 * pxScale * vec2(n.y, -n.x);
                 float a = rgbAt(alpha, pos).r;
-                float delta = max(abs(rgbAt(alpha, pos+tangent).r-a), abs(rgbAt(alpha, pos-tangent).r-a));
-                float side = dot((rgbAt(photo, pos+tangent) + rgbAt(photo, pos-tangent))*0.5, w);
-                float detail = max(raw-side, 0.0) * (1.0-smoothstep(0.06, 0.25, delta)) * subject.a;
+                float delta = max(abs(rgbAt(alpha, pos + tangent).r - a), abs(rgbAt(alpha, pos - tangent).r - a));
+                float side = dot((rgbAt(photo, pos + tangent) + rgbAt(photo, pos - tangent)) * 0.5, w);
+                float detail = max(raw - side, 0.0) * (1.0 - smoothstep(0.06, 0.25, delta)) * subject.a;
                 own += detail * clamp(max(own, next) / max(raw, 0.00001), 0.0, 1.0);
             }
             float change = sqrt(max(wall, 0.0)) - sqrt(max(next, 0.0));
             float peak = max(raw - max(wall, own), 0.0) * smoothstep(0.005, 0.075, abs(change));
             float mixed = max(raw - own, 0.0) * smoothstep(0.005, 0.075, change)
                 * smoothstep(0.01, 0.08, sqrt(max(wall, 0.0)) - sqrt(max(own, 0.0)));
+            float shadedRoomRim = max(raw - own, 0.0)
+                * deepTail
+                * smoothstep(0.01, 0.08, sqrt(max(own, 0.0)) - sqrt(max(next, 0.0)));
             float foreground = dot(subject.rgb, w);
             float outputY = foreground + (1.0 - subject.a) * next;
             float excess = max(outputY - max(own, next), 0.0);
-            float removed = min(excess, max(peak, mixed)) * confidence;
+            float removed = min(excess, max(max(peak, mixed), shadedRoomRim)) * confidence;
             return vec4(subject.rgb * (1.0 - clamp(removed / max(foreground, 0.00001), 0.0, 1.0)), subject.a);
         }
         """
@@ -408,7 +452,13 @@ final class SubjectEdge {
                     *smoothstep(0.80,0.96,rgbAt(alpha,pos+7.0*n).r)
                     *(1.0-smoothstep(0.02,0.12,rgbAt(alpha,pos-7.0*n).r));
                 if (reliable>0.80) {
-                    vec4 subject = vec4(clamp(p.rgb-(1.0-cover)*realBackground,vec3(0.0),vec3(cover)),cover);
+                    vec3 fastOwn = (f1+f2+f3)/3.0;
+                    vec3 fastPremul = clamp(p.rgb-(1.0-cover)*realBackground,vec3(0.0),vec3(cover));
+                    float fastBacklit = smoothstep(0.02, 0.12, dot(realBackground - fastOwn, wFast))
+                        * smoothstep(0.08, 0.25, inner.a)
+                        * smoothstep(-0.02, 0.02, dot(p.rgb - fastOwn, wFast));
+                    fastPremul = mix(fastPremul, max(fastPremul, min(min(p.rgb, fastOwn), vec3(1.0)) * cover), fastBacklit);
+                    vec4 subject = vec4(fastPremul, cover);
                     return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, size, min(inner.a, outer.a), traced.r);
                 }
             }
@@ -434,7 +484,8 @@ final class SubjectEdge {
         float strand = smoothstep(0.88,1.08,projection)*smoothstep(0.007,0.035,contrast)
                      *smoothstep(0.45,0.87,native.r);
         float backlitWarmRim = smoothstep(0.92,0.99,a)*smoothstep(0.65,0.90,coreAlpha)*smoothstep(0.45,0.80,dot(old,w))*chroma;
-        float protectOpaque = max(solidInterior, backlitWarmRim);
+        float backlitWarmEdge = smoothstep(0.30,0.78,a)*smoothstep(0.08,0.25,inner.a)*smoothstep(0.35,0.65,dot(old,w))*smoothstep(-0.02,0.03,dot(p.rgb-own,w))*smoothstep(0.30,0.70,chroma)*(1.0-strand);
+        float protectOpaque = max(solidInterior, max(backlitWarmRim, backlitWarmEdge));
         vec3 normal = mix(room.rgb,p.rgb,a);
         float inferred = max(max(strand*native.r, protectOpaque*a), mix(a,fit,confidence));
         // A camera pixel can only mix the old wall with an RGB colour in [0,1].
@@ -490,6 +541,11 @@ final class SubjectEdge {
             * (1.0 - smoothstep(0.86, 0.96, a));
         inferred = mix(inferred, max(wideCov * (1.0 - colShadEdge), protectOpaque*a), wideOverest);
         vec3 premul = clamp(p.rgb-old*(1.0-inferred),vec3(0.0),vec3(inferred));
+        float backlitFloor = smoothstep(0.02, 0.12, dot(old - own, w))
+            * smoothstep(0.08, 0.25, inner.a)
+            * smoothstep(-0.02, 0.02, dot(p.rgb - own, w))
+            * (1.0 - strand);
+        premul = mix(premul, max(premul, min(min(p.rgb, own), vec3(1.0)) * inferred), backlitFloor);
         vec3 replaced = room.rgb*(1.0-inferred)+premul;
         // The native mask can label a strip of the old wall as fully opaque.
         // Both neighbours are still present there. Protect interiors by spatial
@@ -554,12 +610,27 @@ final class SubjectEdge {
             float hSoftMin = min(a, max(clamp(effLower * (1.0 + hChromaBoost), 0.0, 1.0),
                                         hSolidChroma * a * (1.0 - hEffShad)));
             float hCov = min(a, max(hSoftMin, mix(hSoftMin, hFit, hConf * (1.0 - hEffShad))));
+            float hBacklitFloor = smoothstep(0.02, 0.12, dot(b - own, w))
+                * smoothstep(0.08, 0.25, inner.a)
+                * smoothstep(-0.02, 0.02, dot(p.rgb - own, w))
+                * (1.0 - strand);
             vec3 hPremul = clamp(p.rgb - b * (1.0 - hCov), vec3(0.0), vec3(hCov));
+            hPremul = mix(hPremul, max(hPremul, min(min(p.rgb, own), vec3(1.0)) * hCov), hBacklitFloor);
             vec3 hTarget = room.rgb * (1.0 - hCov) + hPremul;
-            vec3 occTarget = p.rgb + (room.rgb - b) * min(1.0 - lower, 1.0 - a);
+            float occCov = max(lower, a);
+            vec3 occFg = p.rgb - b * (1.0 - occCov);
+            occFg = mix(occFg, max(occFg, min(min(p.rgb, own), vec3(1.0)) * occCov), hBacklitFloor);
+            vec3 occTarget = room.rgb * (1.0 - occCov) + occFg;
             float empty = max((1.0-smoothstep(6.0,14.0,error))*(1.0-solidInterior)*(1.0-smoothstep(0.92,0.97,a)),
                               hEffShad);
-            float overest = smoothstep(0.08,0.20,a-hCov)*(1.0-solidInterior);
+            float bLum = dot(b, w);
+            float bSat = (max(b.r, max(b.g, b.b)) - min(b.r, min(b.g, b.b))) / max(bLum, 0.08);
+            float backlitWarmContour = smoothstep(0.45, 0.60, bLum)
+                * (1.0 - smoothstep(0.18, 0.35, bSat))
+                * smoothstep(0.015, 0.040, dpH2)
+                * smoothstep(0.35, 0.55, a)
+                * (1.0 - hConf * smoothstep(0.10, 0.25, a - hFit) * (1.0 - smoothstep(0.01, 0.06, dot(p.rgb - own, w))));
+            float overest = smoothstep(0.08,0.20,a-hCov)*(1.0-solidInterior)*(1.0-backlitWarmContour);
             float occupied = smoothstep(32.0,64.0,error)*smoothstep(0.18,0.50,a)*smoothstep(0.02,0.12,inner.a);
             float hUnmix = max(overest, wideZone*smoothstep(6.0,16.0,error)*(1.0-max(hSolidChroma,ownMatch))*(1.0-solidInterior)*(1.0-smoothstep(0.86,0.96,a))) * (1.0 - smoothstep(0.02, 0.10, hCov - coverage));
             float mixed = hWeight*smoothstep(0.0,0.055,a)*(1.0-smoothstep(0.94,0.995,a));
@@ -587,6 +658,116 @@ final class SubjectEdge {
         return photographicRim(subject, room.rgb, p.rgb, photo, alpha, pos, size, min(inner.a, outer.a), traced.r);
     }
     """)
+
+    private final class FallbackBox: NSObject {
+        private let build: () -> CIImage?
+        private var cached: CIImage?
+        private var built = false
+        private let lock = NSLock()
+        init(_ build: @escaping () -> CIImage?) { self.build = build }
+        func image() -> CIImage? {
+            lock.lock()
+            defer { lock.unlock() }
+            if !built {
+                cached = build()
+                built = true
+            }
+            return cached
+        }
+    }
+
+    private final class LazyReferenceComposite: CIImageProcessorKernel {
+        override class var outputFormat: CIFormat { .RGBAf }
+        override class var outputIsOpaque: Bool { false }
+        override class var synchronizeInputs: Bool { false }
+
+        override class func process(
+            with inputs: [CIImageProcessorInput]?,
+            arguments: [String: Any]?,
+            output: CIImageProcessorOutput
+        ) throws {
+            guard let box = arguments?["box"] as? FallbackBox,
+                  let image = box.image() else { return }
+            let flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: output.region.minY + output.region.maxY)
+            if let texture = output.metalTexture,
+               texture.usage.contains(.shaderWrite),
+               let cb = output.metalCommandBuffer {
+                let ctx = CIContext(mtlCommandQueue: cb.commandQueue,
+                                    options: [.workingColorSpace: linearSpace, .cacheIntermediates: false])
+                ctx.render(image.transformed(by: flip), to: texture, commandBuffer: cb, bounds: output.region, colorSpace: linearSpace)
+            } else {
+                let ctx = CIContext(options: [.workingColorSpace: linearSpace, .cacheIntermediates: false])
+                ctx.render(image.transformed(by: flip), toBitmap: output.baseAddress, rowBytes: output.bytesPerRow,
+                           bounds: output.region, format: .RGBAf, colorSpace: linearSpace)
+            }
+        }
+    }
+
+    private let fallbackCountLock = NSLock()
+    private var _builtFallbackGraphCount = 0
+    var builtFallbackGraphCount: Int {
+        fallbackCountLock.lock()
+        defer { fallbackCountLock.unlock() }
+        return _builtFallbackGraphCount
+    }
+    private func recordFallbackBuild() {
+        fallbackCountLock.lock()
+        _builtFallbackGraphCount += 1
+        fallbackCountLock.unlock()
+    }
+
+    private static func buildReferenceComposite(
+        room: CIImage,
+        person: CIImage,
+        native: CIImage,
+        foreground: CIImage,
+        past: CIImage,
+        ext: CGRect,
+        cameraToMatte: CGAffineTransform,
+        placement: CGAffineTransform
+    ) -> (image: CIImage, seeds: (CIImage, CIImage))? {
+        let down = CGAffineTransform(scaleX:0.5*cameraToMatte.a,y:0.5*cameraToMatte.d)
+        let up = down.inverted()
+        let area = ext.applying(down)
+        let nativeDown = native.transformed(by:down).clampedToExtent()
+        let personDown = person.transformed(by:down)
+        func neighbourhood(_ outside: CGFloat) -> CIImage? {
+            // The matte often extends a few pixels into the old wall. Take both
+            // colour samples beyond that uncertainty before solving coverage.
+            // Seeds estimate the two sides of the stabilized coverage field. Its
+            // pixel grid is independent of both the sensor format and digital framing.
+            let support = nativeDown.applyingFilter(
+                outside > 0 ? "CIMorphologyMaximum" : "CIMorphologyMinimum", parameters:["inputRadius":2])
+            guard let pixels = Self.seed?.apply(extent:area,arguments:[personDown,support,outside]) else { return nil }
+            return pixels.clampedToExtent().applyingGaussianBlur(sigma:4.5).transformed(by:up).cropped(to:ext)
+        }
+        guard let inside = neighbourhood(0), let outside = neighbourhood(1),
+              let lines = Self.ridge?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-7,dy:-7) },arguments:[person,native]),
+              let traced = Self.trace?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-52,dy:-52) },arguments:[lines]) else { return nil }
+        let behind = room.clampedToExtent().transformed(by: placement.inverted())
+        let seedStepX = 2.0 / max(abs(cameraToMatte.a), 0.01)
+        let seedStepY = 2.0 / max(abs(cameraToMatte.d), 0.01)
+        let seedPad = max(40.0 * max(seedStepX, seedStepY), 84.0)
+        let rimPad = ceil(22.0 * min(max(ext.width / 1280.0, 1.0), 1.5)) + 2.0
+        guard let subject = Self.extractSubject?.apply(
+            extent: ext,
+            roiCallback: { i, r in
+                if i == 1 || i == 2 { return r.insetBy(dx: -rimPad, dy: -rimPad) }
+                if i == 4 { return r.insetBy(dx: -seedPad, dy: -seedPad) }
+                return r
+            },
+            arguments: [
+                behind, person, native,
+                inside.clampedToExtent(), outside.clampedToExtent(),
+                past, traced,
+                CIVector(x: ext.width, y: ext.height),
+                CIVector(x: seedStepX, y: seedStepY)
+            ]
+        ) else { return nil }
+        let placed = subject.clampedToExtent().transformed(by:placement).cropped(to:room.extent)
+        let composited = foreground.composited(over:placed.composited(over:room)).cropped(to:room.extent)
+        return (composited, (inside, outside))
+    }
 
     func compose(room: CIImage, person: CIImage, native: CIImage, foreground: CIImage, frame: Int, pose: CGPoint, cameraToMatte: CGAffineTransform, hasOwnership:Bool, useMetal:Bool, placement: CGAffineTransform = .identity, cameraHalf: CGFloat? = nil) -> CIImage? {
         let ext = person.extent
@@ -658,45 +839,23 @@ final class SubjectEdge {
         } else {
             metalInputs = nil
         }
-        let down = CGAffineTransform(scaleX:0.5*cameraToMatte.a,y:0.5*cameraToMatte.d)
-        let up = down.inverted()
-        let area = ext.applying(down)
-        let nativeDown = native.transformed(by:down).clampedToExtent()
-        let personDown = person.transformed(by:down)
-        func neighbourhood(_ outside: CGFloat) -> CIImage? {
-            // The matte often extends a few pixels into the old wall. Take both
-            // colour samples beyond that uncertainty before solving coverage.
-            // Seeds estimate the two sides of the stabilized coverage field. Its
-            // pixel grid is independent of both the sensor format and digital framing.
-            let support = nativeDown.applyingFilter(
-                outside > 0 ? "CIMorphologyMaximum" : "CIMorphologyMinimum", parameters:["inputRadius":2])
-            guard let pixels = Self.seed?.apply(extent:area,arguments:[personDown,support,outside]) else { return nil }
-            return pixels.clampedToExtent().applyingGaussianBlur(sigma:4.5).transformed(by:up).cropped(to:ext)
+        if useMetal && !hasOwnership {
+            // Skip eager CoreImage filter graph construction on the hot Metal path; build only if actually rendered.
+            let box = FallbackBox { [weak self] in
+                self?.recordFallbackBuild()
+                return Self.buildReferenceComposite(
+                    room: room, person: person, native: native, foreground: foreground,
+                    past: past, ext: ext, cameraToMatte: cameraToMatte, placement: placement
+                )?.image
+            }
+            return (try? LazyReferenceComposite.apply(withExtent: room.extent, inputs: nil, arguments: ["box": box])) ?? room
         }
-        guard let inside = neighbourhood(0), let outside = neighbourhood(1),
-              let lines = Self.ridge?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-7,dy:-7) },arguments:[person,native]),
-              let traced = Self.trace?.apply(extent:ext,roiCallback:{ _, r in r.insetBy(dx:-52,dy:-52) },arguments:[lines]) else { return nil }
-        if useMetal && hasOwnership { metalInputs?.preparedSeeds = (inside,outside) }
-        let behind = room.clampedToExtent().transformed(by: placement.inverted())
-        let seedStepX = 2.0 / max(abs(cameraToMatte.a), 0.01)
-        let seedStepY = 2.0 / max(abs(cameraToMatte.d), 0.01)
-        let seedPad = max(40.0 * max(seedStepX, seedStepY), 84.0)
-        guard let subject = Self.extractSubject?.apply(
-            extent: ext,
-            roiCallback: { i, r in
-                if i == 1 || i == 2 { return r.insetBy(dx: -23, dy: -23) }
-                if i == 4 { return r.insetBy(dx: -seedPad, dy: -seedPad) }
-                return r
-            },
-            arguments: [
-                behind, person, native,
-                inside.clampedToExtent(), outside.clampedToExtent(),
-                past, traced,
-                CIVector(x: ext.width, y: ext.height),
-                CIVector(x: seedStepX, y: seedStepY)
-            ]
+        recordFallbackBuild()
+        guard let built = Self.buildReferenceComposite(
+            room: room, person: person, native: native, foreground: foreground,
+            past: past, ext: ext, cameraToMatte: cameraToMatte, placement: placement
         ) else { return nil }
-        let placed = subject.clampedToExtent().transformed(by:placement).cropped(to:room.extent)
-        return foreground.composited(over:placed.composited(over:room)).cropped(to:room.extent)
+        if useMetal && hasOwnership { metalInputs?.preparedSeeds = built.seeds }
+        return built.image
     }
 }
