@@ -10,6 +10,8 @@ final class SubjectEdge {
     private var poolSize = CGSize.zero
     private var historySize = CGSize(width: W, height: H)
     private var history: CIImage?
+    private var completedWall: (image: CIImage, pose: CGPoint)?
+    private var lastCameraHalf: CGFloat?
     private lazy var historyQueue = DispatchQueue(label:"camera background history")
     var hasAllocatedPool: Bool { pool != nil }
     private func historyPool(for size: CGSize) -> BufPool {
@@ -46,6 +48,9 @@ final class SubjectEdge {
         nextObservation = nil
         pendingObservation = nil
         history = nil
+        completedWall = nil
+        observationsNeededForHold = 0
+        lastCameraHalf = nil
         heldBackground = nil
         metalInputs = nil
         pool?.flush()
@@ -60,6 +65,7 @@ final class SubjectEdge {
         historyRead = nil
     }
     private var heldBackground: CIImage?
+    private var observationsNeededForHold = 0
     private var pendingObservation: (() -> CIImage?)?
     private var lastHold = -1000
     private var lastPose = CGPoint.zero
@@ -92,18 +98,24 @@ final class SubjectEdge {
     }
     """)
 
-    func heldMatte(_ matte: CIImage, camera: CIImage, support: CIImage, pose: CGPoint,
-                   cameraToMatte: CGAffineTransform, frame: Int, probe: ((String, CIImage) -> Void)?) -> CIImage {
+    func referenceForHold(pose: CGPoint, cameraToMatte: CGAffineTransform, frame: Int) -> CIImage? {
         guard abs(pose.x-lastPose.x)<=0.1, abs(pose.y-lastPose.y)<=0.1, cameraToMatte==lastCameraToMatte else {
             heldBackground=nil
-            return matte
+            return nil
         }
-        if frame-lastHold>1 {
+        // A shifted wall can corroborate matching pixels, but parallax alone
+        // can look like a new object. Require two fresh observations first.
+        if frame-lastHold>1 && observationsNeededForHold == 0 {
             consumeHistory()
             heldBackground = pendingObservation?() ?? history
         }
         lastHold=frame
-        guard let heldBackground,
+        return heldBackground
+    }
+
+    func heldMatte(_ matte: CIImage, camera: CIImage, support: CIImage, pose: CGPoint,
+                   cameraToMatte: CGAffineTransform, frame: Int, probe: ((String, CIImage) -> Void)?) -> CIImage {
+        guard let heldBackground = referenceForHold(pose: pose, cameraToMatte: cameraToMatte, frame: frame),
               let region=HeldPieces.connected(camera,heldBackground,support,matte) else { return matte }
         probe?("held-support",support.cropped(to:matte.extent))
         probe?("held-background",heldBackground.cropped(to:matte.extent))
@@ -576,7 +588,7 @@ final class SubjectEdge {
     }
     """)
 
-    func compose(room: CIImage, person: CIImage, native: CIImage, foreground: CIImage, frame: Int, pose: CGPoint, cameraToMatte: CGAffineTransform, hasOwnership:Bool, useMetal:Bool, placement: CGAffineTransform = .identity) -> CIImage? {
+    func compose(room: CIImage, person: CIImage, native: CIImage, foreground: CIImage, frame: Int, pose: CGPoint, cameraToMatte: CGAffineTransform, hasOwnership:Bool, useMetal:Bool, placement: CGAffineTransform = .identity, cameraHalf: CGFloat? = nil) -> CIImage? {
         let ext = person.extent
         let sizeChanged = historySize != ext.size
         if sizeChanged {
@@ -585,12 +597,29 @@ final class SubjectEdge {
             pool = nil
             poolSize = .zero
         }
-        if abs(pose.x-lastPose.x) > 0.1 || abs(pose.y-lastPose.y) > 0.1 || cameraToMatte != lastCameraToMatte || sizeChanged {
+        let lensChanged = cameraHalf != lastCameraHalf
+        if abs(pose.x-lastPose.x) > 0.1 || abs(pose.y-lastPose.y) > 0.1 || cameraToMatte != lastCameraToMatte || sizeChanged || lensChanged {
             historyRead = nil
             nextObservation = nil
             generation += 1
+            if useMetal, let wall = completedWall, let cameraHalf, !lensChanged,
+               cameraHalf > 0, cameraHalf < 90, !sizeChanged, cameraToMatte == lastCameraToMatte,
+               abs(pose.x - wall.pose.x) <= 4, abs(pose.y - wall.pose.y) <= 0.1 {
+                // Reproject once from the last completed observation. Chaining rounded
+                // shifts while the GPU is busy would accumulate error on a slow tilt.
+                let pitch = pose.x - wall.pose.x
+                let focal = ext.width / (2 * tan(cameraHalf * .pi / 180))
+                let dy = (-focal * tan(pitch * .pi / 180)).rounded()
+                let shifted = wall.image.transformed(by: CGAffineTransform(translationX: 0, y: dy))
+                history = shifted.composited(over: CIImage(color: .clear)).cropped(to: ext)
+                observationsNeededForHold = 2
+            } else {
+                history = nil
+                completedWall = nil
+                observationsNeededForHold = 0
+            }
             pendingObservation = nil
-            history = nil
+            lastCameraHalf = cameraHalf
             heldBackground = nil
             lastPose = pose
             lastCameraToMatte = cameraToMatte
@@ -622,6 +651,8 @@ final class SubjectEdge {
                 guard let self, self.generation == generation, self.historyFrame == frame else { return }
                 self.pendingObservation = nil
                 self.history = image
+                self.completedWall = (image, pose)
+                if self.observationsNeededForHold > 0 { self.observationsNeededForHold -= 1 }
             }
             metalInputs = inputs
         } else {

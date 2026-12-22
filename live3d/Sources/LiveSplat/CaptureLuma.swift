@@ -4,11 +4,94 @@ import Foundation
 /// Relative camera response on corresponding sensor rays. The first supported
 /// view is neutral. A change of scenery establishes a new neutral reference.
 struct CaptureLuma {
+    /// Compare paired, opaque strips just inside the two sides of a frontal head.
+    /// Vision face coordinates start at bottom left, the buffers at top left.
+    static func rimVote(camera: CVPixelBuffer, people: CVPixelBuffer, face: CGRect) -> Int? {
+        guard face.width > 0.055, face.height > 0.08,
+              CGRect(x: 0, y: 0, width: 1, height: 1).contains(face),
+              CVPixelBufferGetPixelFormatType(camera) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetPixelFormatType(people) == kCVPixelFormatType_OneComponent8,
+              CVPixelBufferLockBaseAddress(camera, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(camera, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(people, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(people, .readOnly) }
+        guard let rgb = CVPixelBufferGetBaseAddress(camera)?.assumingMemoryBound(to: UInt8.self),
+              let mask = CVPixelBufferGetBaseAddress(people)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let width = CVPixelBufferGetWidth(camera), height = CVPixelBufferGetHeight(camera)
+        let mw = CVPixelBufferGetWidth(people), mh = CVPixelBufferGetHeight(people)
+        let stride = CVPixelBufferGetBytesPerRow(camera), ms = CVPixelBufferGetBytesPerRow(people)
+        let center = Int(face.midX * CGFloat(mw))
+        let span = Int(face.width * CGFloat(mw))
+        guard span >= 14 else { return nil }
+        var left = [Int](), right = [Int]()
+        var brighterLeft = 0, brighterRight = 0
+        for row in 0..<20 {
+            let y = 1 - face.maxY + (CGFloat(row) - 2) * 0.03 * face.height
+            guard y >= 0, y < 1 else { continue }
+            let coverage = mask + Int(y * CGFloat(mh)) * ms
+            let pixels = rgb + Int(y * CGFloat(height)) * stride
+            var lo = center, hi = center
+            while lo > 0 && coverage[lo-1] >= 224 { lo -= 1 }
+            while hi+1 < mw && coverage[hi+1] >= 224 { hi += 1 }
+            guard lo > 0, hi+1 < mw, center-lo >= span/4, hi-center >= span/4,
+                  center-lo <= span*3/4, hi-center <= span*3/4 else { continue }
+            func luma(_ x: Int) -> Int {
+                let p = pixels + 4 * ((2*x+1)*width/(2*mw))
+                return (54*Int(p[2]) + 183*Int(p[1]) + 19*Int(p[0]) + 128)/256
+            }
+            var sum = 0, count = 0
+            for i in 2...5 {
+                let offset = max(1, span*i/48)
+                guard coverage[lo+offset] >= 250, coverage[hi-offset] >= 250 else { continue }
+                let a = luma(lo+offset), b = luma(hi-offset)
+                left.append(a)
+                right.append(b)
+                sum += b-a
+                count += 1
+            }
+            if count >= 3 {
+                if sum < -12 * count { brighterLeft += 1 }
+                if sum > 12 * count { brighterRight += 1 }
+            }
+        }
+        guard left.count >= 56 else { return nil }
+        let index = left.count * 7 / 10
+        let a = left.sorted()[index], b = right.sorted()[index]
+        guard abs(a-b) >= 30, 5 * abs(a-b) > a+b else { return 0 }
+        if b > a && brighterRight >= 13 { return 1 }
+        if a > b && brighterLeft >= 13 { return -1 }
+        return 0
+    }
+
     struct Sample {
         let codes: [UInt8]
         let matte: [UInt8]
         let sRGB: Bool
         let knownTransfer: Bool
+        private(set) var backgroundWarmth: Float?
+        private(set) var backgroundNoise: SIMD2<Float>?
+
+        // A broad bright opening behind the person can explain a strong rim even
+        // when the light meter at the desk reads low. Reject isolated highlights.
+        func brightOpening(onRight: Bool) -> Bool {
+            guard knownTransfer, codes.count == 32 * 18, matte.count == codes.count else { return false }
+            let columns = onRight ? 21..<32 : 0..<11
+            var litRows = 0
+            for row in 0..<18 {
+                var previousBright = false
+                for column in columns {
+                    let i = row * 32 + column
+                    let bright = matte[i] <= 5 && codes[i] >= 230
+                    if bright && previousBright {
+                        litRows += 1
+                        if litRows >= 5 { return true }
+                        break
+                    }
+                    previousBright = bright
+                }
+            }
+            return false
+        }
 
         init(codes: [UInt8], matte: [UInt8], sRGB: Bool, knownTransfer: Bool = true) {
             self.codes = codes
@@ -17,7 +100,7 @@ struct CaptureLuma {
             self.knownTransfer = knownTransfer
         }
 
-        init?(camera: CVPixelBuffer, people: CVPixelBuffer) {
+        init?(camera: CVPixelBuffer, people: CVPixelBuffer, measureColor: Bool = false) {
             guard CVPixelBufferGetPixelFormatType(camera) == kCVPixelFormatType_32BGRA,
                   CVPixelBufferGetPixelFormatType(people) == kCVPixelFormatType_OneComponent8 else { return nil }
             let transfer = CVBufferCopyAttachment(camera, kCVImageBufferTransferFunctionKey, nil) as? String
@@ -32,6 +115,8 @@ struct CaptureLuma {
             let mw = CVPixelBufferGetWidth(people), mh = CVPixelBufferGetHeight(people)
             let stride = CVPixelBufferGetBytesPerRow(camera), ms = CVPixelBufferGetBytesPerRow(people)
             var codes = [UInt8](), matte = [UInt8]()
+            var pale = [Float]()
+            var backgroundCount = 0
             codes.reserveCapacity(32 * 18)
             matte.reserveCapacity(32 * 18)
             for y in 0..<18 {
@@ -40,14 +125,62 @@ struct CaptureLuma {
                 for x in 0..<32 {
                     let pixel = row + 4*((2*x+1)*width/64)
                     let yPrime = 54*Int(rgb[pixel+2]) + 183*Int(rgb[pixel+1]) + 19*Int(rgb[pixel])
-                    codes.append(UInt8((yPrime+128)/256))
-                    matte.append(mask[maskRow+(2*x+1)*mw/64])
+                    let level = UInt8((yPrime+128)/256)
+                    let coverage = mask[maskRow+(2*x+1)*mw/64]
+                    codes.append(level)
+                    matte.append(coverage)
+                    // Reuse the luma grid. Only unobstructed, moderately bright
+                    // surfaces can supply a display cast. Never sample the face.
+                    if measureColor && coverage < 8 {
+                        backgroundCount += 1
+                        let r = rgb[pixel+2], g = rgb[pixel+1], b = rgb[pixel]
+                        if level > 130, level < 230, max(r,g,b) < 250,
+                           max(r,g,b) - min(r,g,b) < 44 {
+                            pale.append((Float(r) - Float(b)) / 255)
+                        }
+                    }
                 }
             }
             // Untagged UVC USB webcams and OBS default to Rec.709 video range;
             // still reject explicitly tagged exotic HDR transfers (PQ/HLG).
             self.init(codes: codes, matte: matte, sRGB: srgb,
                       knownTransfer: transfer == nil || srgb || transfer == kCVImageBufferTransferFunction_ITU_R_709_2 as String)
+            if knownTransfer && pale.count >= max(24, backgroundCount / 12) {
+                backgroundWarmth = median(pale)
+            }
+            if CameraGrain.tracksTexture, knownTransfer, width >= 256, height >= 144 {
+                backgroundNoise = Self.patchNoise(rgb, width: width, height: height, rowBytes: stride,
+                                                 codes: codes, matte: matte)
+            }
+        }
+
+        // Read small patches while the current camera buffer is already
+        // locked. Sharing the exposure grid keeps texture in sync with motion.
+        private static func patchNoise(_ rgb: UnsafePointer<UInt8>, width: Int, height: Int, rowBytes: Int,
+                                       codes: [UInt8], matte: [UInt8]) -> SIMD2<Float>? {
+            var values = [[Float]](repeating: [], count: 2)
+            var patch = [Float](repeating: 0, count: 64)
+            var scratch = [SIMD4<Float>](repeating: .zero, count: 8)
+            for i in codes.indices where matte[i] < 4 && codes[i] >= 96 && codes[i] < 224 {
+                let x = (2 * (i % 32) + 1) * width / 64
+                let y = (2 * (i / 32) + 1) * height / 36
+                var low: Float = 255, high: Float = 0
+                for row in 0..<8 {
+                    let start = (y - 4 + row) * rowBytes + (x - 4) * 4
+                    for col in 0..<8 {
+                        let k = start + col * 4
+                        let v = Float(54*Int(rgb[k+2]) + 183*Int(rgb[k+1]) + 19*Int(rgb[k])) / 256
+                        patch[row * 8 + col] = v
+                        low = min(low, v)
+                        high = max(high, v)
+                    }
+                }
+                guard high - low < 12,
+                      let noise = CameraGrain.patchNoise(patch, scratch: &scratch, provisional: true) else { continue }
+                values[codes[i] < 144 ? 0 : 1].append(noise)
+            }
+            guard values[0].count >= 12, values[1].count >= 12 else { return nil }
+            return SIMD2(median(values[0]), median(values[1]))
         }
     }
 

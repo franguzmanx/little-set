@@ -103,15 +103,22 @@ final class PresenterDepthTests: XCTestCase {
             }
         }
         CVPixelBufferUnlockBaseAddress(rescue, [])
-        var presenter = PresenterMatte()
-        presenter.observe([face], frame: 1)
-        let choice = try XCTUnwrap(presenter.selection(in: matte, rescue: rescue, depth: depth, camera: matte,
-                                                        frame: 1, output: output))
-        let guide = coverage(choice)
-        let rejected = try XCTUnwrap(choice.rejectedShoulder)
-        var veto = [UInt8](repeating: 0, count: width * height)
-        CIContext().render(rejected, toBitmap: &veto, rowBytes: width,
-                           bounds: CGRect(origin: .zero, size: output), format: .L8, colorSpace: nil)
+        func select(skipDepthLookaheadWithMap: Bool) throws -> (guide: [UInt8], veto: [UInt8], trigger: DepthGate.TriggerReason?) {
+            var presenter = PresenterMatte(skipDepthLookaheadWithMap: skipDepthLookaheadWithMap)
+            presenter.observe([face], frame: 1)
+            let choice = try XCTUnwrap(presenter.selection(in: matte, rescue: rescue, depth: depth, camera: matte,
+                                                            frame: 1, output: output, trackUncertainty: true))
+            let rejected = try XCTUnwrap(choice.rejectedShoulder)
+            var veto = [UInt8](repeating: 0, count: width * height)
+            CIContext().render(rejected, toBitmap: &veto, rowBytes: width,
+                               bounds: CGRect(origin: .zero, size: output), format: .L8, colorSpace: nil)
+            return (coverage(choice), veto, presenter.depthTrigger)
+        }
+        let (guide, veto, trigger) = try select(skipDepthLookaheadWithMap: true)
+        let baseline = try select(skipDepthLookaheadWithMap: false)
+        XCTAssertEqual(trigger, baseline.trigger)
+        XCTAssertTrue(guide == baseline.guide)
+        XCTAssertTrue(veto == baseline.veto)
         CVPixelBufferLockBaseAddress(matte, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(matte, .readOnly) }
         let source = try XCTUnwrap(CVPixelBufferGetBaseAddress(matte)).assumingMemoryBound(to: UInt8.self)

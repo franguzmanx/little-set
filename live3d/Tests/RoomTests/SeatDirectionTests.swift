@@ -5,6 +5,55 @@ import XCTest
 @testable import LiveSplat
 
 final class SeatDirectionTests: XCTestCase {
+    func testStableCheeksCanStartButCannotReverseAnEstablishedKey() {
+        for sign in [-1.0, 1.0] {
+            var direction = FaceDirection()
+            direction.observe(nil, at: 0, stableOpening: true)
+            direction.observe(sign * 0.25, at: 0.5, stableOpening: true)
+            XCTAssertNil(direction.accepted)
+            direction.observe(sign * 0.79, at: 1, stableOpening: true)
+            XCTAssertEqual(direction.accepted, sign * 0.79)
+            for time in 2...11 {
+                direction.observe(-sign * 0.43, at: Double(time), stableOpening: true)
+                XCTAssertEqual(direction.accepted, sign * 0.79)
+            }
+            direction.observe(-sign * 0.43, at: 12, stableOpening: true)
+            XCTAssertEqual(direction.accepted, -sign * 0.43)
+        }
+    }
+
+    func testEarlyRimRequiresAgreementAndRespectsCallLock() {
+        var choice = RoomOrientation()
+        choice.observeRim(at: 0) { -1 }
+        choice.observeRim(at: 0.01) { XCTFail("duplicate frame"); return -1 }
+        choice.observeRim(at: 0.10) { -1 }
+        XCTAssertFalse(choice.locked)
+        var call = choice
+        call.readersChanged(true)
+        call.observeRim(at: 0.24) { XCTFail("already in a call"); return -1 }
+        XCTAssertEqual(call.mirror(forKeyX: 0.72), false)
+        XCTAssertNil(call.confirmedRim)
+        choice.observeRim(at: 0.24) { -1 }
+        XCTAssertEqual(choice.confirmedRim, -1)
+        XCTAssertEqual(choice.mirror(forKeyX: 0.72), true)
+        XCTAssertEqual(choice.mirror(forKeyX: -0.72), false)
+        XCTAssertEqual(choice.mirror(forKeyX: 0), false)
+    }
+
+    func testAmbiguousRimDefersToExistingCheekMeter() {
+        for votes in [[-1, 1, -1, -1], [0, 0, 0, 0], [1, 1, 0, 0]] {
+            var choice = RoomOrientation()
+            for (i, vote) in votes.enumerated() {
+                choice.observeRim(at: Double(i) / 10) { vote }
+            }
+            XCTAssertFalse(choice.locked)
+            choice.observe(-0.4, at: 1.2, maximumGap: 1)
+            choice.observe(-0.4, at: 1.8, maximumGap: 1)
+            choice.advance(to: 2.3)
+            XCTAssertEqual(choice.mirror(forKeyX: 0.72), true)
+        }
+    }
+
     func testEmptyPreviewDoesNotUseUpTheFirstLightVote() {
         var choice = RoomOrientation()
         for i in 0...90 { choice.advance(to: Double(i) / 30) }
@@ -158,6 +207,13 @@ final class SeatDirectionTests: XCTestCase {
         XCTAssertTrue(RoomPrint.permitsMirror(in: plain))
         XCTAssertFalse(RoomPrint.permitsMirror(in: horizontal))
         XCTAssertFalse(RoomPrint.permitsMirror(in: vertical))
+
+        let artwork = plain.appendingPathComponent("beauty.png")
+        let original = try Data(contentsOf: artwork)
+        try Data(contentsOf: horizontal.appendingPathComponent("beauty.png")).write(to: artwork, options: .atomic)
+        XCTAssertFalse(RoomPrint.permitsMirror(in: plain))
+        try original.write(to: artwork, options: .atomic)
+        XCTAssertTrue(RoomPrint.permitsMirror(in: plain))
     }
 
     func testDirectionNeedsFrontalUnclippedSkinAndRejectsABriefReversal() throws {
@@ -189,6 +245,35 @@ final class SeatDirectionTests: XCTestCase {
             slowCamera.observe(0.6, at: time, maximumGap: 1.6)
         }
         XCTAssertEqual(slowCamera.accepted, 0.6)
+    }
+
+    func testStableAmbientLightHoldsBackgroundExposureAcrossCheekReflectanceChanges() throws {
+        let matte = Array(repeating: Float(1), count: 32)
+        func settledFace(reflectance: Float) throws -> RoomMatch.Face {
+            let rgba = (0..<32).flatMap { index -> [Float] in
+                let incident: Float = index % 8 < 4 ? 0.25 : 0.5
+                let value = incident * reflectance
+                return [value, value, value, 1]
+            }
+            let sample = try XCTUnwrap(RoomMatch.cheeks(rgba, matte: matte))
+            var meter = RoomMatch()
+            for tick in 0..<5 { meter.observe(sample, at: Double(tick) * 0.25) }
+            return try XCTUnwrap(meter.exposureFace)
+        }
+        let baseline = try settledFace(reflectance: 0.25)
+        let alternate = try settledFace(reflectance: 0.5)
+        XCTAssertEqual(alternate.side, baseline.side, accuracy: 1e-6)
+        XCTAssertEqual(alternate.luminance / baseline.luminance, 2, accuracy: 1e-6)
+
+        // Without an ambient reading a change of reflectance is indistinguishable
+        // from a change of light. RealWorldScenarioMatrixTests covers that fallback.
+        var hold = SeatExposureHold()
+        XCTAssertFalse(hold.lightChanged(lux: 150, faceLuminance: Double(baseline.luminance)))
+        XCTAssertEqual(hold.exposure(in: "synthetic", measuredEV: 0.25, face: baseline), 0.25)
+        XCTAssertFalse(hold.lightChanged(lux: 150, faceLuminance: Double(alternate.luminance)))
+        XCTAssertEqual(hold.cached(in: "synthetic"), 0.25)
+        XCTAssertTrue(hold.lightChanged(lux: 300, faceLuminance: Double(alternate.luminance)))
+        XCTAssertNil(hold.cached(in: "synthetic"))
     }
 
     func testFirstKeyCountsOnlyTimeBetweenUsableCheeks() {

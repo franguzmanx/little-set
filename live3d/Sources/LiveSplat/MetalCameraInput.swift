@@ -20,6 +20,11 @@ final class MetalCameraInput {
         }
     }
 
+    init(reusing pipelines: MetalCameraInput) {
+        pipeline = pipelines.pipeline
+        sparsePipeline = pipelines.sparsePipeline
+    }
+
     func lut(for pb: CVPixelBuffer, on device: MTLDevice) -> MTLTexture? {
         guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
               let color = CVImageBufferGetColorSpace(pb)?.takeUnretainedValue(), color.model == .rgb else { return nil }

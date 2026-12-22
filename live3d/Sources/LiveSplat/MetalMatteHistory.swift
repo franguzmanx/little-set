@@ -13,7 +13,7 @@ final class MetalMatteHistory {
     private let cache: CVMetalTextureCache
     private lazy var context = CIContext(mtlCommandQueue: queue, options: [.workingColorSpace: linearSpace])
     private let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-    private let cameraInput: MetalCameraInput?
+    let cameraInput: MetalCameraInput?
     private let downPipe, blurPipe, steadyPipe, flowPipe, warpPipe: MTLComputePipelineState?
     private var tempGuide: [MTLTexture] = []
     private var tempSize = SIMD2<Int>.zero

@@ -979,18 +979,21 @@ final class RemoteRoomMakerTests: XCTestCase {
     }
 
     func testApprovedSevenRoomsCatalogueNamesAndInfoPlistRemotePrecedenceAndCopyHygiene() throws {
-        let expected: [(String, String)] = [
-            ("A1_tower_real", "tower office"),
-            ("A2_tower_clean", "tower clean"),
-            ("A3_river_balcony", "river balcony"),
-            ("A4_glass_meeting", "glass meeting room"),
-            ("A5_warehouse", "warehouse"),
-            ("A6_corner_glass_park_tower", "park corner glass room"),
-            ("A7_glass_pavilion_lake_mountains", "Alpine Lake Pavilion"),
+        let expected: [(String, String, String)] = [
+            ("A1_tower_real", "Tower", "Torre"),
+            ("A2_tower_clean", "Skyline", "Ciudad"),
+            ("A3_river_balcony", "Balcony", "Balcón"),
+            ("A4_glass_meeting", "Meeting Room", "Sala"),
+            ("A5_warehouse", "Warehouse", "Taller"),
+            ("A6_corner_glass_park_tower", "Park", "Parque"),
+            ("A7_glass_pavilion_lake_mountains", "Lake", "Lago"),
         ]
-        for (id, name) in expected {
+        for (i, (id, name, spanish)) in expected.enumerated() {
             XCTAssertEqual(RoomCatalog.known[id]?.name, name)
-            XCTAssertEqual(L10n.roomName(id: id, fallback: id), name)
+            let key = "room.a\(i + 1).name"
+            XCTAssertEqual(L10n.t(key, language: .en), name)
+            XCTAssertEqual(L10n.t(key, language: .es), spanish)
+            XCTAssertEqual(L10n.roomName(id: id, fallback: id), L10n.t(key))
         }
 
         let devConfig = base.appendingPathComponent("roomgen-dev-precedence.json")

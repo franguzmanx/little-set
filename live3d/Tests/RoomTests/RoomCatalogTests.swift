@@ -283,4 +283,30 @@ extension RoomCatalogTests {
         let fixed = try XCTUnwrap(RoomGeometry(["tilt": 6.0]))
         XCTAssertEqual(fixed.composedPitch(23.3, aspect: aspect, framing: .neutral, drop: 0), 6)
     }
+
+    func testLidPitchKeepsTheHorizonAboveTheBottomQuarterAfterRoomZoomAndPan() throws {
+        let room = try XCTUnwrap(RoomGeometry([
+            "tilt": 0.0, "over": [1.15, 2.55], "plate": ["view_horizontal_degrees": 74.0],
+        ]))
+        let output = CGSize(width: 1920, height: 1080)
+        let aspect = output.width / output.height
+        let framing = CameraFraming(scale: 1.08, dx: 0, dy: -0.025)
+        let drop = 0.03
+        let physicalPitch = 20.0
+
+        func pitch(after crop: CGAffineTransform) -> CGFloat {
+            room.composedPitch(physicalPitch, aspect: aspect, framing: framing, drop: drop,
+                               cropScale: crop.d, cropOffsetY: crop.ty / output.height)
+        }
+
+        XCTAssertEqual(pitch(after: .identity),
+                       room.composedPitch(physicalPitch, aspect: aspect, framing: framing, drop: drop))
+        for focusY in [0.2, 0.5, 0.8] {
+            let crop = ManualZoom(1.5, focus: CGPoint(x: 0.5, y: focusY)).transform(width: output.width)
+            let projectedHorizon = 0.5 - tan(pitch(after: crop) * .pi / 180) / (2 * room.tangent / aspect) - drop
+            let horizon = CGPoint(x: 0, y: projectedHorizon * output.height)
+                .applying(framing.transform(width: output.width, height: output.height)).applying(crop)
+            XCTAssertGreaterThanOrEqual(horizon.y / output.height, 0.25 - 1e-9)
+        }
+    }
 }

@@ -59,16 +59,111 @@ struct RoomRealism {
         }
     }
 
-    private static let exterior = CIColorKernel(source: """
-        kernel vec4 exterior(__sample base, __sample window, float missing) {
-            float radiance = max(max(window.r, window.g), window.b);
-            return vec4(base.rgb + missing * smoothstep(0.65, 1.35, radiance) * window.rgb, base.a);
+    // Roomgen stores class IDs, not the colours of its legend. Decode IDs
+    // before resizing so interpolated class numbers cannot turn into glass.
+    private static let classMask = CIColorKernel(source: """
+        kernel vec4 classMask(__sample label, float glassID) {
+            float glass = glassID < 0.0 ? smoothstep(0.25, 0.75, label.b - max(label.r, label.g))
+                                      : 1.0 - step(0.5, abs(255.0 * label.r - glassID));
+            return vec4(glass, glass, glass, 1.0);
         }
         """)
 
-    static func window(_ base: CIImage, plate: CIImage, missing: Double) -> CIImage {
-        guard missing > 0.001 else { return base }
-        return exterior?.apply(extent: base.extent, arguments: [base, plate, missing]) ?? base
+    static func glassMask(url: URL, glassID: Int?) -> CIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let raw = CIImage(cgImage: image, options: [.colorSpace: NSNull()])
+        var code = -1
+        if image.colorSpace?.model == .monochrome {
+            guard let glassID, (0...255).contains(glassID), image.bitsPerComponent == 8 else { return nil }
+            code = glassID
+        }
+        return classMask?.apply(extent: raw.extent, arguments: [raw, Double(code)])
+    }
+
+    // Older split packs stored night * glass and night * (1 - glass).
+    // Recover their ratio once at load. A black pair carries no evidence.
+    private static let splitMask = CIColorKernel(source: """
+        kernel vec4 splitMask(__sample sky, __sample lamp) {
+            float a = max(sky.r, max(sky.g, sky.b));
+            float b = max(lamp.r, max(lamp.g, lamp.b));
+            float glass = a / max(a + b, 0.000001);
+            return vec4(glass, glass, glass, 1.0);
+        }
+        """)
+
+    static func splitGlass(sky: CIImage, lamp: CIImage, context: CIContext) -> CIImage? {
+        guard !sky.extent.isEmpty, !sky.extent.isInfinite, sky.extent == lamp.extent,
+              let mask = splitMask?.apply(extent: sky.extent, arguments: [sky, lamp]) else { return nil }
+        let scale = min(1, 960 / mask.extent.width)
+        let small = mask.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let rect = small.extent.integral
+        let width = Int(rect.width)
+        var bytes = Data(count: width * Int(rect.height))
+        bytes.withUnsafeMutableBytes { buffer in
+            context.render(small, toBitmap: buffer.baseAddress!, rowBytes: width,
+                           bounds: rect, format: .L8, colorSpace: nil)
+        }
+        return CIImage(bitmapData: bytes, bytesPerRow: width, size: rect.size, format: .L8, colorSpace: nil)
+            .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+    }
+
+    enum WindowTuning { case standard, tighterShoulder, detailPreservingOffset }
+
+    private static let replayWindowTuning: WindowTuning = {
+        guard ProcessInfo.processInfo.arguments.contains("--headless") else { return .standard }
+        switch ProcessInfo.processInfo.environment["LS_TEST_SERIE23_WINDOW"] {
+        case "1": return .tighterShoulder
+        case "offset": return .detailPreservingOffset
+        default: return .standard
+        }
+    }()
+
+    private static let exterior = CIColorKernel(source: """
+        kernel vec4 exterior(__sample base, __sample window, __sample mask,
+                             float masked, float missing, float level, vec3 tint, vec3 sky, float daylight,
+                             float shade, float shoulderReduction, float windowOffset) {
+            float radiance = max(max(window.r, window.g), window.b);
+            float glass = masked > 0.5 ? mask.b : 1.0;
+            float hdrOpening = smoothstep(0.65, 1.35, radiance);
+            float fill = missing * hdrOpening;
+            vec3 light = window.rgb * tint;
+            vec3 outside = light * sky;
+            vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+            outside *= dot(light, luma) / max(dot(outside, luma), 0.000001);
+            vec3 delta = glass * (outside * fill + masked * (outside * daylight - light) * level);
+            // Roll off the daylight plate before the camera curve. Preserve
+            // lamp light and dark frames, even in old rooms without a glass mask.
+            vec3 transmitted = light * level + delta;
+            float energy = dot(transmitted, luma);
+            float excess = max(0.0, energy - 0.35);
+            // Narrow the shoulder only where the plate identifies a bright opening.
+            // Both curves keep unit slope at the 0.35 knee.
+            float opening = masked > 0.5 ? glass : hdrOpening;
+            float headroom = 0.45 - shoulderReduction * opening;
+            float roll = (excess / (headroom + excess)) * (excess / max(energy, 0.000001));
+            float reduction = mix(min(0.10, roll), roll, glass);
+            if (windowOffset > 0.0) {
+                // Taper in at the shoulder, then preserve the luminance differences of bright glass.
+                float rolledLuma = energy * (1.0 - roll);
+                float offset = windowOffset * opening * smoothstep(0.35, 0.60, rolledLuma);
+                reduction += offset / max(energy, 0.000001);
+            }
+            return vec4(base.rgb + delta - transmitted * (shade * reduction), base.a);
+        }
+        """)
+
+    static func window(_ base: CIImage, plate: CIImage, missing: Double, mask: CIImage? = nil,
+                       level: CGFloat = 0, tint: [CGFloat] = [1, 1, 1], sky: [CGFloat] = [1, 1, 1],
+                       daylight: Double = 1, shade: Double = 0,
+                       tuning: WindowTuning = replayWindowTuning) -> CIImage {
+        guard missing > 0.001 || shade > 0 || (mask != nil && level > 0.001 && (sky != [1, 1, 1] || daylight < 1)) else { return base }
+        let color = CIVector(x: tint[0], y: tint[1], z: tint[2])
+        let outside = CIVector(x: sky[0], y: sky[1], z: sky[2])
+        let args: [Any] = [base, plate, mask ?? plate, mask == nil ? 0.0 : 1.0, missing,
+                           level, color, outside, daylight, shade,
+                           tuning == .tighterShoulder ? 0.12 : 0.0, tuning == .detailPreservingOffset ? 0.085 : 0.0]
+        return exterior?.apply(extent: base.extent, arguments: args) ?? base
     }
 
     // In a split photo the lamp plate is black behind the glass. Use its raw
@@ -76,7 +171,7 @@ struct RoomRealism {
     // The daylight plate is a reference for missing detail, not an additive light.
     private static let nightDetail = CIColorKernel(source: """
         kernel vec4 nightDetail(__sample base, __sample day, __sample lamp, __sample mask,
-                                float masked, float boost, float exposure, float strength) {
+                                float masked, float boost, float exposure, float strength, vec3 tint) {
             float indoor = max(lamp.r, max(lamp.g, lamp.b));
             float peak = max(day.r, max(day.g, day.b)) / boost;
             float visible = max(base.r, max(base.g, base.b));
@@ -87,17 +182,19 @@ struct RoomRealism {
             float missing = detail * fade * fade;
             float glass = 1.0 - smoothstep(0.0001, 0.001, indoor);
             if (masked > 0.5) {
-                glass = smoothstep(0.25, 0.75, mask.b - max(mask.r, mask.g));
+                glass = mask.b;
             }
-            return vec4(base.rgb + day.rgb * (strength * glass * missing / max(peak * boost, 0.0001)), base.a);
+            return vec4(base.rgb + day.rgb * tint * (strength * glass * missing / max(peak * boost, 0.0001)), base.a);
         }
         """)
 
     static func nightView(_ base: CIImage, day: CIImage, lamp: CIImage,
                           mask: CIImage?, boost: Double,
-                          exposure: CGFloat, daylight: CGFloat, lampLevel: CGFloat) -> CIImage {
+                          exposure: CGFloat, daylight: CGFloat, lampLevel: CGFloat,
+                          tint: [CGFloat] = [1, 1, 1]) -> CIImage {
         let strength = min(1, lampLevel) * max(0, 1 - daylight / 0.18)
-        let args: [Any] = [base, day, lamp, mask ?? lamp, mask == nil ? 0.0 : 1.0, boost, exposure, strength]
+        let color = CIVector(x: tint[0], y: tint[1], z: tint[2])
+        let args: [Any] = [base, day, lamp, mask ?? lamp, mask == nil ? 0.0 : 1.0, boost, exposure, strength, color]
         return nightDetail?.apply(extent: base.extent, arguments: args) ?? base
     }
 
@@ -188,13 +285,15 @@ struct RoomRealism {
         }
         """)
 
-    static func air(_ room: CIImage, depth: CIImage) -> CIImage {
+    static func air(_ room: CIImage, depth: CIImage?) -> CIImage {
         let scale = CGAffineTransform(scaleX: 0.125, y: 0.125)
         guard let light = emit?.apply(extent: room.extent, arguments: [room]) else { return room }
         let field = light.transformed(by: scale).clampedToExtent().applyingGaussianBlur(sigma: 5)
-        let surround = room.transformed(by: scale).clampedToExtent().applyingGaussianBlur(sigma: 3)
+        // With no distance map the far-field term is zero.
+        let surround = depth == nil ? room : room.transformed(by: scale).clampedToExtent()
+            .applyingGaussianBlur(sigma: 3).transformed(by: scale.inverted())
         return atmosphere?.apply(extent: room.extent, arguments: [room, field.transformed(by: scale.inverted()),
-                                                                 depth, surround.transformed(by: scale.inverted())]) ?? room
+                                                                 depth ?? CIImage(color: .black), surround]) ?? room
     }
 
     // Compute the penumbra on the silhouette grid. Receiver and emitter boundaries

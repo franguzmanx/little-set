@@ -117,6 +117,11 @@ struct PresenterMatte {
     private var mainFace: CGRect?
     private var mainSeen = -1
     private let others = OtherPeople()
+    private let skipDepthLookaheadWithMap: Bool
+
+    init(skipDepthLookaheadWithMap: Bool = ProcessInfo.processInfo.environment["LS_DEPTH_SKIP_LOOKAHEAD_WITH_MAP"] == "1") {
+        self.skipDepthLookaheadWithMap = skipDepthLookaheadWithMap
+    }
 
     // Face and upper-body rectangles already measured by camera calibration. Coordinates start at top left.
     mutating func observe(_ boxes: [CGRect], humans: [CGRect] = [], frame: Int) {
@@ -680,7 +685,9 @@ struct PresenterMatte {
             if id > 0 { primary = id }
         }
         let recentBystander = frame - farSeen <= 30 || frame - rearHumanSeen <= 30 || !neighbors.isEmpty
-        if trackUncertainty {
+        // With a current depth map, the gate is updated below from the actual
+        // rear guard and detached-object decisions.
+        if trackUncertainty, depth == nil || !skipDepthLookaheadWithMap {
             depthTrigger = Self.detectUncertainty(
                 hasActiveBystander: recentBystander,
                 labels: labels,

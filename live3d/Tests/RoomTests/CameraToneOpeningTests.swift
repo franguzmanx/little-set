@@ -3,6 +3,50 @@ import XCTest
 @testable import LiveSplat
 
 final class CameraToneOpeningTests: XCTestCase {
+    func testLateralOpeningNeedsOneClearSideAndStableExposure() {
+        let base = camera()
+        var codes = [UInt8](repeating: 175, count: base.codes.count)
+        for column in [0, 30] {
+            for row in 0..<12 {
+                let start = row * 32 + column
+                codes[start] = 245
+                codes[start + 1] = 245
+            }
+            let sample = CaptureLuma.Sample(codes: codes, matte: base.matte, sRGB: true)
+            var reading = CameraToneOpening()
+            reading.observe(sample, metadata: [:], at: 0)
+            XCTAssertEqual(reading.lateralOpening, column == 0)
+            XCTAssertFalse(reading.validFrame)
+            let empty = CaptureLuma.Sample(codes: codes, matte: Array(repeating: 0, count: codes.count), sRGB: true)
+            var waiting = CameraToneOpening()
+            waiting.observe(empty, metadata: [:], at: 0)
+            XCTAssertEqual(waiting.lateralOpening, column == 0)
+            XCTAssertFalse(waiting.validFrame)
+            XCTAssertFalse(waiting.admitsCheeks)
+            reading.observe(sample, metadata: ["AWBStable": 0], at: 0.05)
+            XCTAssertFalse(reading.lateralOpening)
+        }
+    }
+
+    func testWindowCanBeLocatedWhileAWBIsSettlingWithoutAdmittingColor() {
+        var opening = CameraToneOpening()
+        let base = camera()
+        var codes = base.codes
+        for row in 0..<12 {
+            codes[row * 32] = 241
+            codes[row * 32 + 1] = 241
+        }
+        let sample = CaptureLuma.Sample(codes: codes, matte: base.matte, sRGB: true)
+        opening.observe(sample, metadata: ["AWBStable": 0], at: 0)
+        XCTAssertTrue(opening.brightOpening(onRight: false))
+        XCTAssertFalse(opening.brightOpening(onRight: true))
+        XCTAssertFalse(opening.validFrame)
+        opening.observe(sample, metadata: ["AEAverage": 20, "AETarget": 200], at: 0.1)
+        XCTAssertFalse(opening.brightOpening(onRight: false))
+        opening.suspend()
+        XCTAssertFalse(opening.brightOpening(onRight: false))
+    }
+
     private func camera(shift: Int = 0, left: Int = 10, dark: Bool = false) -> CaptureLuma.Sample {
         var codes = [UInt8](), mask = [UInt8]()
         for y in 0..<18 {
@@ -42,6 +86,43 @@ final class CameraToneOpeningTests: XCTestCase {
         XCTAssertFalse(opening.admitsStartupPair)
         opening.observe(camera(), metadata: ["AEAverage": 40,"AETarget": 200], at: 0.12)
         XCTAssertFalse(opening.admitsStartupPair)
+    }
+
+    func testBackgroundGrainRequiresStablePairsWithoutOpeningToneOrFaceReads() {
+        let steady = ["AEAverage": 200.0, "AETarget": 200, "AGC": 256]
+        func empty(_ shift: Int = 0) -> CaptureLuma.Sample {
+            let sample = camera(shift: shift)
+            return .init(codes: sample.codes, matte: Array(repeating: 0, count: sample.codes.count), sRGB: false)
+        }
+        var opening = CameraToneOpening()
+        opening.observe(empty(), metadata: steady, at: 0)
+        XCTAssertFalse(opening.admitsBackgroundGrain)
+        opening.observe(empty(), metadata: steady, at: 0.04)
+        XCTAssertTrue(opening.admitsBackgroundGrain)
+        XCTAssertFalse(opening.validFrame)
+        XCTAssertFalse(opening.admitsStartupPair)
+        XCTAssertFalse(opening.admitsCheeks)
+        XCTAssertFalse(opening.settled)
+        opening.observe(empty(4), metadata: steady, at: 0.08)
+        XCTAssertFalse(opening.admitsBackgroundGrain, "A pan can retain the same histogram")
+        opening.observe(empty(4), metadata: steady, at: 0.12)
+        XCTAssertTrue(opening.admitsBackgroundGrain)
+        opening.observe(empty(4), metadata: ["AEAverage": 100, "AETarget": 200, "AGC": 256], at: 0.16)
+        XCTAssertFalse(opening.admitsBackgroundGrain)
+        opening.observe(empty(4), metadata: steady, at: 0.20)
+        XCTAssertFalse(opening.admitsBackgroundGrain, "A pair cannot cross an AE excursion")
+        opening.observe(empty(4), metadata: steady, at: 0.24)
+        XCTAssertTrue(opening.admitsBackgroundGrain)
+        opening.observe(empty(4), metadata: ["AWBStable": 0, "AGC": 256], at: 0.28)
+        XCTAssertFalse(opening.admitsBackgroundGrain)
+        opening.observe(empty(4), metadata: steady, at: 0.32)
+        XCTAssertFalse(opening.admitsBackgroundGrain, "A pair cannot cross an AWB excursion")
+        opening.observe(empty(4), metadata: steady, at: 0.36)
+        XCTAssertTrue(opening.admitsBackgroundGrain)
+        opening.observe(empty(4), metadata: ["AGC": 512], at: 0.40)
+        XCTAssertFalse(opening.admitsBackgroundGrain)
+        opening.observe(camera(shift: 4), metadata: steady, at: 0.44)
+        XCTAssertFalse(opening.admitsBackgroundGrain, "An opaque presenter uses normal admission")
     }
 
     func testSilhouetteChangesAllowCheeksOnlyAfterSettlingWithStableHardware() {
@@ -210,6 +291,20 @@ final class CameraToneOpeningTests: XCTestCase {
         }
         XCTAssertEqual(usbGrain.source,"settled-flat-pairs")
         XCTAssertGreaterThan(usbGrain.rms,0.3)
+        // The background-only gate can seed an atlas while tone still awaits a person.
+        let plate = camera()
+        let empty = CaptureLuma.Sample(codes: plate.codes, matte: Array(repeating: 0, count: plate.codes.count), sRGB: true)
+        let emptyMask = CIImage(color: .black).cropped(to: bounds)
+        var opening = CameraToneOpening()
+        var background = CameraGrain()
+        for i in 0..<18 {
+            opening.observe(empty, metadata: ["AGC": 800], at: Double(i) / 30)
+            _ = background.apply(to: room, camera: frames[i % 2], people: emptyMask, frame: i,
+                                 vignette: 0, protectToe: true, valid: false, reportedGain: opening.gain,
+                                 context: context, settled: false, provisionalBackground: opening.admitsBackgroundGrain)
+        }
+        XCTAssertFalse(opening.settled)
+        XCTAssertGreaterThan(background.appliedRMS, 0.3)
         // Settled pairs with reported gain calibrate and stay smooth across gain changes.
         for i in 36..<65 { feed(i,true,800) }
         XCTAssertEqual(grain.source,"settled-flat-pairs")

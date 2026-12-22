@@ -6,6 +6,7 @@ struct CameraToneOpening {
     private(set) var settled = false
     private(set) var validFrame = false
     private(set) var steadyPair = false
+    private(set) var admitsBackgroundGrain = false
     var admitsStartupPair: Bool {
         steadyPair && (reason == "stable" || reason == "mask" || reason == "motion")
     }
@@ -25,9 +26,19 @@ struct CameraToneOpening {
     private var aeExcursionCount = 0
     private var mask: [UInt8] = []
     private var levels: [Double] = []
+    private var backgroundGrainLevels: [Double]?
     private var metered = false
     private var previous: CaptureLuma.Sample?
+    private(set) var brightBackground = false
+    private(set) var lateralOpening = false
     private var resuming = false
+
+    // This only corroborates a repeated rim vote. The location of a bright
+    // patch can be measured before white balance settles, unlike its colour.
+    func brightOpening(onRight: Bool) -> Bool {
+        guard reason != "AE", reason != "motion", reason != "person" else { return false }
+        return previous?.brightOpening(onRight: onRight) == true
+    }
 
     /// The app stopped the camera itself (its window went out of view). What was
     /// settled stays in use; new measurements wait until the camera is steady again.
@@ -51,6 +62,7 @@ struct CameraToneOpening {
                 // room orientation, grain, or exposure.
                 count = 0
                 since = time
+                backgroundGrainLevels = nil
             }
         }
         lastTime = time
@@ -72,8 +84,13 @@ struct CameraToneOpening {
         }
         validFrame = false
         steadyPair = false
+        admitsBackgroundGrain = false
+        let precedingBackgroundLevels = backgroundGrainLevels
+        backgroundGrainLevels = nil
         let preceding = previous
         previous = sample
+        brightBackground = false
+        lateralOpening = false
         gain = (metadata["AGC"] ?? metadata["iso"]).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         let awbStable = metadata["AWBStable"].map { $0 != 0 } ?? true
         cameraCCT = awbStable ? metadata["CCT"].flatMap { (1800...20000).contains($0) ? $0 : nil } : nil
@@ -87,31 +104,59 @@ struct CameraToneOpening {
             awbGainRatio = nil
         }
         guard awbStable else { count = 0; reason = "AWB"; return }
-        guard let sample, sample.codes.count == sample.matte.count,
-              sample.matte.filter({ $0 >= 250 }).count >= 24 else { count = 0; reason = "person"; return }
+        guard let sample, sample.codes.count == sample.matte.count else { count = 0; reason = "person"; return }
         guard ratio.map({ $0 > 0 && abs(log2($0)) <= 0.25 }) ?? true else { count = 0; reason = "AE"; return }
         // Background quantiles also catch an unlabelled exposure ramp. Require
         // resolved signal; a stream of identical black frames cannot qualify.
         let background = sample.codes.indices.compactMap { sample.matte[$0] <= 5 ? sample.codes[$0] : nil }.sorted()
         guard background.count >= 32, background[3 * background.count / 4] > 5 else { count = 0; reason = "dark-or-covered"; return }
+        // The room is observable before somebody sits down. A bright opening
+        // must extend into a well-lit area, even when the lid is in shadow.
+        if sample.knownTransfer && background[3 * background.count / 4] >= 160 {
+            lateralOpening = sample.brightOpening(onRight: false) != sample.brightOpening(onRight: true)
+        }
         var current = [Double(background[background.count / 2]), Double(background[3 * background.count / 4])]
         if let gain { current.append(gain) }
-        let steadyLevels = current.count == levels.count && zip(current, levels).allSatisfy {
-            abs(log2(max(1e-6, $0.0) / max(1e-6, $0.1))) <= 1.0 / 8
-        }
-        let steadyMask = Self.sameSilhouette(mask, sample.matte)
-        // Percentiles alone cannot distinguish a stationary wall from a pan
-        // across a wall of the same brightness. Compare corresponding clear rays.
-        var changed = 0, clear = 0
-        if let preceding, preceding.codes.count == sample.codes.count {
-            for i in sample.codes.indices where max(sample.matte[i], preceding.matte[i]) <= 5 {
-                let old = Int(preceding.codes[i])
-                if abs(Int(sample.codes[i]) - old) > max(4, old / 16) { changed += 1 }
-                clear += 1
+        func sameLevels(as reference: [Double]) -> Bool {
+            current.count == reference.count && zip(current, reference).allSatisfy {
+                abs(log2(max(1e-6, $0.0) / max(1e-6, $0.1))) <= 1.0 / 8
             }
         }
-        let motion = clear < 32 || changed * 3 > clear
+        // Percentiles alone cannot distinguish a stationary wall from a pan
+        // across a wall of the same brightness. Compare corresponding clear rays.
+        func backgroundMoved() -> Bool {
+            var changed = 0, clear = 0
+            if let preceding, preceding.codes.count == sample.codes.count {
+                for i in sample.codes.indices where max(sample.matte[i], preceding.matte[i]) <= 5 {
+                    let old = Int(preceding.codes[i])
+                    if abs(Int(sample.codes[i]) - old) > max(4, old / 16) { changed += 1 }
+                    clear += 1
+                }
+            }
+            return clear < 32 || changed * 3 > clear
+        }
+        guard sample.matte.filter({ $0 >= 250 }).count >= 24 else {
+            // An empty scene can supply grain without admitting exposure or colour fits.
+            if let precedingBackgroundLevels, sameLevels(as: precedingBackgroundLevels), !backgroundMoved() {
+                admitsBackgroundGrain = true
+                backgroundGrainLevels = precedingBackgroundLevels
+            } else {
+                backgroundGrainLevels = current
+            }
+            count = 0
+            reason = "person"
+            return
+        }
+        let steadyLevels = sameLevels(as: levels)
+        let steadyMask = Self.sameSilhouette(mask, sample.matte)
+        let motion = backgroundMoved()
         steadyPair = steadyLevels && !motion
+        // The first frame has no predecessor. Let a broad bright background
+        // corroborate the ambient sensor before the initial room is chosen.
+        let firstSample = preceding == nil && !settled
+        brightBackground = (firstSample || steadyPair) && sample.knownTransfer
+            && background[background.count / 2] >= 160
+        if !firstSample && !steadyPair { lateralOpening = false }
         if count == 0 || metered != (ratio != nil) || !steadyLevels || !steadyMask || motion {
             reason = motion ? "motion" : !steadyMask ? "mask" : "exposure"
             count = 0

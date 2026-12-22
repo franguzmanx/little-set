@@ -164,6 +164,61 @@ final class RealismCandidateTests: XCTestCase {
         XCTAssertGreaterThan(RoomRealism.daylight(9), RoomRealism.daylight(-2))
     }
 
+    func testWindowReadsClassIDsBeforeResizingAndProtectsBrightWalls() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data([0, 1, 5, 6])
+        let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData))
+        let labels = try XCTUnwrap(CGImage(width: 4, height: 1, bitsPerComponent: 8, bitsPerPixel: 8,
+            bytesPerRow: 4, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let file = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(file, labels, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(file))
+        let mask = try XCTUnwrap(RoomRealism.glassMask(url: url, glassID: 0))
+            .transformed(by: CGAffineTransform(scaleX: 64, y: 128))
+        let base = solid(1)
+        let light = RoomRealism.window(base, plate: solid(2), missing: 0.5, mask: mask,
+                                       tint: [0.75, 1, 1.25])
+        XCTAssertEqual(read(light, 32), 1.75, accuracy: 0.002)
+        for x in [96, 160, 224] {
+            XCTAssertEqual(read(light, x), 1, accuracy: 0.002)
+        }
+        let cloudy = RoomRealism.window(base, plate: solid(1), missing: 0, mask: mask,
+                                        level: 1, sky: [0.8, 1, 1.2])
+        XCTAssertLessThan(read(cloudy, 32), 0.9)
+        XCTAssertEqual(read(cloudy, 160), 1, accuracy: 0.002)
+    }
+
+    func testDimWindowRollsOffDaylightWithoutDimmingPracticalLights() {
+        func output(_ day: CGFloat, lamp: CGFloat = 0.2, mask: CIImage? = nil,
+                    shade: Double = 1) -> Float {
+            read(RoomRealism.window(solid(day * 0.7 + lamp), plate: solid(day), missing: 0.4,
+                                    mask: mask, level: 0.7, shade: shade))
+        }
+        XCTAssertEqual(output(0.1), 0.27, accuracy: 0.001)
+        XCTAssertEqual(output(0, lamp: 1), 1, accuracy: 0.001)
+        XCTAssertEqual(output(4, lamp: 0.7) - output(4), 0.5, accuracy: 0.002)
+        XCTAssertGreaterThan(output(4), output(2))
+        XCTAssertLessThan(output(4), output(4, shade: 0) * 0.5)
+        XCTAssertEqual(output(4), output(4, mask: solid(1)), accuracy: 0.001)
+        XCTAssertGreaterThan(output(0.8, mask: solid(0)), 0.68)
+        XCTAssertEqual(output(4, shade: 0.5), (output(4, shade: 0) + output(4)) / 2, accuracy: 0.002)
+    }
+
+    func testSplitNightPlatesRecoverGlassWithoutLiftingTheFrame() throws {
+        let pane = CGRect(x: 0, y: 0, width: 128, height: 128)
+        let sky = solid(0.025).cropped(to: pane).composited(over: solid(0))
+        let lamp = solid(0).cropped(to: pane).composited(over: solid(0.2))
+        let mask = try XCTUnwrap(RoomRealism.splitGlass(sky: sky, lamp: lamp, context: ctx))
+        let dusk = RoomRealism.window(solid(1), plate: solid(1), missing: 0, mask: mask,
+                                      level: 0.8, daylight: 0.5)
+        XCTAssertEqual(read(dusk, 40), 0.6, accuracy: 0.001)
+        XCTAssertEqual(read(dusk, 200), 1, accuracy: 0.001)
+        let dark = try XCTUnwrap(RoomRealism.splitGlass(sky: solid(0), lamp: solid(0), context: ctx))
+        XCTAssertEqual(read(dark), 0)
+    }
+
     func testExposurePlateCannotIntroduceWhiteFringeAtNativeFingerEdges() throws {
         let width = 2016, height = 1512
         let rect = CGRect(x: 0, y: 0, width: width, height: height)

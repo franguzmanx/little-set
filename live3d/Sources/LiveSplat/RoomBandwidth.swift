@@ -437,8 +437,10 @@ enum RoomBandwidth {
         var flatPixels: [Int] = []
         var brightnessBands = SIMD3<Double>.zero
         var midEdgeEnergy = 0.0
+        // Negative values mark brightness bands without enough flat pixels.
+        var bandNoise = SIMD3<Double>(repeating: -1)
 
-        func cameraReading(sensor: SIMD3<Double>) -> Reading {
+        func cameraReading(sensor: SIMD3<Double>, measured: SIMD3<Double>? = nil) -> Reading {
             let support = brightnessBands.sum()
             guard support > 0 else { return self }
             let mix = brightnessBands / support
@@ -457,7 +459,14 @@ enum RoomBandwidth {
             let fine = sharp * midEdgeEnergy
             let fineVariance = (2 / Double.pi) * pow(0.80 / 0.872, 2) * max(0, excess)
             let edge = midEdgeEnergy > 0 ? sqrt(max(0, fine*fine - fineVariance))/midEdgeEnergy : sharp
-            return Reading(sharp: edge, noise: residual)
+            var bandNoise = self.bandNoise
+            if let measured {
+                for band in 0..<3 where measured[band] >= 0 {
+                    let noise = 0.872 * measured[band]
+                    bandNoise[band] = bandNoise[band] >= 0 ? min(bandNoise[band], noise) : noise
+                }
+            }
+            return Reading(sharp: edge, noise: residual, midEdgeEnergy: midEdgeEnergy, bandNoise: bandNoise)
         }
     }
 
@@ -587,7 +596,7 @@ enum RoomBandwidth {
             guard flatCount > 30 else { return nil }
 
             var high = 0.0, mid = 0.0, sum = 0.0, power = 0.0, count = 0
-            var bands = SIMD3<Double>.zero
+            var bands = SIMD3<Double>.zero, bandSum = SIMD3<Double>.zero, bandPower = SIMD3<Double>.zero
 
             // Pass 2: Sparse exact separable blurs ONLY at selected edge pixels (top 10% of samples).
             scratch.vRowA.withUnsafeMutableBufferPointer { vABuf in
@@ -675,6 +684,8 @@ enum RoomBandwidth {
             guard mid > 80, high > 0 else { return nil }
 
             // Pass 3: Sparse exact separable blur (sigma = 1.0, radius = 3) ONLY at flat pixels.
+            let estimateShadows = !person && CameraGrain.robustShadows
+            var shadowResiduals = [Float]()
             scratch.vRowA.withUnsafeMutableBufferPointer { vABuf in
                 guard let vA = vABuf.baseAddress else { return }
                 let noiseW = noiseHalf
@@ -709,7 +720,11 @@ enum RoomBandwidth {
                             sum += residual
                             power += residual * residual
                             count += 1
-                            if person { bands[lv < 96 ? 0 : lv < 144 ? 1 : 2] += 1 }
+                            let band = lv < 96 ? 0 : lv < 144 ? 1 : 2
+                            if estimateShadows && band == 0 { shadowResiduals.append(abs(lv - nb)) }
+                            bands[band] += 1
+                            bandSum[band] += residual
+                            bandPower[band] += residual * residual
                         }
                     }
                     pos = rowEnd
@@ -718,8 +733,19 @@ enum RoomBandwidth {
 
             guard count > 30 else { return nil }
             let n = Double(count)
+            var bandNoise = SIMD3<Double>(repeating: -1)
+            for band in 0..<3 where bands[band] > 30 {
+                let mean = bandSum[band] / bands[band]
+                bandNoise[band] = sqrt(max(0, bandPower[band] / bands[band] - mean*mean))
+            }
+            // A few dark edges can dominate mean square residual, driving
+            // smooth shadows to zero grain. Estimate sigma from median |X|.
+            if shadowResiduals.count >= 128 {
+                bandNoise.x = Double(median(shadowResiduals)) / 0.67448975
+            }
             return Reading(sharp: high / mid, noise: sqrt(max(0, power / n - pow(sum / n, 2))),
-                           flatPixels: selected, brightnessBands: bands, midEdgeEnergy: mid / Double(edgeCount))
+                           flatPixels: selected, brightnessBands: person ? bands : .zero,
+                           midEdgeEnergy: mid / Double(edgeCount), bandNoise: bandNoise)
         }
     }
 
@@ -749,6 +775,31 @@ enum RoomBandwidth {
             let sharp = sqrt(baseSharp*baseSharp + weight * max(0, grained.sharp*grained.sharp - bare.sharp*bare.sharp))
             return (sharp, probeRMS*sqrt(weight))
         }
+
+        func grainLimits(camera: Reading, cleanup: Double) -> SIMD3<Double> {
+            var limits = SIMD3<Double>(repeating: .infinity)
+            for band in 0..<3 {
+                let target = camera.bandNoise[band], before = bare.bandNoise[band], after = grained.bandNoise[band]
+                guard target >= 0, before >= 0, after >= 0 else { continue }
+                let response = after*after - before*before
+                guard response > 0.01 else { continue }
+                let cleanedNoise = cleaned?.bandNoise[band] ?? -1
+                let baseline = cleanedNoise >= 0 ? before + cleanup*(cleanedNoise-before) : before
+                // Below a quantization RMS, let the calibrated sensor set
+                // the shadow grain instead of subtracting display rounding.
+                if band == 0, CameraGrain.smoothShadows, target > 0, baseline <= 1 / sqrt(12.0) {
+                    limits.x = probeRMS
+                    continue
+                }
+                // The bare 8-bit probe includes rounding from the display
+                // conversion. The floating-point plate precedes that step.
+                let roundingPower = band == 0 && CameraGrain.accountForRounding
+                    ? (77.0*77 + 150.0*150 + 29.0*29) / (256.0*256*12) * (0.872*0.872) : 0
+                let available = max(0, target*target - max(0, baseline*baseline - roundingPower))
+                limits[band] = probeRMS * sqrt(min(1, available/response))
+            }
+            return limits
+        }
     }
 
     // Samples run from the strongest detail recovery at the optical floor to
@@ -756,9 +807,36 @@ enum RoomBandwidth {
     struct Reference {
         let points: [Point]
         private let neutralPoints: [Point]
+        private let detailPoints: [Point]
         init(points: [Point]) {
             self.points = points
-            neutralPoints = points.filter { $0.detail == 0 }
+            let neutral = points.filter { $0.detail == 0 }
+            neutralPoints = neutral
+            detailPoints = points.reversed().filter { $0.blur == neutral.first?.blur }
+        }
+
+        func grainLimits(at radius: Double, detail: Double, cleanup: Double, camera: Reading) -> SIMD3<Double> {
+            let trials = detail > 0 ? detailPoints : neutralPoints
+            let value: (Point) -> Double = detail > 0 ? { $0.detail } : { $0.blur }
+            let target = detail > 0 ? detail : radius
+            guard var lower = trials.first else { return SIMD3(repeating: .infinity) }
+            for upper in trials.dropFirst() {
+                if target <= value(upper) {
+                    let a = lower.grainLimits(camera: camera, cleanup: cleanup)
+                    let b = upper.grainLimits(camera: camera, cleanup: cleanup)
+                    let span = value(upper) - value(lower)
+                    let share = span > 0 ? min(1, max(0, (target - value(lower)) / span)) : 0
+                    if share == 0 { return a }
+                    if share == 1 { return b }
+                    var result = SIMD3<Double>(repeating: .infinity)
+                    for band in 0..<3 where a[band].isFinite && b[band].isFinite {
+                        result[band] = a[band] + share * (b[band] - a[band])
+                    }
+                    return result
+                }
+                lower = upper
+            }
+            return lower.grainLimits(camera: camera, cleanup: cleanup)
         }
 
         func neutral(at radius: Double, noise: Double) -> (sharp: Double, noise: Double, cleanup: Double, amplitude: Double)? {
@@ -814,6 +892,9 @@ enum RoomBandwidth {
             var a = response(previous)
             var closest = (point: previous, response: a)
             for point in points.dropFirst() {
+                // Once the unsharpened plate is already soft enough, a higher
+                // fine/mid ratio at larger radii cannot mean recovered detail.
+                if previous.detail == 0 && max(a.sharp, a.fine) <= target { break }
                 let b = response(point)
                 let next = max(b.sharp, b.fine)
                 let best = max(closest.response.sharp, closest.response.fine)
@@ -862,9 +943,18 @@ enum RoomBandwidth {
                 let band = tolerance * middle
                 return min(middle + band, max(middle - band, held))
             }
+            var bands = SIMD3<Double>(repeating: -1)
+            for band in 0..<3 {
+                let observed = recentSamples.map { $0.bandNoise[band] }.filter { $0 >= 0 }
+                if observed.count >= 3 {
+                    let previous = median?.bandNoise[band]
+                    bands[band] = center(observed, held: previous.flatMap { $0 >= 0 ? $0 : nil }, tolerance: 0.06)
+                }
+            }
             median = Reading(sharp: center(recentSamples.map(\.sharp), held: median?.sharp, tolerance: 0.025),
                              noise: center(recentSamples.map(\.noise), held: median?.noise, tolerance: 0.06),
-                             midEdgeEnergy: center(recentSamples.map(\.midEdgeEnergy), held: median?.midEdgeEnergy, tolerance: 0.025))
+                             midEdgeEnergy: center(recentSamples.map(\.midEdgeEnergy), held: median?.midEdgeEnergy, tolerance: 0.025),
+                             bandNoise: bands)
         }
     }
 

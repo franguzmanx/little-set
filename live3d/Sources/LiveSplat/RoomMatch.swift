@@ -1,5 +1,6 @@
 // Relative cheek illumination supplies direction to the room light.
 import CoreImage
+import CryptoKit
 import Foundation
 import simd
 import Vision
@@ -105,6 +106,29 @@ struct RoomMatch {
 /// The first second of valid camera time sets the orientation for this session,
 /// then locks irreversibly so the room never flips mid-call.
 struct RoomOrientation {
+    // The existing cheek meter waits for exposure to settle. A strong, repeated
+    // rim can pick the initial window earlier, independently of absolute gain.
+    private var rimStart: Double?
+    private var rimVote = 0
+    private var rimSamples = 0
+    private var rimTime = -Double.infinity
+    var confirmedRim: Int? { abs(rimVote) == 3 ? rimVote / 3 : nil }
+
+    mutating func observeRim(at time: Double, measure: () -> Int?) {
+        guard !locked, time.isFinite, rimSamples < 4 else { return }
+        if rimStart == nil { rimStart = time }
+        guard let rimStart, (0...0.6).contains(time - rimStart), time - rimTime >= 0.05 else { return }
+        rimTime = time
+        rimSamples += 1
+        guard let vote = measure() else { return }
+        if vote * rimVote < 0 {
+            rimSamples = 4
+            return
+        }
+        rimVote += vote
+        if abs(rimVote) == 3 { lock() }
+    }
+
     static let decideSeconds = 1.0
     private var start: Double?
     private var lastTick: Double?
@@ -122,6 +146,7 @@ struct RoomOrientation {
     func mirror(forKeyX key: Double) -> Bool? {
         guard locked else { return nil }
         guard abs(key) > StateRule.softSide else { return false }
+        if let confirmedRim { return Double(confirmedRim) * key < 0 }
         let opposite = key > 0 ? leftSeconds : rightSeconds
         let same = key > 0 ? rightSeconds : leftSeconds
         return opposite >= Self.decideSeconds / 2 && opposite >= 3 * same
@@ -174,23 +199,30 @@ struct RoomOrientation {
 /// only eligible when the artwork can be inspected. Book spines can be vertical.
 enum RoomPrint {
     private static let lock = NSLock()
-    private static var cache: [String: Bool] = [:]
+    // The signed package can seed the same cache with artwork already checked
+    // by Vision. A replacement in the same directory must earn its own result.
+    private static var cache: [Data: Bool] = {
+        let checked = Bundle.main.object(forInfoDictionaryKey: "LSMirrorSafeArtworkSHA256") as? [Data] ?? []
+        return Dictionary(uniqueKeysWithValues: Set(checked).map { ($0, true) })
+    }()
 
     static func permitsMirror(in directory: URL) -> Bool {
-        let key = directory.standardizedFileURL.path
+        guard let url = RoomCatalog.beautyURL(in: directory),
+              let bytes = try? Data(contentsOf: url) else { return false }
+        let key = Data(SHA256.hash(data: bytes))
         lock.lock()
         if let cached = cache[key] { lock.unlock(); return cached }
         lock.unlock()
 
-        let allowed = inspect(in: directory)
+        guard let art = CIImage(data: bytes) else { return false }
+        let allowed = inspect(art)
         lock.lock()
         cache[key] = allowed
         lock.unlock()
         return allowed
     }
 
-    private static func inspect(in directory: URL) -> Bool {
-        guard let url = RoomCatalog.beautyURL(in: directory), let art = CIImage(contentsOf: url) else { return false }
+    private static func inspect(_ art: CIImage) -> Bool {
         let context = CIContext()
         let maxSide = max(art.extent.width, art.extent.height)
         let scale = maxSide > 1024 ? 1024 / maxSide : 1.0

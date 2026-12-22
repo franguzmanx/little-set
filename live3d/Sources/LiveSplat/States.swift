@@ -27,6 +27,8 @@ struct LightSeen {
     var side: Double            // lit side against shadow side of the person, (R - L) / (R + L), + = from the set's right
     
     var sunAlt: Double          // degrees over the horizon, from date, clock and the time zone's place
+    var observedDaylight = false
+    var daylight: Double { observedDaylight ? 1 : RoomRealism.daylight(sunAlt) }
 }
 
 /// The rule, as one table. Every threshold has a name and a source. `ramp` goes from 0 at the first number to 1 at the second.
@@ -74,6 +76,21 @@ enum StateRule {
         return kelvin.map { ramp(mired($0),mired(warmK),mired(bulbK)) } ?? 0
     }
 
+    // The lid can be shaded even when the camera sees a sunlit window.
+    // Require a matching rim and opening, or corroborate bright, diffuse
+    // ambient light with a broad, bright background in the camera itself.
+    static func observedDaylight(_ seen: LightSeen, window: Bool, brightRoom: Bool,
+                                 lateralOpening: Bool = false) -> Bool {
+        guard let kelvin = seen.roomK, (bulbK...7200).contains(kelvin) else { return false }
+        if window { return true }
+        // With an opening on one side a shaded lid is a poor illuminance
+        // reference. Require wider camera support for cool monitor-like light.
+        if lateralOpening, (seen.lux ?? 0) > 0, kelvin >= warmKFull, kelvin <= 6200 || brightRoom {
+            return true
+        }
+        return brightRoom && (seen.lux ?? 0) >= dayLux && kelvin >= warmKFull
+    }
+
     /// Preserve the authored lighting period when a set provides fewer recipes than the clock distinguishes.
     static func recipe(for state: String, available: [String]) -> String {
         if available.contains(state) { return state }
@@ -89,31 +106,35 @@ enum StateRule {
         var daylight = 1.0, golden = 0.0, clear = 0.0
         if let lux = s.lux {
             let lit = ramp(lux, dimLux, dayLux)
-            clear = ramp(lux, sunLux, sunLuxFull) * ramp(s.sunAlt, highSun, highSunFull)
+            let highSunWeight = s.observedDaylight ? 1 : ramp(s.sunAlt, highSun, highSunFull)
+            clear = ramp(lux, sunLux, sunLuxFull) * highSunWeight
             if let kelvin = s.roomK {
                 let white = mired(kelvin)
                 let warm = ramp(white, mired(warmK), mired(warmKFull))
-                // Only adjust the horizon crossover near or below sunset/sunrise.
-                // Once the sun is clearly above the horizon (>= 2 deg), dim indoor
-                // lux selects overcast rather than night or blue hour.
-                if abs(s.sunAlt) < clockMargin && s.sunAlt < 2.0 {
+                if abs(s.sunAlt) < clockMargin {
                     // Below the horizon, a cool computer monitor alone should not
                     // fabricate daylight; require daylight-band CCT (<= 6200 K) or bright lux.
                     let plausibleDaylight = s.sunAlt >= horizon.0 || kelvin <= 6200 || lux >= 1000
-                    up = max(up, plausibleDaylight ? (1 - warm) : 0) * lit
+                    up = max(up, plausibleDaylight ? (1 - warm) : 0)
                 }
                 // High sun with warm tungsten/LED room light (< 5000 K) is indoor
                 // lighting, not direct sun; roll daylight down toward overcast.
-                let indoorWarm = s.sunAlt >= lowSunGone ? warm : 0
+                let indoorWarm = s.observedDaylight || s.sunAlt >= lowSunGone ? warm : 0
                 daylight = lit * ramp(white, mired(6500), mired(5500)) * (1 - indoorWarm)
                 golden = available.contains("golden hour") ? (1 - ramp(s.sunAlt, lowSun, lowSunGone)) * warm * lit : 0
             } else {
-                // Dark room where ALS cannot resolve chromaticity: still honour lux.
-                if abs(s.sunAlt) < clockMargin && s.sunAlt < 2.0 { up *= lit }
                 daylight = lit
             }
+            // Dim indoor light can't locate sunset. Crossfade over the low-sun
+            // interval instead of switching the entire room at a fixed altitude.
+            let dimDay = ramp(s.sunAlt, 0, lowSun)
+            up = lit * up + (1 - lit) * dimDay
         }
 
+        if s.observedDaylight {
+            up = 1
+            golden = 0
+        }
         var result: [String: Double] = [:]
         func add(_ name: String, _ share: Double) {
             guard share > 0 else { return }
@@ -137,8 +158,10 @@ struct LightFade {
     let decay: Double
     let travel: Double
 
-    init(seconds: Double) {
-        let t = min(0.1, max(0, seconds)) / 0.65
+    init(seconds: Double, windowLight: Bool = false) {
+        // A confirmed window already has a side and a visible source. Settle
+        // that change in about one second, keeping the same two-stage easing.
+        let t = min(0.1, max(0, seconds)) / (windowLight ? 0.24 : 0.65)
         decay = exp(-t)
         travel = t * decay
     }
@@ -154,6 +177,8 @@ final class StateMix {
     var recipeFileWatch: DispatchSourceFileSystemObject?
     var recipeDirectoryWatch: DispatchSourceFileSystemObject?
     private static func env(_ n: String) -> String? { ProcessInfo.processInfo.environment[n] }
+    private static let replayCeilingLamp = ProcessInfo.processInfo.arguments.contains("--headless")
+        && env("LS_TEST_SERIE23_CEILING_LAMP") == "1"
     struct Fixture {
         let name: String, at: Int, level: CGFloat, mired: Double, baked: Double?, sun: Bool, lit: Bool
         var source: SeatSource? = nil
@@ -174,6 +199,39 @@ final class StateMix {
     // Old photo packs can lose all detail behind glass at night.
     private(set) var recoverNightView = false
     private(set) var photoRoom = false
+    private var legacyOvercastLamp: Int?
+    private(set) var windowShade = 0.0
+    private var shadeTarget = 0.0
+
+    // The clock predicts a daylight exterior, not the strength of the key
+    // at the desk. Require a measured, evenly lit face and a dim room.
+    func diffuseWindowShade(_ seen: LightSeen) -> Double {
+        // A hand crossing the opening can invalidate its instantaneous vote.
+        // Follow the committed mix and sustained cheek direction instead.
+        guard photoRoom, personOn, forced == nil,
+              let side = direction.accepted, let lux = seen.lux, lux > 0,
+              let overcast = applied["overcast"] else { return 0 }
+        let lateral = StateRule.ramp(abs(side), StateRule.softSide, StateRule.hardSide)
+        let bright = StateRule.ramp(lux, StateRule.dimLux, StateRule.dayLux)
+        return overcast * (1 - lateral) * (1 - bright)
+    }
+
+    func stepWindowShade(seconds: Double) {
+        guard windowShade != shadeTarget else { return }
+        windowShade += (shadeTarget - windowShade) * -expm1(-min(0.1, max(0, seconds)) / 0.4)
+        if abs(shadeTarget - windowShade) < 0.005 { windowShade = shadeTarget }
+    }
+
+    // The practical and its reflection are baked into the same photo plate.
+    // In diffuse neutral light, ease off that plate by at most 1/6 stop and
+    // keep half the warm offset relative to the room's camera white.
+    func diffuseLamp(level: CGFloat, mired: Double, camera: Double, kelvin: Double) -> (CGFloat, Double) {
+        let neutral = StateRule.ramp(kelvin, StateRule.warmKFull, StateRule.warmK)
+        let amount = shadeTarget * neutral
+        let balanced = mired - 0.5 * amount * max(0, mired - camera)
+        let correction = Self.replayCeilingLamp ? amount * max(0, balanced - 1e6 / 5100) : 0
+        return (level * (1 - 0.11 * amount), balanced - correction)
+    }
     var segmentation: CIImage?
     var glassBoost: Double = 1
     var fixtures: [Fixture] = [], states: [String: Recipe] = [:], names: [String] = []
@@ -226,6 +284,7 @@ final class StateMix {
     }
 
     var interior = [String:Recipe]()
+    var windowLight: Recipe?
     var targetRecipe: Recipe?
     var openedDirection = false
     private var filteredSide: Double?
@@ -239,7 +298,14 @@ final class StateMix {
         guard abs(camNow - camWant) < tolerance, mNow.count == mWant.count else { return false }
         return mNow.indices.allSatisfy { abs(mNow[$0] - mWant[$0]) < tolerance }
     }
-    var key: String { on ? String(format: "c%.1f,", camNow) + fixtures.map { String(format: "%.1f", mNow[$0.at]) }.joined(separator: " ") : "" }
+    var key: String { on ? String(format: "c%.1f,s%.3f,", camNow, windowShade) + fixtures.map { String(format: "%.1f", mNow[$0.at]) }.joined(separator: " ") : "" }
+    // Optical profiling needs the settled light, not all intermediate tints
+    // of a fade. The visible plate still uses the full-precision key above.
+    var sharpnessKey: [Double] {
+        guard on else { return [] }
+        return [(windowShade * 2).rounded(), (camNow / 10).rounded()]
+            + fixtures.map { (mNow[$0.at] / 10).rounded() }
+    }
     var text: String { applied.isEmpty ? "" : " · estado " + applied.sorted { $0.value > $1.value }.map { $0.value > 0.995 ? $0.key : String(format: "%@ %.2f", $0.key, $0.value) }.joined(separator: " + ") + (forced != nil ? " (fijo)" : "") }
 
     func keepCameraLight(from previous: StateMix, reflected: Bool) {
@@ -274,8 +340,11 @@ final class StateMix {
         luxReadings.removeAll()
         roomK = nil
         direction = FaceDirection()
+        windowShade = 0
+        shadeTarget = 0
         openedDirection = false
         interior.removeAll()
+        windowLight = nil
         receivedLocalLight = false
         lastDecision = nil
         lastProposal.removeAll(); proposalVariance = 0
@@ -339,6 +408,17 @@ final class StateMix {
         return sky
     }
 
+    /// The daylight photo already includes the view through the window and
+    /// its cast shadows. Never add it on top of the evening lamp and sky.
+    func windowExposure(rim: Int?, key: Double, kelvin: Double?, visible: (Bool) -> Bool) -> Recipe? {
+        guard forced == nil, personOn,
+              let recipe = states["window light"] ?? (recoverNightView ? states["day"] : nil),
+              let rim, key * Double(rim) > StateRule.softSide,
+              (kelvin ?? StateRule.warmK) >= StateRule.bulbK,
+              visible(rim > 0) else { return nil }
+        return recipe
+    }
+
     /// Dominant horizontal side (+right / -left) of the authored daytime sun or key window.
     func authoredDayKey(mean: [CGFloat]) -> Double? {
         guard let day = states["day"] else { return nil }
@@ -358,7 +438,10 @@ final class StateMix {
         return allPower > 0 ? allMoment / allPower : nil
     }
 
-    func updateDirection(seen: LightSeen, elapsed: Double, mean: [CGFloat], col: [[CGFloat]]) {
+    func updateDirection(seen: LightSeen, elapsed: Double, mean: [CGFloat], col: [[CGFloat]],
+                         backgroundUpperMid: Float? = nil) {
+        shadeTarget = diffuseWindowShade(seen)
+        if !started { windowShade = shadeTarget }
         let authored = blendedRecipe(count: mean.count)
         targetRecipe = authored
         guard forced == nil, personOn, let side = direction.accepted else {
@@ -371,6 +454,34 @@ final class StateMix {
         let previous = filteredSide ?? side
         let filtered = previous + weight * (side - previous)
         filteredSide = filtered
+
+        // A photo pass is an entire exposure, including the skyline and
+        // bounce. Moving its power into another fixture can erase the window.
+        // The orientation already puts the window on the illuminated side.
+        if photoRoom {
+            guard states["day"] != nil, let key = orientationKey(mean: mean),
+                  key * filtered > StateRule.softSide, let kelvin = seen.roomK else { return }
+            let cool = StateRule.ramp(kelvin, StateRule.warmKFull, StateRule.warmK)
+            let strong = StateRule.ramp(abs(filtered), StateRule.hardSide, StateRule.hardSideFull)
+            guard cool * strong > 0 else { return }
+            // A shaded lid can read tens of lux beside a bright window.
+            // Near sunset require broad light outside the matte as well.
+            // Blend whole exposures so white balance follows the new mix.
+            var shares = applied
+            for name in ["overcast", "blue hour"] {
+                guard let fraction = applied[name] else { continue }
+                var shift = fraction * cool * strong
+                if name == "blue hour" {
+                    guard let backgroundUpperMid else { continue }
+                    shift *= StateRule.ramp(Double(backgroundUpperMid), 0.58, 0.8)
+                    shift *= StateRule.ramp(seen.sunAlt, StateRule.nightFall.1, -3)
+                }
+                shares[name] = fraction - shift
+                shares["day", default: 0] += shift
+            }
+            if shares != applied { targetRecipe = blendedRecipe(count: mean.count, shares: shares) }
+            return
+        }
 
         // Soft, evenly lit faces should not sit in front of harsh direct sunbeams.
         // When an authored "overcast" recipe exists, smoothly shift the "day" share
@@ -427,6 +538,12 @@ final class StateMix {
         return (power, (1500...20000).contains(kelvin) ? kelvin : nil)
     }
 
+    private func automaticCameraMired(_ recipe: Recipe, mean: [CGFloat], col: [[CGFloat]]) -> Double {
+        guard let kelvin = seatLight(recipe, mean: mean, col: col).1 else { return PersonLight.neutralM }
+        let shift = 1e6 / kelvin - PersonLight.neutralM
+        return PersonLight.neutralM + min(25, max(-25, shift))
+    }
+
     func decodeRecipes(_ json: [String: Any]?, mean: [CGFloat], col: [[CGFloat]]) -> [String: StateMix.Recipe]? {
         guard let states = json?["states"] as? [String: [String: [String: Double]]], !states.isEmpty else { return nil }
         var defaults = [Double](repeating: PersonLight.neutralM, count: mean.count)
@@ -461,23 +578,51 @@ final class StateMix {
             }
             // A recipe with an explicit camera white point is already balanced.
             // Otherwise give the simulated camera bounded adaptation, as the webcam has.
-            if passes["camera"] == nil, let kelvin=seatLight(recipe, mean: mean, col: col).1 {
-                let shift=1e6/kelvin-PersonLight.neutralM
-                recipe.cam=PersonLight.neutralM+min(25,max(-25,shift))
+            if passes["camera"] == nil {
+                recipe.cam = automaticCameraMired(recipe, mean: mean, col: col)
             }
             recipes[name] = recipe
         }
         recoverNightView = recover
         photoRoom = photo
         glassBoost = max(1, json?["hdr_glass"] as? Double ?? 1)
+        // The photo-room template borrowed the entire night interior as overcast fill.
+        // Match that recipe so a room's authored daytime fixtures keep their levels.
+        if photo, states["day"]?["lamp"] == nil, let nightKelvin = states["night"]?["lamp"]?["kelvin"],
+           states["overcast"] == ["window": ["level": 0.7, "kelvin": 7200],
+                                  "lamp": ["level": 0.7, "kelvin": nightKelvin]] {
+            legacyOvercastLamp = fixtures.first { $0.name == "lamp" }?.at
+        } else {
+            legacyOvercastLamp = nil
+        }
         return recipes
+    }
+
+    func photoOvercast(seen: LightSeen, mean: [CGFloat], col: [[CGFloat]]) -> Recipe? {
+        guard let lamp = legacyOvercastLamp, var recipe = states["overcast"],
+              let lux = seen.lux, let kelvin = seen.roomK else { return nil }
+        let bright = StateRule.ramp(lux, StateRule.dimLux, StateRule.dayLux)
+        let daylightColor = StateRule.ramp(kelvin, StateRule.bulbK, StateRule.warmKFull)
+        let daylight = seen.daylight * bright * daylightColor
+        guard daylight > 0 else { return nil }
+        recipe.level[lamp] *= 1 - daylight
+        recipe.cam = automaticCameraMired(recipe, mean: mean, col: col)
+        return recipe
     }
 
     // The sensor sees the desk, not the sky. Limit its influence to a small
     // fraction of a stop and quantize it so a steady room can stay cached.
-    func photoInterior(_ recipe: Recipe, seen: LightSeen, diffuse: Double = 0) -> Recipe {
+    func photoInterior(_ recipe: Recipe, seen: LightSeen, diffuse: Double = 0, opening: Recipe? = nil) -> Recipe {
         guard photoRoom, let lamp = fixtures.first(where: { $0.name == "lamp" }) else { return recipe }
         var result = recipe
+        // In a photo room the window pass also contains the sky and cast shadows.
+        // At dusk a visible opening can add the remaining daylight while keeping
+        // the authored sky, practical lights and white balance.
+        if let opening, let window = fixtures.first(where: { $0.name == "window" }) {
+            let i = window.at
+            let available = seen.daylight
+            result.level[i] += available * max(0, opening.level[i] - result.level[i])
+        }
         if let lux = seen.lux {
             let gain = 1 + 0.25 * StateRule.ramp(lux, 20, 200)
             result.level[lamp.at] *= (gain * 20).rounded() / 20
@@ -536,9 +681,11 @@ extension Stage {
         s.mWant = s.mNow; s.room = Array(repeating: [1, 1, 1], count: n); s.person = s.room
         guard s.on else { return }                    // an old set, or SET_STATES=0: no states, the clock drives it as before
         if let recipes = s.decodeRecipes(json, mean: mean, col: col) { replaceRecipes(recipes) }
-        if s.recoverNightView, json?["seg_map"] != nil {
+        if s.recoverNightView, let map = json?["seg_map"] as? [String: Any] {
             let url = URL(fileURLWithPath: directory).appendingPathComponent("roomgen/seg_classes.png")
-            if let mask = CIImage(contentsOf: url, options: [.colorSpace: NSNull()]) {
+            let classes = map["classes"] as? [[String: Any]]
+            let glassID = classes?.first { $0["name"] as? String == "glass" }?["id"] as? Int
+            if let mask = RoomRealism.glassMask(url: url, glassID: glassID) {
                 s.segmentation = mask.transformed(by: CGAffineTransform(
                     scaleX: plateExtent.width / mask.extent.width, y: plateExtent.height / mask.extent.height))
             }
@@ -624,8 +771,8 @@ extension Stage {
             if s.dirty || decisionDue || s.targetRecipe == nil || openingKey {
                 let elapsed = s.lastDecision.map { time - $0 } ?? 0
                 let seen = decide(at: time)
-                exteriorDaylight = realism.clock && s.forced == nil ? RoomRealism.daylight(seen.sunAlt) : 0
-                s.updateDirection(seen: seen, elapsed: elapsed, mean: mean, col: col)
+                s.updateDirection(seen: seen, elapsed: elapsed, mean: mean, col: col,
+                                  backgroundUpperMid: backgroundUpperMid)
             }
             if let recipe = s.targetRecipe {
                 for f in s.fixtures {
@@ -639,6 +786,8 @@ extension Stage {
                     let i = lamp.at
                     target[i] = max(target[i], 0.32 * indoor * (s.states["night"]?.level[i] ?? 0))
                     s.mWant[i] += indoor * (1e6 / k - s.mWant[i])
+                    (target[i], s.mWant[i]) = s.diffuseLamp(level: target[i], mired: s.mWant[i],
+                                                           camera: recipe.cam, kelvin: k)
                 }
                 s.camWant = recipe.cam
             }
@@ -653,8 +802,9 @@ extension Stage {
             s.cameraMid = s.camNow
             s.levelMid = w
         }
+        s.stepWindowShade(seconds: captureInterval)
         guard starting || !s.still else { return }
-        let fade = LightFade(seconds: captureInterval)
+        let fade = LightFade(seconds: captureInterval, windowLight: s.windowLight != nil)
         // Colours ease with levels. A dark pass can take its new colour immediately.
         for f in s.fixtures {
             let i = f.at
@@ -678,8 +828,16 @@ extension Stage {
     /// Blend the authored front fixture between the lamp and diffuse references.
     /// Keep the authored lamp and window geometry and surface reflectances.
     private func interiorRecipe(named name:String, seen:LightSeen) -> StateMix.Recipe? {
+        if let sidelight = sx.windowLight,
+           name == "day" || (name == "overcast" && sx.states["window light"] != nil) {
+            return sidelight
+        }
+        if name == "overcast", let recipe = sx.photoOvercast(seen: seen, mean: mean, col: col) {
+            return recipe
+        }
         if sx.photoRoom, StateRule.dimRecipes.contains(name), let recipe = sx.states[name] {
-            return sx.photoInterior(recipe, seen: seen, diffuse: diffuseFill)
+            return sx.photoInterior(recipe, seen: seen, diffuse: diffuseFill,
+                                    opening: name == "blue hour" ? sx.windowLight : nil)
         }
         // Without a room colour temperature reading (external webcam / desktop Mac /
         // Continuity Camera), keep the authored interior kelvin and levels untouched.
@@ -720,15 +878,29 @@ extension Stage {
         let interval = s.lastDecision.map { max(0,time - $0) }
         if let interval, interval > 1 { s.pendingSince = nil }
         s.lastDecision = time
-        let seen = s.seen(at: time, solarAltitude: sunAltitude(hour: Double(hour), date: sunDay, tz: TimeZone.current, lat: sunLat, lon: sunLon))
+        var seen = s.seen(at: time, solarAltitude: sunAltitude(hour: Double(hour), date: sunDay, tz: TimeZone.current, lat: sunLat, lon: sunLon))
+        s.windowLight = s.windowExposure(
+            rim: openingRim, key: mirror ? -authoredKeyX : authoredKeyX,
+            kelvin: seen.roomK, visible: toneOpening.brightOpening(onRight:)
+        )
+        seen.observedDaylight = s.forced == nil && s.personOn && s.states["day"] != nil
+            && StateRule.observedDaylight(seen, window: s.windowLight != nil,
+                                          brightRoom: toneOpening.brightBackground,
+                                          lateralOpening: toneOpening.lateralOpening)
         var want: [String: Double] = [:]
         if let f = s.forced { want = [f: 1] } else {
-            want = StateRule.shares(seen, available: s.names)
+            if seen.observedDaylight, s.windowLight != nil {
+                want = ["day": 1]
+            } else {
+                want = StateRule.shares(seen, available: s.names)
+            }
             let top = want.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(s.blendOn ? 2 : 1)
             let sum = top.reduce(0) { $0 + $1.value }; want = [:]
             for (k, v) in top { let q = (v / max(sum, 1e-9) * 20).rounded() / 20; if q >= StateRule.leastShare { want[k] = q } }
             let s2 = want.values.reduce(0, +); for k in want.keys { want[k] = want[k]! / max(s2, 1e-9) }
         }
+        if want["night"] != nil { s.windowLight = nil }
+        exteriorDaylight = realism.clock && s.forced == nil ? seen.daylight : 0
         if s.forced == nil, s.personOn {
             for name in Set(want.keys).union(s.applied.keys) {
                 s.interior[name]=interiorRecipe(named:name, seen:seen)
@@ -736,12 +908,14 @@ extension Stage {
         } else { s.interior.removeAll() }
         // hysteresis
         // Drop an ineligible exterior immediately, even if the old scene's dwell is still running.
-        let clearlyDay = seen.sunAlt >= StateRule.clockMargin
-        let clearlyNight = seen.sunAlt <= -StateRule.clockMargin
+        let clearlyDay = seen.observedDaylight || seen.sunAlt >= StateRule.clockMargin
+        let clearlyNight = !seen.observedDaylight && seen.sunAlt <= -StateRule.clockMargin
         let wrongPeriod = s.applied.keys.contains {
             StateRule.dimRecipes.contains($0) ? clearlyDay : clearlyNight
         }
-        var take = now || wrongPeriod
+        // The old clock recipe can also be overcast. Accept a confirmed
+        // opening consistently, then let the normal fixture fade do the work.
+        var take = now || wrongPeriod || (seen.observedDaylight && s.windowLight != nil)
         let keys = Set(want.keys).union(s.applied.keys)
         let distance = keys.map { abs((want[$0] ?? 0) - (s.applied[$0] ?? 0)) }.max() ?? 0
         let weight = -expm1(-max(0, interval ?? 0) / StateRule.holdSeconds)
@@ -812,14 +986,29 @@ extension Stage {
            let window = sx.fixtures.first(where: { $0.name == "window" }),
            let lamp = sx.fixtures.first(where: { $0.name == "lamp" }),
            w[window.at] < 0.18, w[lamp.at] > 0 {
+            let sky = sx.fixtures.first { $0.name == "sky" } ?? window
             sm = RoomRealism.nightView(sm, day: bgPlate(at: window.at), lamp: bgPlate(at: lamp.at),
                                         mask: sx.segmentation, boost: sx.glassBoost,
-                                        exposure: expo, daylight: w[window.at], lampLevel: w[lamp.at])
+                                        exposure: expo, daylight: w[window.at], lampLevel: w[lamp.at],
+                                        tint: sx.room[sky.at])
         }
-        if !front, exteriorDaylight > 0, let day = sx.states["day"],
+        if !front, auto, realism.clock, sx.forced == nil, let day = sx.states["day"],
            let window = sx.fixtures.first(where: { $0.name == "window" }) {
-            let missing = max(0, 1.10 * day.level[window.at] * exteriorDaylight - w[window.at])
-            sm = RoomRealism.window(sm, plate: bgPlate(at: window.at), missing: missing * expo)
+            // The camera adapts to the interior. Preserve the change from the
+            // authored daylight white to the current sky only through glass.
+            let i = window.at
+            let shift = sx.segmentation == nil ? 0 : sx.mNow[i] - day.mired[i]
+            let sky = PersonLight.gain(mired: PersonLight.neutralM + min(100, max(-100, shift)))
+            // Keep the authored twilight floor. A bright capture can also
+            // establish daylight when the clock is off by an hour.
+            let floor = sx.states["blue hour"]?.level[i] ?? 0
+            let lit = sx.applied["day", default: 0] + sx.applied["clear midday", default: 0]
+            let daylight = min(1, max(exteriorDaylight, lit, floor / max(w[i], 0.001)))
+            // Do not add the clock's extra daylight back through a shaded window.
+            let missing = max(0, 1.10 * day.level[i] * exteriorDaylight - w[i]) * (1 - sx.windowShade)
+            sm = RoomRealism.window(sm, plate: bgPlate(at: i), missing: missing * expo,
+                                    mask: sx.segmentation, level: w[i] * expo, tint: sx.room[i], sky: sky,
+                                    daylight: daylight, shade: sx.windowShade)
         }
         return sm
     }

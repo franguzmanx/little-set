@@ -97,7 +97,7 @@ final class MetalRoomOutput {
     private var loggedInput = false
     private let pipelines: [String: MTLComputePipelineState]
     private var cachedRoom: CIImage?
-    private var cachedDepthToken: CIImage?
+    private var cachedReceiverDepth: CIImage?
     private var cachedGradeKey: GradeKey?
     private let gradedRoom: MTLTexture
     private var viewCubeID: ObjectIdentifier?
@@ -140,7 +140,7 @@ final class MetalRoomOutput {
 
     let cameraSize: CGSize
 
-    init?(width: Int, height: Int, cameraSize: CGSize? = nil, queue sharedQueue: MTLCommandQueue? = nil, library sharedLibrary: MTLLibrary? = nil) {
+    init?(width: Int, height: Int, cameraSize: CGSize? = nil, queue sharedQueue: MTLCommandQueue? = nil, library sharedLibrary: MTLLibrary? = nil, cameraInput sharedCameraInput: MetalCameraInput? = nil) {
         let size = cameraSize ?? CGSize(width: width, height: height)
         let sensorWidth = Int(size.width), sensorHeight = Int(size.height)
         self.cameraSize = size
@@ -164,7 +164,15 @@ final class MetalRoomOutput {
                 lib = try gpu.makeLibrary(source: MetalEdgeShader.source, options: nil)
             }
             library = lib
-            cameraInput = MetalCameraInput.requested ? MetalCameraInput(library: lib) : nil
+            if MetalCameraInput.requested {
+                if let sharedCameraInput, let sharedLibrary, sharedLibrary === lib {
+                    cameraInput = MetalCameraInput(reusing: sharedCameraInput)
+                } else {
+                    cameraInput = MetalCameraInput(library: lib)
+                }
+            } else {
+                cameraInput = nil
+            }
             var result = [String: MTLComputePipelineState]()
             for name in ["clearCount", "gradeRoom", "mark", "neighbours", "seedNeighbours", "ridge", "sampleHairBackdrop", "support", "blurSeed", "edges", "placeSubject", "placeSubjectNV12", "recordBackground"] {
                 guard let function = lib.makeFunction(name: name) else { return nil }
@@ -230,8 +238,6 @@ final class MetalRoomOutput {
         var one = SIMD4<Float>(0, 0, 0, 1)
         dCube.replace(region: MTLRegionMake3D(0, 0, 0, 1, 1, 1), mipmapLevel: 0, slice: 0, withBytes: &one, bytesPerRow: 16, bytesPerImage: 16)
         dummyCube = dCube
-
-        guard ensureSeeds(width: (width + 1) / 2, height: (height + 1) / 2) else { return nil }
     }
 
     private func makePrivateTexture(_ format: MTLPixelFormat, width w: Int, height h: Int) -> MTLTexture? {
@@ -309,7 +315,7 @@ final class MetalRoomOutput {
 
     func flushRoomSwitchCaches() {
         cachedRoom = nil
-        cachedDepthToken = nil
+        cachedReceiverDepth = nil
         cachedGradeKey = nil
         CVMetalTextureCacheFlush(cache, 0)
         context.clearCaches()
@@ -317,7 +323,7 @@ final class MetalRoomOutput {
 
     func releaseIdleResources() {
         cachedRoom = nil
-        cachedDepthToken = nil
+        cachedReceiverDepth = nil
         cachedGradeKey = nil
         cachedAtlases = [nil, nil]
         receiverDepth = nil
@@ -428,7 +434,7 @@ final class MetalRoomOutput {
 
         guard let roomInput = inputs[0], let personInput = inputs[1] else { return false }
 
-        var roomArgs = [SIMD4<Float>](repeating: .zero, count: 9)
+        var roomArgs = [SIMD4<Float>](repeating: .zero, count: 12)
         var needsGrade = false
         var activeCube: MTLTexture = dummyCube
         var activeDepth: MTLTexture = receiverDepth ?? clearTex
@@ -451,6 +457,9 @@ final class MetalRoomOutput {
                 SIMD4(Float(f.view.code), f.atlas.amplitudeScale, 0, 0),
                 f.tone.daylight,
                 f.tone.fill,
+                f.tone.photoLight,
+                f.atlas.bandScales,
+                SIMD4(f.atlas.shoulderEnd, 0, 0, 0),
             ]
             for (i, im) in [f.atlas.old, f.atlas.current].enumerated() where im !== cachedAtlases[i] {
                 context.render(im, to: atlases[i], commandBuffer: cb, bounds: im.extent, colorSpace: linearSpace)
@@ -462,9 +471,10 @@ final class MetalRoomOutput {
                 context.render(shadow.field, to: shadowField, commandBuffer: cb, bounds: shadow.field.extent, colorSpace: scalarSpace)
                 roomArgs[6].z = 1
                 roomArgs[6].w = Float(shadow.subject)
-                if f.token == nil || cachedDepthToken !== f.token {
+                // The stage reuses the depth image while its projection stays fixed.
+                if cachedReceiverDepth !== shadow.depth {
                     context.render(shadow.depth, to: depth, commandBuffer: cb, bounds: display, colorSpace: scalarSpace)
-                    cachedDepthToken = f.token
+                    cachedReceiverDepth = shadow.depth
                 }
             }
             if f.token == nil || cachedRoom !== f.token {
@@ -486,7 +496,7 @@ final class MetalRoomOutput {
             }
         } else {
             cachedRoom = nil
-            cachedDepthToken = nil
+            cachedReceiverDepth = nil
             cachedGradeKey = nil
         }
 

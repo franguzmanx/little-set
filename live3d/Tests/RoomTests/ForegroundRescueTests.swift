@@ -12,6 +12,47 @@ final class ForegroundRescueTests: XCTestCase {
         }
     }
 
+    func testLegacyEmptyPersonSupportUsesTheSelectorThreshold() {
+        let w = 64, h = 64
+        var labels = [UInt8](repeating: 0, count: w * h)
+        fillRect(&labels, width: w, height: h, x0: 20, y0: 12, x1: 31, y1: 23, value: 1)
+        fillRect(&labels, width: w, height: h, x0: 32, y0: 12, x1: 39, y1: 23, value: 2)
+
+        for alpha: UInt8 in [0, 127] {
+            let person = [UInt8](repeating: alpha, count: labels.count)
+            XCTAssertFalse(ForegroundRescue.hasLegacyPersonSupport(person))
+            let selected = ForegroundRescue.selectInstances(labels: labels, personMask: person,
+                                                            width: w, height: h, faceBox: nil, rejectedFaces: [])
+            XCTAssertTrue(selected.allKept.isEmpty)
+        }
+
+        let face = CGRect(x: 20.0 / 64, y: 1.0 - 24.0 / 64, width: 12.0 / 64, height: 12.0 / 64)
+        let empty = [UInt8](repeating: 0, count: labels.count)
+        let selectedByFace = ForegroundRescue.selectInstances(labels: labels, personMask: empty,
+                                                              width: w, height: h, faceBox: face, rejectedFaces: [])
+        XCTAssertEqual(selectedByFace.primary, [1])
+
+        let visible = labels.map { $0 == 1 ? UInt8(128) : 0 }
+        XCTAssertTrue(ForegroundRescue.hasLegacyPersonSupport(visible))
+        let selectedByMatte = ForegroundRescue.selectInstances(labels: labels, personMask: visible,
+                                                               width: w, height: h, faceBox: nil, rejectedFaces: [])
+        XCTAssertEqual(selectedByMatte.primary, [1])
+        XCTAssertEqual(selectedByMatte.attachedObjects, [2])
+    }
+
+    func testInvalidatedLegacyTriggerDoesNotWakeDepth() {
+        let rescue = ForegroundRescue(mode: .gated)
+        rescue.reset()
+
+        XCTAssertFalse(rescue.noteGateTrigger(.fgDeficit, at: 1, expectedGeneration: 0))
+        XCTAssertEqual(rescue.depthGateTriggerCount, 0)
+        XCTAssertEqual(rescue.depthGateWakeCount, 0)
+        XCTAssertFalse(rescue.isDepthGateActive(at: 1))
+
+        XCTAssertTrue(rescue.noteGateTrigger(.fgDeficit, at: 1, expectedGeneration: 1))
+        XCTAssertEqual(rescue.depthGateWakeCount, 1)
+    }
+
     func testRescuesOverEarHeadphonesAndTranslucentPhoneWhileBlockingChairAndSecondPerson() {
         let w = 256, h = 256
         var person = [UInt8](repeating: 0, count: w * h)
@@ -244,6 +285,34 @@ final class ForegroundRescueTests: XCTestCase {
         XCTAssertEqual(rescue[98 * w + 126], 255, "Strictly enclosed interior eye hole inside faceBox must be filled")
         XCTAssertEqual(rescue[160 * w + 14], 0, "Background chair beside hand must stay 0")
         XCTAssertEqual(rescue[230 * w + 205], 0, "Suitcase touching bottom edge must stay 0")
+    }
+
+    func testLoweredHeadDoesNotRescueThePreviousCrown() {
+        let w = 256, h = 256
+        var current = [UInt8](repeating: 0, count: w * h)
+        fillRect(&current, width: w, height: h, x0: 100, y0: 64, x1: 156, y1: 128, value: 255)
+        fillRect(&current, width: w, height: h, x0: 76, y0: 128, x1: 180, y1: 255, value: 255)
+        var previous = current
+        fillRect(&previous, width: w, height: h, x0: 106, y0: 40, x1: 150, y1: 63, value: 255)
+        var objects = previous
+        // Headphone outside the person matte stays eligible.
+        fillRect(&objects, width: w, height: h, x0: 88, y0: 79, x1: 99, y1: 104, value: 255)
+        let labels = objects.map { UInt8($0 > 0 ? 1 : 0) }
+        // Ambiguous depth at the newly revealed wall beside the hair.
+        let depth = objects.map { Float($0 > 0 ? 0.52 : 0.12) }
+        let unfiltered = ForegroundRescue.composeDepthAnchoredRescueMask(
+            fgAlpha: objects, labels: labels, personMask: current, depth: depth,
+            width: w, height: h, faceBox: CGRect(x: 0.4, y: 0.5, width: 0.2, height: 0.25))
+        XCTAssertGreaterThan(unfiltered.prefix(64 * w).filter { $0 > 0 }.count, 0)
+        var scratch = ForegroundRescue.ComposeScratch()
+        let face = CGRect(x: 0.4, y: 0.5, width: 0.2, height: 0.25)
+        for box in [face, nil] {
+            ForegroundRescue.composeDepthAnchoredRescueMask(
+                fgAlpha: objects, personMask: current, depth: depth,
+                width: w, height: h, faceBox: box, sourcePerson: previous, scratch: &scratch)
+            XCTAssertEqual(scratch.out.prefix(64 * w).filter { $0 > 0 }.count, 0)
+            XCTAssertGreaterThan(scratch.out[90 * w + 94], 200)
+        }
     }
 
     func testDepthAnchoredRescueKeepsHeldObjectsTouchingBottomAndBlocksFurnitureDeskWallAndFingers() {

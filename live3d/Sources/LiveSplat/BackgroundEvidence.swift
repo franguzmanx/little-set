@@ -10,6 +10,9 @@ struct BackgroundEvidence {
     private var seen = [Int](repeating: -1000, count: count)
 
     struct Matches {
+        // Same minimum area as 32 solid samples on the depth path's 128x128 grid.
+        var solidSamples = 0
+        var hasPresenter: Bool { solidSamples >= 18 }
         var cells = [Bool](repeating: false, count: BackgroundEvidence.count)
 
         /// Retract the candidate by one sample at the boundary of a known
@@ -60,7 +63,9 @@ struct BackgroundEvidence {
                 let verified = fresh && prior.w >= 12
                 matches.cells[i] = verified && same
                 // Hold the last clear view through a short segmentation dropout.
-                if coverage[(2 * x + 1) * mw / (2 * Self.columns)] < 8 && (!verified || same) {
+                let person = coverage[(2 * x + 1) * mw / (2 * Self.columns)]
+                if person >= 220 { matches.solidSamples += 1 }
+                if person < 8 && (!verified || same) {
                     let stable = same && (verified || age == 1)
                     let observations: UInt8 = stable ? min(12, prior.w + 1) : 1
                     colors[i] = SIMD4(c.x, c.y, c.z, observations)

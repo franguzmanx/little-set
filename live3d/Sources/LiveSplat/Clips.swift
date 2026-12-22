@@ -479,6 +479,7 @@ enum ReplaySize: String {
 }
 
 func runClip() -> Never {
+    let startup = CACurrentMediaTime()
     let clip = ClipPaths.real(args[4])
     var opt: [String: String] = [:]
     for a in args.dropFirst(5) { let kv = a.split(separator: "=", maxSplits: 1).map(String.init); if kv.count == 2 { opt[kv[0]] = kv[1] } }
@@ -545,9 +546,14 @@ func runClip() -> Never {
     }
 
     // the engine, set up as the app and Synth do
+    let engineStart = CACurrentMediaTime()
     let engine = Engine()
+    let engineReady = CACurrentMediaTime()
     engine.vcam.muted = true                         // a replay must never reach a call
+    if opt["liveInput"] == "1" { Engine.prewarmVision(startedAt: startup) }
+    let roomStart = CACurrentMediaTime()
     guard let st = Stage(dir: platesDir) else { print("clip: \(platesDir) is not a set"); exit(2) }
+    let roomReady = CACurrentMediaTime()
     for name in StateMix.benchMeasures {
         guard let value = opt[name] else { continue }
         guard let number = Double(value), number.isFinite else {
@@ -677,6 +683,7 @@ func runClip() -> Never {
     var gpuTimes = [Double]()
     var visionTimes = [Double]()
     var latency = [Double]()
+    var firstOutputAt: CFTimeInterval?
     var arrivals = [Int: CFTimeInterval]()
     let traceGPU = opt["gpuTrace"] == "1"
     if traceGPU {
@@ -693,7 +700,8 @@ func runClip() -> Never {
         engine.onReplayOptics = { stage, time in
             opticsTrace.append(["t": time, "room": URL(fileURLWithPath: stage.directory).lastPathComponent,
                                 "blur": stage.effectiveLensSoftness, "grain": stage.grainCalibration.rms,
-                                "addedGrain": stage.grainCalibration.appliedRMS, "fit": stage.bandwidthTrace, "state": stage.toneOpening.reason])
+                                "addedGrain": stage.grainCalibration.appliedRMS, "fit": stage.bandwidthTrace,
+                                "daylightFit": stage.replayDaylightFit, "state": stage.toneOpening.reason])
         }
     }
     var lensBlur: [Double] = []
@@ -740,7 +748,10 @@ func runClip() -> Never {
         let done = CIImage(cvPixelBuffer: pb, options: [.colorSpace: clipSRGB])
         func pair(_ raw: CVPixelBuffer) -> CIImage { done.transformed(by: CGAffineTransform(translationX: W, y: 0)).composited(over: rawImage(raw)).cropped(to: CGRect(x: 0, y: 0, width: 2 * W, height: H)) }
         if m.clip < 0 { if let raw = m.raw { save.async { jpeg(pair(raw), "side-preroll.jpg") } }; return }
-        lock.lock(); shown += 1; lock.unlock()
+        lock.lock()
+        if shown == 0 { firstOutputAt = CACurrentMediaTime() }
+        shown += 1
+        lock.unlock()
         let probe = probeFrames.contains(m.clip)
         if probe {
             trimAtProbe[String(m.clip)] = st.roomExposure.appliedEV
@@ -754,6 +765,7 @@ func runClip() -> Never {
                                "canMirror": st.permitsMirror, "windowSide": st.authoredKeyX,
                                "orientationLocked": engine.roomOrientation.locked, "yaw": engine.faceYaw as Any,
                                "levels": st.w.map { Double($0) }, "side": st.sx.direction.accepted as Any,
+                               "windowShade": st.sx.windowShade, "lateralOpening": st.toneOpening.lateralOpening,
                                "cheek": st.roomMatch.face?.luminance as Any, "cheekSide": st.roomMatch.face?.side as Any,
                                "faceEV": st.roomExposure.faceEV, "targetEV": st.roomExposure.targetEV,
                                "lux": st.sx.lux as Any, "kelvin": st.sx.roomK as Any])
@@ -763,6 +775,7 @@ func runClip() -> Never {
             zoomTrace.append([Double(m.clip),m.t.seconds,st.framing.scale,st.framing.dx,st.framing.dy,st.framing.halfAngle(st.viewHalf),engine.calib.fw,engine.calib.dist])
         }
         viewFrames.append(m.clip)
+        // Legacy fit at presentation. opticsTrace captures the effective radius at composition.
         lensBlur.append(st.lens.softness)
         manualZoomScales.append(st.zoom.scale)
         let gain = st.roomBalance
@@ -795,6 +808,8 @@ func runClip() -> Never {
     DispatchQueue(label: "clip feeder").async {
         var n = 0, preDone = false
         var poolClock: Double?
+        var firstInputAt: CFTimeInterval?
+        var inboxDisplacedFrames = [Int](), inboxPacedFrames = [Int]()
         // Pre-roll has no capture clock. Backpressure keeps a burst of warm-up
         // frames from displacing each other in the live camera inbox.
         func feed(_ pb: CVPixelBuffer, _ m: Meta) {
@@ -892,8 +907,19 @@ func runClip() -> Never {
                     engine.cameraInbox.flush()
                     engine.queue.sync { engine.replayCameraStop() }
                 }
-                if let displaced = engine.camQueue.sync(execute: { engine.receiveCameraFrame(sb) }) {
-                    lock.lock(); meta.removeValue(forKey: Int(displaced.value)); lock.unlock()
+                if liveFrame && firstInputAt == nil { firstInputAt = CACurrentMediaTime() }
+                if let droppedPTS = engine.camQueue.sync(execute: { engine.receiveCameraFrame(sb) }) {
+                    lock.lock()
+                    let dropped = meta.removeValue(forKey: Int(droppedPTS.value))
+                    lock.unlock()
+                    if liveFrame, let dropped, dropped.clip >= 0 {
+                        // The inbox returns the offered frame's PTS when pacing rejects it.
+                        if dropped.clip == m.clip {
+                            inboxPacedFrames.append(dropped.clip)
+                        } else {
+                            inboxDisplacedFrames.append(dropped.clip)
+                        }
+                    }
                 }
                 if !liveFrame { engine.cameraInbox.flush() }
                 if !realtimeInput, !clockedReplay, opt["opticsTrace"] == "1" {
@@ -1012,6 +1038,16 @@ func runClip() -> Never {
             res["metal_gpu_ms"] = gpuTimes
             res["vision_request_ms"] = visionTimes
             res["input_to_output_ms"] = latency
+        }
+        if realtimeInput {
+            res["startup_to_engine_ms"] = (engineStart - startup) * 1000
+            res["engine_init_ms"] = (engineReady - engineStart) * 1000
+            res["room_init_ms"] = (roomReady - roomStart) * 1000
+            res["startup_to_first_output_ms"] = jn(firstOutputAt.map { ($0 - startup) * 1000 })
+            res["startup_to_first_input_ms"] = jn(firstInputAt.map { ($0 - startup) * 1000 })
+            res["lost_at_inbox"] = inboxDisplacedFrames.count
+            res["inbox_displaced_frames"] = inboxDisplacedFrames
+            res["inbox_paced_frames"] = inboxPacedFrames
         }
         if !opticsTrace.isEmpty { res["opticsTrace"] = opticsTrace }
         let depthTelemetry = engine.foregroundRescue.depthTelemetry().jsonDictionary()

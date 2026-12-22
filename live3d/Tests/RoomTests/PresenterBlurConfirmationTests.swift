@@ -127,7 +127,7 @@ final class PresenterBlurConfirmationTests: XCTestCase {
     func testQuadratureCombinesDoFWithLowResLowLightAndSoftWebcamsWithoutDoubleCountingDSLR() {
         let floor = CameraLensFit.naturalFloor(wallMetres: 3.8, zoomScale: 1.0) // 0.70 px
 
-        // 1. Crisp 1080p MacBook in daylight stays at exact 0.70 px natural floor.
+        // 1. A crisp MacBook source on the 720p reference grid stays at the 0.70 px floor.
         let mbpDay = CameraLensFit.combineBlur(
             dofFloor: floor,
             cameraResolutionSigma: CameraLensFit.upscaleSigma(cameraSize: CGSize(width: 1920, height: 1080), zoomScale: 1.0),
@@ -235,6 +235,26 @@ final class PresenterBlurConfirmationTests: XCTestCase {
         XCTAssertEqual(LensEdges.cameraResolution(onPerson: softSkin, behind: blurredBg)?.camera, 3.85)
     }
 
+    func testLensDecisionsUseTheSameEdgeWidthAt720And1080() {
+        let scale = Double(ReplaySize.fullHD.pixelScale)
+        let presenter = (camera: 2.4, room: 2.0)
+        let background = (camera: 4.0, room: 2.0)
+        let presenter1080 = (camera: presenter.camera * scale, room: presenter.room * scale)
+        let background1080 = (camera: background.camera * scale, room: background.room * scale)
+        XCTAssertTrue(LensEdges.isShallowBackground(onPerson: presenter, behind: background))
+        XCTAssertTrue(LensEdges.isShallowBackground(onPerson: presenter1080, behind: background1080, pixelScale: scale))
+        XCTAssertEqual(LensEdges.cameraResolution(onPerson: presenter1080, behind: background1080, pixelScale: scale)?.camera,
+                       background1080.camera)
+
+        let source = 2.0
+        let target = hypot(source, 0.6 * sqrt(2 * Double.pi))
+        XCTAssertFalse(CameraLensFit.required(target: target, source: source, disk: nil))
+        XCTAssertFalse(CameraLensFit.required(target: target * scale, source: source * scale, disk: nil, pixelScale: scale))
+        let reference = CameraLensFit.blurTarget(target: target, source: source, disk: nil)
+        let scaled = CameraLensFit.blurTarget(target: target * scale, source: source * scale, disk: nil, pixelScale: scale)
+        XCTAssertEqual(scaled, reference * scale, accuracy: 1e-9)
+    }
+
     func testPersonSharpnessCeilingPreventsRoomSharperThanPersonAndNeverDoubleCountsDSLR() throws {
         let w = 256, h = 144, gw = 32, gh = 18
         // Synthetic presenter on left half (soft edges) and crisp room on right half (sharp stripes)
@@ -327,6 +347,24 @@ final class PresenterBlurConfirmationTests: XCTestCase {
         XCTAssertEqual(river, 1.25 / PersonSharpnessCeiling.targetRatio, accuracy: 1e-9)
         let wall = CameraLensFit.outputBlur(baseline: 0.73, lens: 0.8, matched: 1.25, wall: 3.2, ceiling: 8.5)
         XCTAssertEqual(wall, 3.2)
+    }
+
+    func testSharpnessMarginKeepsCameraPlaneSoftnessIndependent() {
+        let physical = 1.17
+        let resolution = 1.10
+        let denoise = 0.40
+        let cameraPlane = hypot(resolution, denoise)
+        let sampled = hypot(physical, cameraPlane)
+        let reference = CameraLensFit.outputBlur(baseline: physical, lens: physical,
+                                                matched: nil, wall: nil, ceiling: 8)
+        let adjusted = CameraLensFit.outputBlur(baseline: sampled, lens: sampled,
+                                               matched: nil, wall: nil, ceiling: 8,
+                                               cameraResolutionSigma: resolution, lowLightSigma: denoise)
+        XCTAssertEqual(adjusted * adjusted - reference * reference, cameraPlane * cameraPlane, accuracy: 1e-9)
+        XCTAssertEqual(CameraLensFit.outputBlur(baseline: sampled, lens: sampled,
+                                                matched: nil, wall: nil, ceiling: 8,
+                                                cameraResolutionSigma: 0),
+                       sampled / PersonSharpnessCeiling.targetRatio, accuracy: 1e-9)
     }
 
     func testPersonSharpnessCeilingMeasuresFaceHeadOnlyIgnoringTexturedClothes() throws {

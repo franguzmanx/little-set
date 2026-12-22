@@ -38,6 +38,76 @@ final class DepthModeSwitchTests: XCTestCase {
         }
     }
 
+    func testExitRejectsLateRescueEvenAfterPresenterReturns() throws {
+        let camera = try makeBGRAFrame()
+        let present = try makeMatte { x, y in x > 40 && x < 80 && y > 10 ? 255 : 0 }
+        let empty = try makeMatte { x, y in x == 50 && y == 40 ? 255 : 0 }
+        var reference = BackgroundEvidence()
+        let rescue = ForegroundRescue(mode: .off)
+        let old = ForegroundRescue.ProbeResult(buffer: present)
+        XCTAssertTrue(rescue.publish(old, at: 1, generation: 0))
+        XCTAssertNil(rescue.currentMask(at: 0.99))
+        XCTAssertNotNil(rescue.currentMask(at: 1.01))
+        let gone = try XCTUnwrap(reference.observe(camera: camera, matte: empty, frame: 1))
+        XCTAssertFalse(gone.hasPresenter)
+        rescue.submit(camera: camera, personMask: empty, faceBox: nil, rejectedFaces: [],
+                      background: gone, at: 1.03)
+        XCTAssertNil(rescue.currentMask(at: 1.03))
+        let returned = try XCTUnwrap(reference.observe(camera: camera, matte: present, frame: 2))
+        XCTAssertTrue(returned.hasPresenter)
+        XCTAssertFalse(rescue.publish(old, at: 1.01, generation: 0))
+        XCTAssertNil(rescue.currentMask(at: 1.06))
+        XCTAssertTrue(rescue.publish(.init(buffer: present), at: 1.07, generation: 1))
+        XCTAssertNotNil(rescue.currentMask(at: 1.08))
+        XCTAssertTrue(rescue.publish(.init(), at: 1.09, generation: 1))
+        XCTAssertNil(rescue.currentMask(at: 1.10))
+    }
+
+    func testRestartedCameraClockDoesNotReviveARescue() throws {
+        let camera = try makeBGRAFrame()
+        let empty = try makeMatte { _, _ in 0 }
+        let mask = try makeMatte { _, _ in 255 }
+        let rescue = ForegroundRescue(mode: .gated)
+        rescue.submit(camera: camera, personMask: empty, faceBox: nil, rejectedFaces: [],
+                      at: 2, waitForGatedReplay: true)
+        XCTAssertTrue(rescue.publish(.init(buffer: mask), at: 2, generation: 0))
+        XCTAssertNotNil(rescue.currentMask(at: 2.01))
+        rescue.submit(camera: camera, personMask: empty, faceBox: nil, rejectedFaces: [],
+                      at: 1.98, waitForGatedReplay: true)
+        XCTAssertFalse(rescue.publish(.init(buffer: mask), at: 2, generation: 0))
+        XCTAssertNil(rescue.currentMask(at: 2.02))
+    }
+
+    func testSidewaysMovementDoesNotLeaveOldHeadInDepthCache() throws {
+        let rescue = ForegroundRescue(mode: .off)
+        let matte = try makeMatte(width: 256, height: 256) { x, y in
+            (100...156).contains(x) && y >= 64 ? 255 : 0
+        }
+        var alpha = [UInt8](repeating: 0, count: 256 * 256)
+        var depth = [Float](repeating: 0.12, count: alpha.count)
+        for y in 64...255 {
+            for x in 100...156 { depth[y * 256 + x] = 0.52 }
+            if y < 110 {
+                for x in 82...138 {
+                    alpha[y * 256 + x] = 255
+                    depth[y * 256 + x] = 0.52
+                }
+            }
+        }
+        let face = CGRect(x: 0.40, y: 0.50, width: 0.20, height: 0.25)
+        func visible(_ time: Double) -> Bool {
+            rescue.composeSync(personMask: matte, depth: depth, faceBox: face, at: time) != nil
+        }
+        let empty = [UInt8](repeating: 0, count: alpha.count)
+        XCTAssertTrue(rescue.publish(.init(foreground: (alpha, empty)), at: 1, generation: 0))
+        XCTAssertFalse(visible(0.99))
+        XCTAssertTrue(visible(1.01))
+        XCTAssertTrue(rescue.publish(.init(), at: 1.02, generation: 0))
+        XCTAssertFalse(visible(1.03))
+        XCTAssertTrue(rescue.publish(.init(foreground: (alpha, alpha)), at: 1.04, generation: 0))
+        XCTAssertFalse(visible(1.05))
+    }
+
     func testDepthModeParsingDefaultsToGatedAndRecognizesOnOffAndGated() {
         XCTAssertEqual(DepthMode.parse(nil), .gated)
         XCTAssertEqual(DepthMode.parse(""), .gated)
@@ -175,6 +245,41 @@ final class DepthModeSwitchTests: XCTestCase {
         XCTAssertFalse(gate.isActive(at: 10.9))
         XCTAssertEqual(gate.triggerCount, 0)
         XCTAssertNil(gate.lastReason)
+    }
+
+    func testWeakTriggerCanWakeImmediatelyAndUseAShorterHold() {
+        var gate = DepthGate(shortWeakHold: true)
+        XCTAssertTrue(gate.trigger(.weakFarPatch, at: 1.0))
+        XCTAssertTrue(gate.isActive(at: 1.0))
+        XCTAssertTrue(gate.isActive(at: 1.25))
+        XCTAssertFalse(gate.isActive(at: 1.251))
+
+        XCTAssertFalse(gate.trigger(.weakFarPatch, at: 1.125))
+        XCTAssertTrue(gate.isActive(at: 1.375))
+        let expired = gate.checkActive(at: 1.376)
+        XCTAssertFalse(expired.active)
+        XCTAssertTrue(expired.wentToSleep)
+        XCTAssertEqual(gate.wakeCount, 1)
+        XCTAssertEqual(gate.sleepCount, 1)
+    }
+
+    func testWeakTriggerPreservesStrongerDeadlineAndDefaultCooldowns() {
+        var gate = DepthGate(shortWeakHold: true)
+        XCTAssertTrue(gate.trigger(.detachedIsland, at: 10))
+        XCTAssertFalse(gate.trigger(.weakFarPatch, at: 10.1))
+        XCTAssertTrue(gate.isActive(at: 11))
+        XCTAssertFalse(gate.isActive(at: 11.001))
+
+        XCTAssertTrue(gate.trigger(.weakFarPatch, at: 1))
+        XCTAssertEqual(gate.activeUntil, 1.25)
+
+        var baseline = DepthGate(shortWeakHold: false)
+        XCTAssertTrue(baseline.trigger(.weakFarPatch, at: 1))
+        XCTAssertEqual(baseline.activeUntil, 2)
+
+        var custom = DepthGate(cooldownSeconds: 0.125, shortWeakHold: true)
+        XCTAssertTrue(custom.trigger(.weakFarPatch, at: 1))
+        XCTAssertEqual(custom.activeUntil, 1.125)
     }
 
     func testGatedForegroundRescueSkipsLoadAndPredictionWhenIdle() throws {
@@ -502,7 +607,7 @@ final class DepthModeSwitchTests: XCTestCase {
                 if (44..<68).contains(cy) && (96..<116).contains(cx) { depthMap[y * dw + x] = 0.9 }
             }
         }
-        var presenter = PresenterMatte()
+        var presenter = PresenterMatte(skipDepthLookaheadWithMap: true)
         presenter.observe([face], frame: 1)
         var demandedReason: DepthGate.TriggerReason?
         let selection = presenter.selection(

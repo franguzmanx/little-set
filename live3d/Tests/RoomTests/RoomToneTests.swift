@@ -11,6 +11,59 @@ final class RoomToneTests: XCTestCase {
             + Array(repeating: mid, count: 960) + Array(repeating: white, count: 20))!
     }
 
+    private func windowSamples(tuning: RoomRealism.WindowTuning, shade: Double, labeled: Bool) -> [Float] {
+        let energy: [Float] = [0, 0.30, 0.35, 0.60, 1.80, 1.80, 2.40, 4.80]
+        let practical: [Float] = [0.80, 0.05, 0.05, 0.05, 0.05, 0.45, 0.05, 0.05]
+        let glass: [Float] = [0, 1, 1, 0, 1, 1, 0, 1]
+        let size = CGSize(width: energy.count, height: 1)
+        let context = CIContext(options: [.workingColorSpace: linear, .workingFormat: CIFormat.RGBAf.rawValue])
+        func image(_ values: [Float]) -> CIImage {
+            let pixels = values.map { SIMD4<Float>($0, $0, $0, 1) }
+            return CIImage(bitmapData: pixels.withUnsafeBytes { Data($0) }, bytesPerRow: energy.count * 16,
+                           size: size, format: .RGBAf, colorSpace: linear)
+        }
+        let base = image(zip(energy, practical).map { $0.0 + $0.1 })
+        let window = image(energy)
+        let result = RoomRealism.window(base, plate: window, missing: 0,
+                                        mask: labeled ? image(glass) : nil, level: 1,
+                                        shade: shade, tuning: tuning)
+        var pixels = [SIMD4<Float>](repeating: .zero, count: energy.count)
+        context.render(result, toBitmap: &pixels, rowBytes: energy.count * 16,
+                       bounds: result.extent, format: .RGBAf, colorSpace: linear)
+        return pixels.map(\.x)
+    }
+
+    func testTighterWindowShoulderKeepsGlassDetailAndProtectsInterior() {
+        for labeled in [false, true] {
+            let baseline = windowSamples(tuning: .standard, shade: 1, labeled: labeled)
+            let shaded = windowSamples(tuning: .tighterShoulder, shade: 1, labeled: labeled)
+            let partial = windowSamples(tuning: .tighterShoulder, shade: 0.5, labeled: labeled)
+            let open = windowSamples(tuning: .tighterShoulder, shade: 0, labeled: labeled)
+            XCTAssertEqual(open, windowSamples(tuning: .standard, shade: 0, labeled: labeled))
+            for i in 0...3 { XCTAssertEqual(shaded[i], baseline[i], accuracy: 0.0001) }
+            XCTAssertEqual(shaded[0], 0.80, accuracy: 0.0001)
+            XCTAssertLessThan(shaded[4], baseline[4] - 0.05)
+            XCTAssertGreaterThan(shaded[7], shaded[4] + 0.02)
+            XCTAssertEqual(shaded[5] - shaded[4], 0.40, accuracy: 0.0001)
+            XCTAssertEqual(partial[4], (open[4] + shaded[4]) / 2, accuracy: 0.0001)
+            if labeled { XCTAssertEqual(shaded[6], baseline[6], accuracy: 0.0001) }
+        }
+    }
+
+    func testWindowOffsetPreservesPlateauContrastAndInactiveRegions() {
+        for labeled in [false, true] {
+            let baseline = windowSamples(tuning: .standard, shade: 1, labeled: labeled)
+            let offset = windowSamples(tuning: .detailPreservingOffset, shade: 1, labeled: labeled)
+            for i in 0...3 { XCTAssertEqual(offset[i], baseline[i], accuracy: 0.0001) }
+            XCTAssertEqual(baseline[4] - offset[4], 0.085, accuracy: 0.0001)
+            XCTAssertEqual(offset[7] - offset[4], baseline[7] - baseline[4], accuracy: 0.0001)
+            XCTAssertEqual(offset[5] - offset[4], 0.40, accuracy: 0.0001)
+            if labeled { XCTAssertEqual(offset[6], baseline[6], accuracy: 0.0001) }
+            let inactive = windowSamples(tuning: .detailPreservingOffset, shade: 0, labeled: labeled)
+            XCTAssertEqual(inactive, windowSamples(tuning: .standard, shade: 0, labeled: labeled))
+        }
+    }
+
     func testDaylightFitUsesBothTailsAndFollowsTheRoomRecipe() throws {
         func field(_ black: Float, _ low: Float, _ high: Float, _ chroma: Float) throws -> RoomTone.Daylight {
             var pixels = [SIMD3<Float>]()
@@ -242,6 +295,166 @@ final class RoomToneTests: XCTestCase {
             XCTAssertEqual(ramp[255], 255, accuracy: 0.01)
             XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
         }
+    }
+
+    func testDiffuseWallDoesNotCapWindowWhite() throws {
+        func field(_ middle: Float, _ wall: Float, _ glass: Float, samples: Int = 9) throws -> RoomTone.Daylight {
+            let levels = Array(repeating: Float(0.035), count: 90)
+                + Array(repeating: middle, count: 800)
+                + Array(repeating: wall, count: 110 - samples)
+                + Array(repeating: glass, count: samples)
+            let pixels = levels.map { SIMD3<Float>(repeating: $0) }
+            return try XCTUnwrap(RoomTone.Daylight(rgb: pixels, ambient: RoomTone.Ambient(pixels: pixels)))
+        }
+        let room = try field(0.34, 0.93, 0.95)
+        let camera = try field(0.76, 0.86, 0.96)
+        let flat = try field(0.76, 0.86, 0.86)
+        let fit = try XCTUnwrap(camera.photoDayFit(for: room))
+        let reference = try XCTUnwrap(flat.photoDayFit(for: room))
+        let glint = try field(0.76, 0.86, 1, samples: 2)
+        XCTAssertEqual(try XCTUnwrap(glint.photoDayFit(for: room)).look, reference.look)
+        XCTAssertEqual(reference.light.w, fit.light.w)
+        XCTAssertGreaterThan(reference.look.y, fit.look.y)
+        var tone = RoomTone()
+        tone.observeDaylight(camera: camera, room: room, photoRoom: true)
+        tone.step(5)
+        let ramp = render((0...255).map(Float.init), tone)
+        XCTAssertEqual(ramp[242], 245, accuracy: 2)
+        XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
+    }
+
+    func testDiffusePhotoFitUsesGreenAndPreservesTonalOrder() throws {
+        func field(_ shadow: Float, _ wall: SIMD3<Float>, _ sky: Float) throws -> RoomTone.Daylight {
+            let pixels = Array(repeating: SIMD3<Float>(repeating: shadow), count: 80)
+                + Array(repeating: wall, count: 540)
+                + Array(repeating: SIMD3<Float>(repeating: sky), count: 100)
+            return try XCTUnwrap(RoomTone.Daylight(rgb: pixels, ambient: RoomTone.Ambient(pixels: pixels)))
+        }
+        let camera = try field(0.27, .init(0.74, 0.78, 0.74), 0.85)
+        let room = try field(0.01, .init(repeating: 0.28), 0.98)
+        XCTAssertNil(camera.photoDayFit(for: camera))
+        XCTAssertNil(room.photoDayFit(for: camera))
+        var tone = RoomTone()
+        tone.observeDaylight(camera: camera, room: room, photoRoom: true)
+        tone.step(5)
+        XCTAssertGreaterThan(tone.value.photoLight.w, 0)
+        let ramp = render((0...255).map(Float.init), tone)
+        XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
+        XCTAssertGreaterThan(ramp[64], 105)
+        XCTAssertLessThan(ramp[255], 250)
+        let neutral = try field(0.01, .init(repeating: 0.58), 0.98)
+        let green = try field(0.27, .init(0.84, 0.88, 0.84), 0.89)
+        let match = try XCTUnwrap(green.photoDayFit(for: neutral))
+        XCTAssertGreaterThan(match.light.y, match.light.x)
+        XCTAssertEqual(match.light.x, match.light.z, accuracy: 0.001)
+        tone.step(5, daylight: 0)
+        XCTAssertEqual(tone.value.photoLight, .zero)
+        XCTAssertEqual(tone.value.daylight, .zero)
+    }
+
+    func testPhotoRoomFollowsWarmthAfterOpeningWithoutChangingExposure() throws {
+        func field(_ red: Float, _ blue: Float) throws -> RoomTone.Daylight {
+            let wall = [SIMD3<Float>](repeating: SIMD3(red, 0.7, blue), count: 300)
+            return try XCTUnwrap(RoomTone.Daylight(rgb: wall))
+        }
+        let neutral = try field(0.7, 0.7)
+        let cool = try field(0.66, 0.74)
+        var tone = RoomTone()
+        tone.observeDaylight(camera: neutral, room: cool, photoRoom: true)
+        tone.step(5, indoorShare: 1)
+        let initial = tone.value
+        tone.observeBackgroundWarmth(0.08)
+        tone.step(1.0 / 30, indoorShare: 1)
+        XCTAssertGreaterThan(tone.value.daylight.w, initial.daylight.w)
+        XCTAssertLessThan(tone.value.daylight.w, 0.01)
+        tone.step(5, indoorShare: 1)
+        var expected = initial
+        expected.daylight.w = 0.06
+        XCTAssertEqual(tone.value, expected)
+        tone.step(5, indoorShare: 0)
+        XCTAssertEqual(tone.value, initial)
+        tone.observeBackgroundWarmth(0)
+        tone.step(5, indoorShare: 1)
+        XCTAssertEqual(tone.value, initial)
+        tone.observeBackgroundWarmth(0.08)
+        tone.step(5, daylight: 0, indoorShare: 1)
+        XCTAssertEqual(tone.value.daylight, .zero)
+    }
+
+    func testStableFaceReplacesProvisionalWallFitOnce() throws {
+        func field(_ dark: Float, _ wall: SIMD3<Float>, _ bright: Float) throws -> RoomTone.Daylight {
+            let pixels = Array(repeating: SIMD3<Float>(repeating: dark), count: 60)
+                + Array(repeating: wall, count: 480)
+                + Array(repeating: SIMD3<Float>(repeating: bright), count: 60)
+            return try XCTUnwrap(RoomTone.Daylight(rgb: pixels, ambient: RoomTone.Ambient(pixels: pixels)))
+        }
+        let wall = try field(0.68, .init(0.80, 0.82, 0.84), 0.89)
+        let room = try field(0.01, .init(0.68, 0.64, 0.60), 0.94)
+        let settled = try field(0.22, .init(repeating: 0.70), 0.86)
+        var tone = RoomTone()
+        tone.observeDaylight(camera: wall, room: room, stableCheeks: false)
+        tone.step(5)
+        XCTAssertLessThan(tone.value.daylight.w, 0)
+        XCTAssertFalse(tone.needsDaylight(stableCheeks: false))
+        XCTAssertTrue(tone.needsDaylight(stableCheeks: true))
+        tone.observeDaylight(camera: settled, room: room)
+        tone.step(5)
+        XCTAssertEqual(tone.value.daylight, settled.correction(for: room))
+        XCTAssertGreaterThan(tone.value.daylight.x, wall.softLightFit(for: room).x)
+        XCTAssertFalse(tone.needsDaylight(stableCheeks: true))
+    }
+
+    func testBacklitRoomCanSettleBeforeThePresenterLooksUp() throws {
+        let grid = RoomTone.Range.grid
+        let body = CGRect(x: 32, y: 0, width: 32, height: 54)
+        let mask = CIImage.white.cropped(to: body).composited(over: CIImage.black.cropped(to: grid))
+        func field(_ level: CGFloat, _ rect: CGRect) -> CIImage {
+            CIImage(color: CIColor(red: level, green: level, blue: level, colorSpace: srgb)!).cropped(to: rect)
+        }
+        let wall = field(0.33, CGRect(x: 0, y: 0, width: 9, height: 54))
+            .composited(over: field(0.99, CGRect(x: 88, y: 0, width: 8, height: 54)))
+            .composited(over: field(0.8, grid))
+        let context = CIContext()
+        let room = try XCTUnwrap(RoomTone.Daylight(image: field(0.02, grid), excluding: mask, context: context))
+        func reading(_ level: CGFloat) throws -> RoomTone.Daylight {
+            try XCTUnwrap(RoomTone.Daylight(image: field(level, body).composited(over: wall),
+                                            excluding: mask, context: context))
+        }
+        let camera = try reading(0.18)
+        let dark = try reading(0.015)
+        XCTAssertGreaterThan(camera.highlight - camera.shadow, 0.5)
+        XCTAssertEqual(camera.black, dark.black)
+        let deepWall = field(0.03, CGRect(x: 0, y: 0, width: 2, height: 54)).composited(over: wall)
+        let detailed = try XCTUnwrap(RoomTone.Daylight(image: deepWall, excluding: mask, context: context))
+        XCTAssertEqual(detailed.softLightFit(for: room), .zero)
+        XCTAssertLessThanOrEqual(dark.softLightFit(for: room).x, 10.0 / 255)
+        var tone = RoomTone()
+        XCTAssertTrue(tone.needsDaylight(stableCheeks: false, hasFace: false))
+        tone.observeDaylight(camera: camera, room: room, stableCheeks: false, hasFace: false)
+        let target = camera.softLightFit(for: room)
+        XCTAssertEqual(tone.value.daylight, .zero)
+        var lastLift: Float = 0
+        for _ in 0..<30 {
+            tone.step(1.0 / 30, validFrame: false)
+            let lift = tone.value.daylight.x
+            XCTAssertGreaterThan(lift, lastLift)
+            lastLift = lift
+        }
+        XCTAssertGreaterThan(lastLift, 0.85 * target.x)
+        XCTAssertLessThan(lastLift, 0.95 * target.x)
+        tone.step(2, validFrame: false)
+        XCTAssertEqual(tone.value.daylight, target)
+        tone.step(1, validFrame: false)
+        XCTAssertEqual(tone.value.daylight, target)
+        XCTAssertGreaterThan(tone.value.daylight.x, 10.0 / 255)
+        XCTAssertLessThan(tone.value.daylight.y, 0)
+        XCTAssertFalse(tone.needsDaylight(stableCheeks: false, hasFace: false))
+        XCTAssertTrue(tone.needsDaylight(stableCheeks: true))
+        tone.observeDaylight(camera: camera, room: room)
+        XCTAssertFalse(tone.needsDaylight(stableCheeks: true))
+        let ramp = render((0...255).map(Float.init), tone)
+        XCTAssertTrue(zip(ramp, ramp.dropFirst()).allSatisfy(<))
+        XCTAssertEqual(ramp[255], 255, accuracy: 0.01)
     }
 
     func testNightAmbientIgnoresWardrobeAndNeedsVisibleBackground() throws {

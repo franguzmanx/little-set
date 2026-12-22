@@ -180,18 +180,20 @@ float4 boundary(float4 room, SampledTex photo, SampledTex alpha, float4 inner, f
                 float4 wideOuter, float4 history, float4 traced, float2 pos) {
     float4 native = at(alpha, pos), p = at(photo, pos);
     float a = clamp(native.r, 0.0, 1.0);
+    // Extend coverage across the sensor limit so the last two rows do not
+    // acquire a synthetic silhouette normal pointing into the image.
     // Pixels well inside Vision's opaque mask (>=3 px from the silhouette) must never
     // be turned semi-transparent when backlit specular highlights resemble the bright window.
-    float coreAlpha = min(min(rgbAt(alpha, pos + float2(2.5, 0)).r, rgbAt(alpha, pos - float2(2.5, 0)).r),
-                          min(rgbAt(alpha, pos + float2(0, 2.5)).r, rgbAt(alpha, pos - float2(0, 2.5)).r));
+    float coreAlpha = min(min(sampleMaskBorder(alpha, pos + float2(2.5, 0)).r, sampleMaskBorder(alpha, pos - float2(2.5, 0)).r),
+                          min(sampleMaskBorder(alpha, pos + float2(0, 2.5)).r, sampleMaskBorder(alpha, pos - float2(0, 2.5)).r));
     float solidInterior = smoothstep(0.85, 0.97, a) * smoothstep(0.80, 0.95, coreAlpha);
     float3 rimNear = float3(0), rimFar = float3(0);
     float rimSupport = 0;
     // A clean photographic edge gives the original background and foreground
     // directly along its normal, including motion blur and lens defocus.
     if (a > 0.01 && min(inner.a, outer.a) > 0.006 && traced.r < 0.15) {
-        float2 grad = float2(rgbAt(alpha, pos + float2(2, 0)).r - rgbAt(alpha, pos - float2(2, 0)).r,
-                             rgbAt(alpha, pos + float2(0, 2)).r - rgbAt(alpha, pos - float2(0, 2)).r);
+        float2 grad = float2(sampleMaskBorder(alpha, pos + float2(2, 0)).r - sampleMaskBorder(alpha, pos - float2(2, 0)).r,
+                             sampleMaskBorder(alpha, pos + float2(0, 2)).r - sampleMaskBorder(alpha, pos - float2(0, 2)).r);
         float strength = length(grad);
         if (strength > 0.08) {
             float2 n = grad / strength;
@@ -496,7 +498,7 @@ kernel void gradeRoom(Tex base [[texture(0)]], texture3d<float> viewCube [[textu
         float3 rgb = select(e / 12.92f, pow((e + 0.055f) / 1.055f, float3(2.4f)), e >= 0.04045f);
         x = preserveShadows(incident, rgb);
     }
-    x = roomToneRGB(x, u[4].xyz, u[5].xyz, float2(u[1].y, u[2].w), u[3].w, u[7], u[8]) * b.a;
+    x = roomToneRGB(x, u[4].xyz, u[5].xyz, float2(u[1].y, u[2].w), u[3].w, u[7], u[8], u[9]) * b.a;
     float3 o = max(x * (1.0f - u[2].y * dot(d, d)), 0.0f);
     dst.write(float4(o, b.a), p);
 }
@@ -508,13 +510,17 @@ float4 roomPixel(Tex base, Tex old, Tex grain, float2 q, constant float4 *u) {
     float y = dot(o, float3(.2126, .7152, .0722));
     float2 p = fmod(floor(q) + u[1].zw, 128.) + .5;
     float f = u[2].x;
-    float supported = smoothstep(16.0/255.0, 32.0/255.0, roomEncode(y));
+    float level = roomEncode(y);
+    float supported = smoothstep(16.0/255.0, 32.0/255.0, level);
     float3 n = sensorNoise(grain, p, y) * mix(u[5].w, 1.0f, supported);
     if (f < 1)
         n = mix(sensorNoise(old, p, y) * mix(u[4].w, 1.0f, supported), n, f);
     float3 slope = max(float3(1. / 12.92), (2.4 / 1.055) * pow(o, float3(1. - 1. / 2.4)));
     float lumaNoise = dot(n, float3(.2126, .7152, .0722));
-    float3 scaledNoise = u[6].y * lumaNoise + min(1.0f,u[6].y) * (n-lumaNoise);
+    float scale = mix(u[10].x, u[10].y, smoothstep(80.0/255.0, 112.0/255.0, level));
+    scale = mix(scale, u[10].z, smoothstep(128.0/255.0, 160.0/255.0, level));
+    scale = min(scale, mix(max(1.0f, scale), u[10].w, smoothstep((u[11].x - 32.0f)/255.0f, u[11].x/255.0f, level)));
+    float3 scaledNoise = u[6].y * scale * lumaNoise + min(1.0f,u[6].y) * (n-lumaNoise);
     return float4(o + scaledNoise * (32. / 255.) * slope, b.a);
 }
 struct HairSample {
@@ -540,9 +546,10 @@ kernel void mark(Tex alpha [[texture(2)]],
         float a = at(alphaS, q).r;
         if (a > 0)
             atomic_store_explicit(&covered, 1, memory_order_relaxed);
-        if (a < 1 || at(alphaS, q + float2(1, 0)).r < 1 ||
-            at(alphaS, q - float2(1, 0)).r < 1 ||
-            at(alphaS, q + float2(0, 1)).r < 1 || at(alphaS, q - float2(0, 1)).r < 1)
+        // Only an open sample inside the sensor warrants edge reconstruction.
+        if (a < 1 || sampleMaskBorder(alphaS, q + float2(1, 0)).r < 1 ||
+            sampleMaskBorder(alphaS, q - float2(1, 0)).r < 1 ||
+            sampleMaskBorder(alphaS, q + float2(0, 1)).r < 1 || sampleMaskBorder(alphaS, q - float2(0, 1)).r < 1)
             atomic_store_explicit(&open, 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -923,10 +930,60 @@ inline bool loadHairSample(device const HairSample *buf, int4 rect, int2 p, uint
 
 // Match observed strands before compositing the new room. Marginalize over
 // small displacements: a single winning sample can jump between two curls.
+// Hair reconstruction and temporal blending follow boundary's optical solve.
+// Remove remaining old-wall light only when a smooth head edge
+// supplies clear foreground and background samples on its normal.
+float4 removeScalpRim(float4 subject, Tex photo, SampledTex alpha, float2 q, float3 room,
+                      float2 offset, float ridge, float rim, float seam) {
+    if (offset.y < .18 || offset.y > 1.35 || abs(offset.x) > .94 ||
+        ridge > .065 || rim > 0 || seam > .05 || subject.a <= 0) return subject;
+    float a = at(alpha, q).r;
+    if (a <= .42 || a >= .97) return subject;
+    float2 dx = float2(5, 0), dy = float2(0, 5);
+    float2 gradient = float2(at(alpha, q+dx).r - at(alpha, q-dx).r,
+                            at(alpha, q+dy).r - at(alpha, q-dy).r);
+    float strength = length(gradient);
+    if (strength < .35) return subject;
+    float2 n = gradient / strength;
+    if (dot(n, normalize(-offset)) < .4) return subject;
+    float2 margin = min(q, alpha.photoSize-q) - 22.0 * abs(n);
+    if (min(margin.x, margin.y) < .5 ||
+        at(alpha, q-7*n).r > .04 || at(alpha, q+7*n).r < .97 ||
+        at(alpha, q+22*n).r < .97) return subject;
+
+    float3 near = rgbAt(photo, q+5*n), inner = rgbAt(photo, q+7*n), core = rgbAt(photo, q+22*n);
+    float3 own = (near + inner) * .5;
+    if (high(abs(near-inner)) > .026) return subject;
+    // The contour and deeper scalp may have very different exposure.
+    // Compare chromaticity so shading alone does not veto the contour.
+    float ownPeak = high(own), corePeak = high(core);
+    float continuity = smoothstep(.012, .026, min(ownPeak, corePeak)) *
+        (1.0 - smoothstep(.13, .28, high(abs(own / max(ownPeak, .001) - core / max(corePeak, .001)))));
+    if (continuity <= 0) return subject;
+
+    const float3 w = float3(.2126, .7152, .0722);
+    float3 oldNear = rgbAt(photo, q-7*n), oldFar = rgbAt(photo, q-10*n);
+    if (high(abs(oldNear-oldFar)) > .04) return subject;
+    float3 photographedWall = (oldNear+oldFar) * .5;
+    float wallY = dot(photographedWall, w);
+    float ownY = max(dot(near, w), dot(inner, w)), roomY = dot(room, w);
+    float3 camera = rgbAt(photo, q);
+    float3 axis = photographedWall-own;
+    float mixFraction = clamp(dot(camera-own, axis) / max(dot(axis, axis), .0001), 0.0, 1.0);
+    float error = high(abs(camera-mix(own, photographedWall, mixFraction)));
+    float trust = smoothstep(.035, .11, wallY-max(ownY, roomY))
+        * smoothstep(.08, .28, mixFraction) * (1.0 - smoothstep(.91, .97, a))
+        * (1.0 - smoothstep(.035, .09, error)) * continuity;
+    float foreground = dot(subject.rgb, w);
+    float excess = max(foreground + (1.0-subject.a) * roomY - max(ownY, roomY) - .002, 0.0);
+    subject.rgb *= 1.0 - min(1.0, trust * excess / max(foreground, .0001));
+    return subject;
+}
+
 void writeEdge(texture2d<float, access::write> output, device HairSample *samples,
                device const HairSample *previous,
                uint frame, int4 currRect, int4 prevRect,
-               uint2 p, float4 subject, float3 room, Tex photo, float2 line, float4 face,
+               uint2 p, float4 subject, float3 room, Tex photo, SampledTex alpha, float2 line, float4 face,
                float support, float backdropConfidence, float textureSupport, float seam, float rim) {
     float2 q = float2(p) + .5;
     float2 offset = (q - face.xy) / max(face.zw, float2(1));
@@ -1050,6 +1107,8 @@ void writeEdge(texture2d<float, access::write> output, device HairSample *sample
     // Keep only the missing coverage. A faint rim should neither bypass
     // the edge solve nor leave an opaque trail when the wearer turns.
     if (rim > subject.a) subject += float4(rgbAt(photo, q), 1) * (rim - subject.a);
+    if (face.z > 0 && any(room > float3(0.0f)))
+        subject = removeScalpRim(subject, photo, alpha, q, room, offset, line.r, rim, seam);
     output.write(subject, p);
 }
 
@@ -1074,6 +1133,13 @@ float templeRim(Tex photo, SampledTex matte, float2 q, float4 face) {
             return smoothstep(.10, .26, contrast) * smoothstep(.065, .16, ridge);
     }
     return 0;
+}
+
+// Compare a gain change and a neutral reflection on the same surface.
+// The latter adds approximately the same offset to every channel.
+float surfaceError(float3 current, float3 reference, float gainError) {
+    float3 delta = current - reference;
+    return min(gainError, .5 * (high(delta) + high(-delta)));
 }
 
 kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [[texture(2)]],
@@ -1103,7 +1169,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     float roomMatch = 0;
     float interiorChange = 0;
     float patchChange = 1;
-    if (nativeA < .995 && clear.a > .40) {
+    if (clear.a > .40 && (nativeA < .995 || clear.a > .55)) {
         float3 current = sqrt(max(rgbAt(photo, q), float3(0)));
         float3 empty = sqrt(max(clear.rgb / clear.a, float3(0)));
         float error = high(abs(current - empty));
@@ -1113,7 +1179,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         // A saturated wall can have one bright channel even in a blurred
         // gap. Require at least two bright channels before trusting the matte.
         float middle = max(min(empty.r, empty.g), min(max(empty.r, empty.g), empty.b));
-        if (nativeA > .50 && clear.a > .51 && error > .015 && high(empty) > .70 &&
+        if (nativeA > .50 && nativeA < .995 && clear.a > .51 && error > .015 && high(empty) > .70 &&
             middle > .56 && high(current) > .58) {
             float gain = dot(current, empty) / max(.0001, dot(empty, empty));
             float chroma = high(abs(current - gain * empty));
@@ -1124,8 +1190,26 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
                 * smoothstep(.012, .030, chroma) * smoothstep(.51, .72, clear.a)
                 * smoothstep(.70, .80, high(empty)) * smoothstep(.58, .72, high(current));
         }
-        if (error < .1) {
-            float agreement = 0, texture = 0, changed = 0;
+        // On coloured material, a small change in illumination can exceed
+        // the absolute threshold even when the observed surface is the same.
+        // Keep the existing neighbourhood check and require a verified sample.
+        float colour = min(high(current) + high(-current), high(empty) + high(-empty));
+        bool dense = nativeA >= .995;
+        // A translucent finger can pick up the colour of the wall. Only
+        // extend the reflection test into high-coverage regions.
+        float coverage = smoothstep(.80, .90, nativeA);
+        bool verifiedColour = clear.a > .55 && colour > .40 && error < mix(.18, .22, coverage);
+        float colourMatch = 0;
+        if (verifiedColour) {
+            float gain = clamp(dot(current, empty) / max(.001, dot(empty, empty)), .8, 1.2);
+            float residual = high(abs(current - gain * empty));
+            float confidence = smoothstep(.40, .50, colour);
+            float chromaError = mix(residual, surfaceError(current, empty, residual), coverage);
+            colourMatch = coverage * confidence * (1.0 - smoothstep(.05, .10, chromaError));
+            error = mix(error, min(error, chromaError), confidence);
+        }
+        if (error < .1 && (!dense || verifiedColour)) {
+            float agreement = 0, texture = 0, changed = 0, surface = 0;
             const float2 offsets[4] = {float2(4, 0), float2(-4, 0), float2(0, 4), float2(0, -4)};
             for (int k = 0; k < 4; k++) {
                 float2 pos = q + offsets[k];
@@ -1133,6 +1217,11 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
                 float3 now = sqrt(max(rgbAt(photo, pos), float3(0)));
                 float3 ref = sqrt(max(old.rgb / max(old.a, .001), float3(0)));
                 float difference = high(abs(now - ref));
+                if (colourMatch > 0 && old.a > .51) {
+                    float gain = clamp(dot(now, ref) / max(.001, dot(ref, ref)), .8, 1.2);
+                    float residual = surfaceError(now, ref, high(abs(now - gain * ref)));
+                    surface += 1.0 - smoothstep(.04, .10, max(residual, .4 * difference));
+                }
                 float match = step(.40, old.a) * (1.0 - smoothstep(.055, .11, difference));
                 changed += step(.40, old.a) * smoothstep(.010, .020, difference);
                 agreement += match;
@@ -1145,6 +1234,10 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
             float tolerance = mix(.038, .10, max(detail, soft));
             float confidence = max(soft, smoothstep(.1, 1.75, agreement));
             roomMatch = (1.0 - smoothstep(tolerance * .68, tolerance, error)) * confidence;
+            // A dense matte can still follow a moving background. Only
+            // contradict it where the recorded patch agrees on several sides.
+            float verified = colourMatch * smoothstep(1.5, 3.0, surface);
+            roomMatch = dense ? verified : max(roomMatch, verified);
             patchChange = max(smoothstep(.01, .025, error), smoothstep(.5, 1.5, changed));
         }
     }
@@ -1263,7 +1356,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float4 hair = float4(0);
         if (backdrop.a > .001)
             hair = resolveHair(hair, photo, lines, q, here, backdrop);
-        writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam) * (1.0 - roomMatch), float3(0), photo, here, face,
+        writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, hair * (1.0 - seam) * (1.0 - roomMatch), float3(0), photo, alphaS, here, face,
                   support, backdrop.a, localSupport.g, seam, rim);
         return;
     }
@@ -1300,7 +1393,7 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
     }
     if (opaqueCore > 0)
         subject = mix(subject, float4(rgbAt(photo, q), 1), opaqueCore);
-    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject, background.rgb, photo, here, face,
+    writeEdge(output, samples, previous, frame, currHairRect, prevHairRect, p, subject, background.rgb, photo, alphaS, here, face,
               support, backdrop.a, localSupport.g, seam, rim);
 }
 
@@ -1313,6 +1406,13 @@ float4 sampleHairEdge(Tex subject, Tex photo, float2 c, float4 face, float scale
     float2 offset = (c - face.xy) / max(face.zw, float2(1));
     float head = smoothstep(-.46, -.21, offset.y) * (1.0 - smoothstep(1.0, 1.35, abs(offset.x)))
         * (1.0 - smoothstep(1.35, 1.7, offset.y));
+    // The sensor pass has already resolved thin strokes around the temples.
+    // A second broad hair fit here averages the rim with the clear lens.
+    float temple = smoothstep(.26, .34, abs(offset.x))
+        * (1.0 - smoothstep(.73, .81, abs(offset.x)))
+        * (1.0 - smoothstep(.19, .25, abs(offset.y)));
+    head *= 1.0 - temple;
+
     if (head <= 0) return fg;
 
     // Span the same patch with fewer bilinear taps. Leave one pixel

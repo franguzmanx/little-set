@@ -45,7 +45,8 @@ struct FaceDirection {
         abs(value) <= StateRule.softSide ? 0 : (value > 0 ? 1 : -1)
     }
 
-    mutating func observe(_ sample: Double?, at time: Double, maximumGap: Double = 1) {
+    mutating func observe(_ sample: Double?, at time: Double, maximumGap: Double = 1,
+                          stableOpening: Bool = false) {
         guard let sample, sample.isFinite else {
             continuous = false
             if accepted != nil { observedSeconds = 0 }
@@ -62,7 +63,10 @@ struct FaceDirection {
         continuous = true
         zone = next
         let dropToSoft = next == 0 && (accepted == nil || zone(of: accepted!) == 0 || observedSeconds >= 2.0)
-        if dropToSoft || accepted.map({ zone(of: $0) == next }) == true || observedSeconds >= StateRule.holdSeconds {
+        // Five agreeing cheek pairs already establish the initial key. A later
+        // change of side still needs the full uninterrupted hold.
+        let firstKey = accepted == nil && stableOpening && abs(side) >= StateRule.hardSide
+        if firstKey || dropToSoft || accepted.map({ zone(of: $0) == next }) == true || observedSeconds >= StateRule.holdSeconds {
             if let accepted, zone(of: accepted) == next {
                 // Express the deadband in stops of cheek contrast. A change
                 // in camera pose below metering precision keeps the room fixed.

@@ -120,7 +120,7 @@ final class MetalRoomOutputEfficiencyTests: XCTestCase {
         XCTAssertNil(output.receiverDepth)
 
         // 5. Shadow/relight on the SAME cached room token lazily allocates receiverDepth and shades the room.
-        let depth = CIImage(color: CIColor(red: 2, green: 2, blue: 2, colorSpace: linear)!).cropped(to: extent)
+        let depth = RoomRealism.wallDepth(2).cropped(to: extent)
         let matte = CIImage(color: CIColor(red: 1, green: 1, blue: 1, colorSpace: linear)!).cropped(to: extent)
         let shadow = try XCTUnwrap(RoomRealism.shadowField(depth: depth, matte: matte, side: 0, subject: 0.8))
         var shadowRecipe = baseRecipe
@@ -150,6 +150,14 @@ final class MetalRoomOutputEfficiencyTests: XCTestCase {
         }
         XCTAssertLessThan(sampleLuma(shadedPB), sampleLuma(unlitPB) - 0.02,
                           "Lazy receiverDepth must still shade an already-cached room token")
+
+        let farDepth = RoomRealism.wallDepth(8).cropped(to: extent)
+        shadowRecipe.shadow = try XCTUnwrap(RoomRealism.shadowField(depth: farDepth, matte: matte, side: 0, subject: 0.8))
+        withShadow.recipe = shadowRecipe
+        let farPB = try XCTUnwrap(outPool.make())
+        submitAndWait(output, withShadow, into: farPB, label: "changed depth on cached room")
+        XCTAssertEqual(sampleLuma(farPB), sampleLuma(unlitPB), accuracy: 0.005,
+                       "Changing the receiver depth must invalidate it even with the same room token")
     }
 
     func testDirectMatteTracksOffCenterEdgeInCroppedFourThirdsCamera() throws {

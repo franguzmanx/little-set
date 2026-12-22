@@ -90,8 +90,8 @@ struct CameraLensFit {
     private(set) var goal: Double?
 
     /// When capture EXIF does not report focus/aperture, presenter features have
-    /// a small intrinsic edge-width margin over crisp 3D surfaces. Subtract that
-    /// margin in quadrature so blur rises continuously from zero instead of
+    /// a small intrinsic edge-width margin over crisp 3D surfaces at 1280x720.
+    /// Subtract that margin in quadrature so blur rises continuously from zero instead of
     /// jumping across a hard 1 px cliff, while sharp cameras stay at the natural
     /// optical floor instead of 0 px.
     static let unmeasuredFloorSigma = 0.55
@@ -170,12 +170,17 @@ struct CameraLensFit {
     /// jacket must not add another defocus pass to a shallow-focus lens.
     /// Mean gradient also measures subject matter. A wide window frame can
     /// retain the same integrated contrast after several pixels of defocus.
-    static func outputBlur(baseline: Double, lens: Double, matched: Double?, wall: Double?, ceiling: Double? = nil) -> Double {
+    static func outputBlur(baseline: Double, lens: Double, matched: Double?, wall: Double?,
+                           ceiling: Double? = nil, cameraResolutionSigma: Double = 0,
+                           lowLightSigma: Double = 0) -> Double {
         let optical = max(baseline, wall ?? matched ?? lens)
         guard wall == nil, let ceiling, ceiling.isFinite, ceiling > optical else { return optical }
-        // For a Gaussian edge, peak gradient falls as 1/sigma. Allow the
-        // intended softening margin once, relative to the optical match.
-        return min(ceiling, optical / PersonSharpnessCeiling.targetRatio)
+        // Peak gradient falls as 1/sigma on a Gaussian edge. Apply that margin
+        // before adding the camera's resolution and low-light softness.
+        let cameraPlane = min(optical, hypot(cameraResolutionSigma, lowLightSigma))
+        let nativeOptics = sqrt(max(0, optical * optical - cameraPlane * cameraPlane))
+        let limit = hypot(nativeOptics / PersonSharpnessCeiling.targetRatio, cameraPlane)
+        return min(ceiling, limit)
     }
 
     /// A defocus disk has per-axis sigma diameter/4. The measured edge
@@ -184,13 +189,15 @@ struct CameraLensFit {
         hypot(presenter, (disk ?? 0) * sqrt(2 * .pi) / 4)
     }
 
-    static func required(target: Double, source: Double, disk: Double?) -> Bool {
-        disk == nil && target*target - source*source > 2 * .pi * unmeasuredStartSigma * unmeasuredStartSigma
+    static func required(target: Double, source: Double, disk: Double?, pixelScale: Double = 1) -> Bool {
+        let minimumSigma = unmeasuredStartSigma * pixelScale
+        return disk == nil && target*target - source*source > 2 * .pi * minimumSigma * minimumSigma
     }
 
-    static func blurTarget(target: Double, source: Double, disk: Double?) -> Double {
+    static func blurTarget(target: Double, source: Double, disk: Double?, pixelScale: Double = 1) -> Double {
         guard disk == nil else { return target }
-        let floorVariance = 2 * .pi * unmeasuredFloorSigma * unmeasuredFloorSigma
+        let minimumSigma = unmeasuredFloorSigma * pixelScale
+        let floorVariance = 2 * .pi * minimumSigma * minimumSigma
         return sqrt(max(source * source, target * target - floorVariance))
     }
 
@@ -538,18 +545,22 @@ struct LensEdges {
     /// Detect genuine shallow depth of field where the real background behind
     /// the presenter is markedly softer than the presenter's own resolved edges.
     static func isShallowBackground(onPerson: (camera: Double, room: Double)?,
-                                    behind: (camera: Double, room: Double)?) -> Bool {
+                                    behind: (camera: Double, room: Double)?, pixelScale: Double = 1) -> Bool {
         guard let onPerson, let behind else { return false }
-        return onPerson.camera < 3.2 && behind.camera > max(onPerson.camera + 1.2, onPerson.camera * 1.45)
+        return isResolvedPresenter(onPerson.camera, pixelScale: pixelScale)
+            && behind.camera > max(onPerson.camera + 1.2 * pixelScale, onPerson.camera * 1.45)
     }
 
-    /// Combine presenter and background edge widths: on a deep-DoF webcam the real
-    /// room behind can prove the lens is sharper than soft skin, whereas a presenter
-    /// (< 3.2 px) in front of a clearly defocused background (> max(+1.2 px, 1.45x))
-    /// indicates genuine shallow depth of field (DSLR/mirrorless/fast portrait lens).
+    /// The resolved-edge threshold is calibrated on a 1280x720 frame.
+    static func isResolvedPresenter(_ width: Double, pixelScale: Double) -> Bool {
+        width < 3.2 * pixelScale
+    }
+
+    /// Compare presenter and background edge widths to select the focus reading.
     static func cameraResolution(onPerson: (camera: Double, room: Double)?,
-                                 behind: (camera: Double, room: Double)?) -> (camera: Double, room: Double)? {
-        if isShallowBackground(onPerson: onPerson, behind: behind) {
+                                 behind: (camera: Double, room: Double)?,
+                                 pixelScale: Double = 1) -> (camera: Double, room: Double)? {
+        if isShallowBackground(onPerson: onPerson, behind: behind, pixelScale: pixelScale) {
             return behind
         }
         return sharper(onPerson, behind)

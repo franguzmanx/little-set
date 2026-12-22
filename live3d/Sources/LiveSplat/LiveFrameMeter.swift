@@ -187,6 +187,29 @@ final class LiveFrameMeter {
     private var sceneTimes = [Double](), latency = [Double]()
     private var prior: Timeline?
 
+    // A hidden preview can remain idle for minutes. Start a fresh process
+    // energy and frame interval sample on the first frame after resuming.
+    func pause() {
+        previous = nil
+        lastFrame = nil
+        prior = nil
+        intervals.removeAll(keepingCapacity: true)
+        pending.removeAll()
+        playoutTrace.removeAll(keepingCapacity: true)
+        visionTimes.removeAll(keepingCapacity: true)
+        requestTimes.removeAll(keepingCapacity: true)
+        sceneTimes.removeAll(keepingCapacity: true)
+        latency.removeAll(keepingCapacity: true)
+        inputLock.withLock {
+            inputs.removeAll(keepingCapacity: true)
+            omittedInputs = 0
+        }
+        stagesLock.withLock {
+            roles.removeAll(keepingCapacity: true)
+            systemMicros.removeAll(keepingCapacity: true)
+        }
+    }
+
     func begin(pts: Double, arrival: Double, visionStart: Double, visionEnd: Double, dequeue: Double, request: Double) {
         guard pts.isFinite else { return }
         if pending.count >= 4, let oldest = pending.min(by: { $0.value.arrival < $1.value.arrival }) {

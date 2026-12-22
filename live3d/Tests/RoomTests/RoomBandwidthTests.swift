@@ -7,6 +7,55 @@ import XCTest
 @testable import LiveSplat
 
 final class RoomBandwidthTests: XCTestCase {
+    func testBackgroundTextureNeedsTwoBandsAndReturnsWhenEvidenceExpires() {
+        var change = CameraGrain.TextureChange()
+        let atlas = SIMD3<Float>(0.6, 0.4, 0.3)
+        let burst = SIMD2<Float>(0.6, 0.45)
+        change.observe(SIMD2(0.7, 0.3), atlas: atlas)
+        change.observe(burst, atlas: atlas)
+        change.advance(seconds: 0.1)
+        XCTAssertEqual(change.scale, SIMD2(repeating: 1))
+        change.observe(burst, atlas: atlas)
+        change.advance(seconds: 0.1)
+        XCTAssertGreaterThan(change.scale.min(), 1)
+        XCTAssertLessThan(change.scale.max(), 1.5)
+        for _ in 0..<12 {
+            change.observe(SIMD2(-1, 0.6), atlas: atlas)
+            change.advance(seconds: 0.1)
+        }
+        XCTAssertEqual(change.scale.max(), 1, accuracy: 0.001)
+        change.observe(burst, atlas: atlas)
+        change.advance(seconds: 0.1)
+        XCTAssertEqual(change.scale.max(), 1, accuracy: 0.001)
+    }
+
+    func testQuieterMidtonesLeaveTheBrightBandAlone() {
+        var change = CameraGrain.TextureChange()
+        let atlas = SIMD3<Float>(0.6, 0.4, 0.3)
+        let quiet = SIMD2<Float>(0.32, 0.3)
+        for _ in 0..<10 {
+            change.observe(quiet, atlas: atlas)
+            change.advance(seconds: 0.1)
+        }
+        XCTAssertEqual(change.scale.x, 0.8, accuracy: 0.001)
+        XCTAssertEqual(change.scale.y, 1)
+    }
+
+    func testCorroboratedExposureEndsOnTheFirstQuietFrame() {
+        var change = CameraGrain.TextureChange()
+        let atlas = SIMD3<Float>(0.6, 0.4, 0.3)
+        let quiet = SIMD2<Float>(0.32, 0.3)
+        change.observe(quiet, atlas: atlas)
+        change.advance(seconds: 1.0 / 30)
+        change.observe(SIMD2(0.56, 0.42), atlas: atlas)
+        change.advance(seconds: 1.0 / 30)
+        XCTAssertGreaterThan(change.scale.min(), 1.2)
+        change.observe(quiet, atlas: atlas)
+        change.advance(seconds: 1.0 / 30)
+        XCTAssertEqual(change.scale.y, 1)
+        XCTAssertEqual(change.scale.x, 0.8, accuracy: 0.001)
+    }
+
     func testNaturalFloorAndIndependentCameraVariances() {
         let floor = CameraLensFit.naturalFloor(wallMetres: 3.8)
         XCTAssertEqual(floor, 0.70, accuracy: 1e-12)
@@ -146,6 +195,137 @@ final class RoomBandwidthTests: XCTestCase {
         XCTAssertEqual(point(1,0,0.25,noise: 0.7).match(noise: 0.5).amplitude, 0)
     }
 
+    func testGrainBudgetUsesMeasuredBrightnessBandsIndependently() {
+        let point = RoomBandwidth.Point(
+            blur: 1, detail: 0,
+            bare: .init(sharp: 0.3, noise: 1, bandNoise: SIMD3(0.3, 0.5, 1.2)),
+            grained: .init(sharp: 0.3, noise: 2, bandNoise: SIMD3(hypot(0.3, 2), hypot(0.5, 2), hypot(1.2, 2))),
+            cleaned: .init(sharp: 0.3, noise: 0.7, bandNoise: SIMD3(0.3, 0.5, 0.6)))
+        let camera = RoomBandwidth.Reading(sharp: 0.3, noise: 0.8, bandNoise: SIMD3(-1, 1.3, 0.9))
+        let plate = RoomBandwidth.Reference(points: [point])
+        let limits = plate.grainLimits(at: 1, detail: 0, cleanup: 0, camera: camera)
+        XCTAssertEqual(limits.x, .infinity)
+        XCTAssertEqual(limits.y, 1.2, accuracy: 1e-9)
+        XCTAssertEqual(limits.z, 0)
+        let cleaned = plate.grainLimits(at: 1, detail: 0, cleanup: 1, camera: camera)
+        XCTAssertEqual(cleaned.y, limits.y)
+        XCTAssertEqual(cleaned.z, sqrt(0.9*0.9 - 0.6*0.6), accuracy: 1e-9)
+    }
+
+    func testMeasuredSensorBandFillsMissingCameraToneWithoutExtrapolating() {
+        let camera = RoomBandwidth.Reading(sharp: 0.3, noise: 1, brightnessBands: SIMD3(0, 99, 0),
+                                           bandNoise: SIMD3(-1, 1, -1))
+        let measured = camera.cameraReading(sensor: SIMD3(2, 2, 2), measured: SIMD3(-1, 0.5, 0.75))
+        XCTAssertEqual(measured.bandNoise.x, -1)
+        XCTAssertEqual(measured.bandNoise.y, 0.872 * 0.5, accuracy: 1e-9)
+        XCTAssertEqual(measured.bandNoise.z, 0.872 * 0.75, accuracy: 1e-9)
+    }
+
+    func testGrainIgnoresSmoothGradientsAndRejectsAnEdge() throws {
+        var scratch = [SIMD4<Float>](repeating: .zero, count: 8)
+        let ramp = (0..<64).map { 100 + 0.25*Float($0 % 8) }
+        let steeperRamp = (0..<64).map { 100 + 0.5*Float($0 % 8) }
+        let edge = (0..<64).map { $0 % 8 < 4 ? Float(100) : 110 }
+        XCTAssertEqual(try XCTUnwrap(CameraGrain.patchNoise(ramp, scratch: &scratch)), 0, accuracy: 0.0001)
+        XCTAssertNotNil(CameraGrain.patchNoise(ramp, scratch: &scratch, provisional: true))
+        XCTAssertNotNil(CameraGrain.patchNoise(steeperRamp, scratch: &scratch))
+        XCTAssertNil(CameraGrain.patchNoise(steeperRamp, scratch: &scratch, provisional: true))
+        XCTAssertNil(CameraGrain.patchNoise(edge, scratch: &scratch))
+    }
+
+    func testCorrelatedBackgroundGrainAndIndependentHighlightLimit() throws {
+        let width = 640, height = 360
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let color = CGColorSpace(name: CGColorSpace.sRGB)!
+        func frame(highlightLevel: Int, perturb: Bool) -> CIImage {
+            var rng = SeededGenerator(71)
+            var bytes = [UInt8](repeating: 255, count: width*height*4)
+            for i in 0..<(width*height) {
+                let highlight = i % width >= width/2
+                // Most highlight blocks have zero noise. The pooled spatial
+                // RMS must still account for the remaining noisy blocks.
+                let quietHighlight = highlight && (i % width)/8 % 5 < 3
+                let range: UInt64 = quietHighlight ? 1 : 5
+                let noise = Int(rng.next() % range) - Int(range/2)
+                let change = perturb && (i % 61 == 0) ? 1 : 0
+                let level = UInt8((highlight ? highlightLevel : 190) + noise + change)
+                let offset = 4*i
+                bytes[offset] = level; bytes[offset+1] = level; bytes[offset+2] = level
+            }
+            return CIImage(bitmapData: Data(bytes), bytesPerRow: width*4, size: bounds.size,
+                           format: .RGBA8, colorSpace: color)
+        }
+        let mask = CIImage(color: .black).cropped(to: bounds)
+        let context = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!])
+        func calibrate(_ level: Int) -> CameraGrain {
+            let camera = [frame(highlightLevel: level, perturb: false), frame(highlightLevel: level, perturb: true)]
+            var grain = CameraGrain()
+            for i in 0..<18 {
+                _ = grain.apply(to: camera[0], camera: camera[i%2], people: mask, frame: i, vignette: 0,
+                                protectToe: true, valid: false, reportedGain: 100, captureAtlas: true,
+                                context: context, settled: false, provisionalBackground: true)
+            }
+            return grain
+        }
+        let control = calibrate(231), lifted = calibrate(239)
+        let standardAtlas = try XCTUnwrap(control.atlas)
+        let liftedAtlas = try XCTUnwrap(lifted.atlas)
+        XCTAssertEqual(standardAtlas.shoulderEnd, 232)
+        XCTAssertEqual(liftedAtlas.shoulderEnd, 239, accuracy: 0.25)
+        for grain in [control, lifted] {
+            // The exposures share almost all their noise. Keep the spatial estimate.
+            XCTAssertGreaterThan(grain.rms, 0.8)
+            XCTAssertEqual(grain.chromaRMS, .zero)
+            let scale = try XCTUnwrap(grain.atlas).bandScales
+            XCTAssertEqual(scale.z, 1)
+            XCTAssertLessThan(scale.w, 0.92)
+            XCTAssertGreaterThan(scale.w, 0.45)
+        }
+        XCTAssertEqual(standardAtlas.bandScales.w, liftedAtlas.bandScales.w, accuracy: 0.01)
+
+        // One complete atlas tile cancels the random phase. The ratio cancels
+        // the common noise amplitude and checks only the CI shoulder curve.
+        let tile = CGRect(x: 0, y: 0, width: 128, height: 128)
+        func rms(_ grain: CameraGrain, at code: Int) -> Float {
+            let value = CGFloat(code) / 255
+            let flat = CIImage(color: CIColor(red: value, green: value, blue: value, colorSpace: color)!).cropped(to: tile)
+            let image = grain.applyOnly(to: flat, vignette: 0, protectToe: true, applyBandLimits: true)
+            var rgba = [SIMD4<Float>](repeating: .zero, count: 128*128)
+            context.render(image, toBitmap: &rgba, rowBytes: 128*16, bounds: tile, format: .RGBAf, colorSpace: color)
+            let mean = rgba.reduce(Float.zero) { $0 + $1.x } / Float(rgba.count)
+            return sqrt(rgba.reduce(Float.zero) { $0 + ($1.x - mean)*($1.x - mean) } / Float(rgba.count))
+        }
+        let controlRatio = rms(control, at: 231) / rms(control, at: 239)
+        let liftedRatio = rms(lifted, at: 231) / rms(lifted, at: 239)
+        XCTAssertEqual(controlRatio, 1, accuracy: 0.02)
+        XCTAssertGreaterThan(liftedRatio, controlRatio)
+        XCTAssertEqual(rms(lifted, at: 239), rms(control, at: 239), accuracy: 0.02/255)
+
+        // A global cut can leave the dark band too clean. Only restore
+        // measured headroom and keep the independent highlight rolloff.
+        func attenuated(shadowLimit: Double) -> CameraGrain {
+            var grain = control
+            let image = frame(highlightLevel: 231, perturb: false)
+            _ = grain.apply(to: image, camera: image, people: mask, frame: 18, vignette: 0,
+                            protectToe: true, valid: false, reportedGain: 100, seconds: 0.15,
+                            captureAtlas: true, context: context, settled: false,
+                            targetAmplitude: Double(control.rms) / 2,
+                            bandLimits: SIMD3(shadowLimit, .infinity, .infinity))
+            return grain
+        }
+        let unknown = attenuated(shadowLimit: .infinity)
+        let measured = attenuated(shadowLimit: Double(control.rms) * 2)
+        let limited = attenuated(shadowLimit: Double(control.rms) / 4)
+        XCTAssertEqual(try XCTUnwrap(unknown.atlas).bandScales.x, 1)
+        XCTAssertEqual(try XCTUnwrap(limited.atlas).bandScales.x, 0.5, accuracy: 0.001)
+        let restoredScale = try XCTUnwrap(measured.atlas).bandScales.x
+        XCTAssertEqual(restoredScale, 2 - exp(-0.15 / 0.25), accuracy: 0.001)
+        XCTAssertEqual(rms(measured, at: 65) / rms(unknown, at: 65), restoredScale, accuracy: 0.02)
+        for code in [112, 144, 225, 239] {
+            XCTAssertEqual(rms(measured, at: code), rms(unknown, at: code), accuracy: 0.001/255)
+        }
+    }
+
     func testFlatResidualFilterRemovesTextureAndKeepsStrongEdges() {
         let w = 64, h = 32
         let pixels: [Float] = (0..<w*h).flatMap { i in
@@ -219,6 +399,17 @@ final class RoomBandwidthTests: XCTestCase {
         let room = try XCTUnwrap(read(mask, false)), presenter = try XCTUnwrap(read(mask, true))
         XCTAssertEqual(room/presenter, 1, accuracy: 0.08)
         XCTAssertNil(read([UInt8](repeating: 0, count: mask.count), true))
+    }
+
+    func testAlreadySoftPlateCannotGainFocusByAddingBlur() throws {
+        // Sensor grain can raise the measured fine/mid ratio as edges disappear.
+        let reference = RoomBandwidth.Reference(points: [
+            point(1.2, 1, 0.19), point(1.2, 0, 0.20),
+            point(2.1, 0, 0.22), point(6.7, 0, 0.31)
+        ])
+        let target = try XCTUnwrap(reference.target(camera: .init(sharp: 0.76, noise: 1)))
+        XCTAssertEqual(target.blur, 1.2)
+        XCTAssertEqual(target.detail, 0)
     }
 
     func testSharpeningUsesTheMeasuredFloorAndNeverAddsWallDefocus() {

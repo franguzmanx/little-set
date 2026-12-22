@@ -42,13 +42,14 @@ struct RoomGeometry {
 
     /// Keep the bottom quarter of the view below the camera-height horizon.
     /// Furniture may lie anywhere, but these rays still see below eye level.
-    /// Zoom and the authored vertical crop both move that horizon on screen.
+    /// The room crop runs after camera framing. Its Y offset is a fraction of the output height.
     func composedPitch(_ physical: CGFloat, aspect: CGFloat, framing: CameraFraming,
-                       drop: CGFloat) -> CGFloat {
+                       drop: CGFloat, cropScale: CGFloat = 1, cropOffsetY: CGFloat = 0) -> CGFloat {
         guard moves else { return tilt }
         let range = tiltRange(aspect: aspect)
         let verticalTangent = tangent / aspect
-        let budget = (0.25 + framing.dy) / framing.scale - drop
+        let quarterBeforeCrop = (0.25 - cropOffsetY) / cropScale
+        let budget = (0.5 - quarterBeforeCrop + framing.dy) / framing.scale - drop
         let limit = atan(2 * verticalTangent * budget) * 180 / .pi
         // Below the knee use the physical pose. At the knee the slope is one,
         // then falls continuously to zero. The plate's coverage is always final.
@@ -85,13 +86,13 @@ enum RoomCatalog {
     private static let preferredDefaultIDs = ["A1_tower_real", "b13_08_r13", "b13_08_r8", "b12_it20"]
     private static let selectionKey = "selectedRoom"
     static let known: [String: (name: String, detail: String)] = [
-        "A1_tower_real": ("tower office", "Corner tower office with city view"),
-        "A2_tower_clean": ("tower clean", "Clean glass tower studio"),
-        "A3_river_balcony": ("river balcony", "Daylit balcony overlooking the river"),
-        "A4_glass_meeting": ("glass meeting room", "Bright glass meeting room"),
-        "A5_warehouse": ("warehouse", "Warm brick and timber loft"),
-        "A6_corner_glass_park_tower": ("park corner glass room", "Corner glass room above the park"),
-        "A7_glass_pavilion_lake_mountains": ("Alpine Lake Pavilion", "Glass pavilion overlooking an alpine lake"),
+        "A1_tower_real": ("Tower", "Corner tower office with city view"),
+        "A2_tower_clean": ("Skyline", "Clean glass tower studio"),
+        "A3_river_balcony": ("Balcony", "Daylit balcony overlooking the river"),
+        "A4_glass_meeting": ("Meeting Room", "Bright glass meeting room"),
+        "A5_warehouse": ("Warehouse", "Warm brick and timber loft"),
+        "A6_corner_glass_park_tower": ("Park", "Corner glass room above the park"),
+        "A7_glass_pavilion_lake_mountains": ("Lake", "Glass pavilion overlooking an alpine lake"),
         defaultID: ("Oak Study", "Warm wood and soft daylight"),
         "b12_it23": ("Oak Study", "Warm wood and soft daylight"),
         "b13_08_r8": ("Reading Room", "Walnut shelves and morning sun"),

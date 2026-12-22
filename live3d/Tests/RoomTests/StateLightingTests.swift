@@ -42,6 +42,52 @@ struct StateLightingTests {
         }
     }
 
+    @Test func windowLightSettlesWithoutOvershootAtDifferentFrameRates() {
+        for fps in [15, 24, 30, 60] {
+            let fade = LightFade(seconds: 1 / Double(fps), windowLight: true)
+            var value = 0.0, midpoint = 0.0
+            for _ in 0..<fps {
+                let next = fade.advance(value, toward: 1, midpoint: &midpoint)
+                #expect(next >= value && next <= 1)
+                value = next
+            }
+            #expect(value > 0.90 && value < 0.95)
+        }
+    }
+
+    @Test func windowExposureRequiresCorroborationAndPrefersAuthoredLight() throws {
+        let mix = StateMix()
+        mix.fixtures = ["window", "lamp"].enumerated().map { i, name in
+            .init(name: name, at: i, level: 1, mired: 250, baked: nil, sun: false, lit: true)
+        }
+        let states: [String: [String: [String: Double]]] = [
+            "day": ["window": ["level": 1]],
+            "blue hour": ["window": ["level": 0.1]],
+            "night": ["lamp": ["level": 1]]
+        ]
+        mix.states = try #require(mix.decodeRecipes(["states": states, "hdr_glass": 4.0],
+            mean: [0.3, 0.1], col: [[1,1,1], [1,1,1]]))
+        func left(_ key: Double = -0.72, kelvin: Double = 4600, visible: Bool = true) -> [CGFloat]? {
+            mix.windowExposure(rim: -1, key: key, kelvin: kelvin) { !$0 && visible }?.level
+        }
+        #expect(left() == [1, 0])
+        #expect(left(0.72) == nil)
+        #expect(left(-0.01) == nil)
+        #expect(left(kelvin: 3000) == nil)
+        #expect(left(visible: false) == nil)
+        let dusk = try #require(mix.states["blue hour"])
+        let day = try #require(mix.states["day"])
+        let seen = LightSeen(lux: 59, roomK: 4588, side: -0.4, sunAlt: -2)
+        let lit = mix.photoInterior(dusk, seen: seen, opening: day)
+        #expect(lit.level[0] > dusk.level[0] && lit.level[0] < 0.2)
+        #expect(lit.cam == dusk.cam && lit.mired[0] == dusk.mired[0])
+        #expect(mix.photoInterior(dusk, seen: seen).level[0] == dusk.level[0])
+        mix.states["window light"] = .init(level: [0.8, 0.1], mired: [160, 200], cam: 170)
+        #expect(left() == [0.8, 0.1])
+        mix.forced = "night"
+        #expect(left() == nil)
+    }
+
     @Test func skyOnlyDisambiguatesAWeakWindowOnTheSameSide() throws {
         let mix = StateMix()
         mix.fixtures = ["window", "lamp", "sky"].enumerated().map { i, name in
@@ -193,6 +239,122 @@ struct StateLightingTests {
         #expect(!mix.recoverNightView)
     }
 
+    @Test func brightPhotoOvercastKeepsDaylightWithoutBorrowingTheNightInterior() throws {
+        let mix = StateMix()
+        mix.fixtures = ["window", "lamp", "sky"].enumerated().map { i, name in
+            .init(name: name, at: i, level: 1, mired: PersonLight.neutralM, baked: nil, sun: false, lit: true)
+        }
+        var states: [String: [String: [String: Double]]] = [
+            "day": ["window": ["level": 1, "kelvin": 6504]],
+            "overcast": ["window": ["level": 0.7, "kelvin": 7200], "lamp": ["level": 0.7, "kelvin": 3550]],
+            "blue hour": ["window": ["level": 0.04], "lamp": ["level": 1], "sky": ["level": 1]],
+            "night": ["lamp": ["level": 1, "kelvin": 3550], "sky": ["level": 0.25]]
+        ]
+        let mean: [CGFloat] = [0.26, 0.10, 0.002]
+        let col: [[CGFloat]] = Array(repeating: [1, 1, 1], count: 3)
+        mix.states = try #require(mix.decodeRecipes(["states": states, "hdr_glass": 1], mean: mean, col: col))
+        mix.applied = ["day": 0.15, "overcast": 0.85]
+        let original = mix.blendedRecipe(count: mean.count)
+        #expect(original.level == [0.745, 0.595, 0])
+
+        func overcast(lux: Double? = 959, kelvin: Double? = 6309, altitude: Double = 74) -> StateMix.Recipe? {
+            let seen = LightSeen(lux: lux, roomK: kelvin, side: 0, sunAlt: altitude)
+            return mix.photoOvercast(seen: seen, mean: mean, col: col)
+        }
+        mix.interior["overcast"] = try #require(overcast())
+        let daylight = mix.blendedRecipe(count: mean.count)
+        #expect(daylight.level == [0.745, 0, 0])
+        #expect(daylight.mired[0] == original.mired[0])
+        #expect(daylight.cam < original.cam)
+        #expect(overcast(lux: 523, kelvin: 4398, altitude: 32)?.level[1] == 0)
+        let partial = try #require(overcast(lux: 200))
+        #expect(abs(partial.level[1] - 0.35) < 0.001)
+        #expect(overcast(lux: 80) == nil)
+        #expect(overcast(kelvin: 3000) == nil)
+        #expect(overcast(kelvin: nil) == nil)
+        #expect(overcast(altitude: -12) == nil)
+        var desk = LightSeen(lux: 68, roomK: 5556, side: 0, sunAlt: 22)
+        #expect(mix.diffuseWindowShade(desk) == 0)
+        mix.direction.observe(0.03, at: 0)
+        #expect(mix.diffuseWindowShade(desk) == 0.85)
+        desk.observedDaylight = true
+        #expect(mix.diffuseWindowShade(desk) == 0.85)
+        mix.applied = ["day": 1]
+        #expect(mix.diffuseWindowShade(desk) == 0)
+        mix.applied = ["day": 0.15, "overcast": 0.85]
+        desk.observedDaylight = false
+        desk.lux = 300
+        #expect(mix.diffuseWindowShade(desk) == 0)
+        desk.lux = 68
+        mix.started = true
+        mix.updateDirection(seen: desk, elapsed: 0.5, mean: mean, col: col)
+        let warm = mix.diffuseLamp(level: 0.7, mired: 220, camera: 180, kelvin: 3000)
+        #expect(warm.0 == 0.7 && warm.1 == 220)
+        let neutral = mix.diffuseLamp(level: 0.7, mired: 220, camera: 180, kelvin: 5556)
+        #expect(abs(neutral.0 - 0.63455) < 0.00001)
+        #expect(neutral.1 == 203)
+        mix.mNow = original.mired
+        let initialProfile = mix.sharpnessKey
+        let initialPlate = mix.key
+        mix.stepWindowShade(seconds: 1.0 / 30)
+        #expect(mix.windowShade > 0 && mix.windowShade < 0.1)
+        #expect(mix.sharpnessKey == initialProfile)
+        #expect(mix.key != initialPlate)
+        for _ in 0..<90 { mix.stepWindowShade(seconds: 1.0 / 30) }
+        #expect(mix.sharpnessKey != initialProfile)
+        mix.direction = FaceDirection()
+        mix.direction.observe(-0.5, at: 1, stableOpening: true)
+        #expect(mix.diffuseWindowShade(desk) == 0)
+        #expect(mix.blendedRecipe(count: mean.count, shares: ["blue hour": 1]).level == [0.04, 1, 1])
+        #expect(mix.blendedRecipe(count: mean.count, shares: ["night": 1]).level == [0, 1, 0.25])
+
+        states["overcast"]?["camera"] = ["kelvin": 5600]
+        mix.interior.removeAll()
+        mix.states = try #require(mix.decodeRecipes(["states": states, "hdr_glass": 1], mean: mean, col: col))
+        #expect(overcast() == nil)
+        #expect(mix.blendedRecipe(count: mean.count).level == original.level)
+        mix.resetCamera()
+        #expect(mix.windowShade == 0)
+    }
+
+    @Test func photographicWindowKeepsTheOutsideWhenCheeksLock() throws {
+        let mix = StateMix()
+        mix.fixtures = ["window", "lamp", "sky"].enumerated().map { i, name in
+            .init(name: name, at: i, level: 1, mired: 200, baked: nil, sun: false, lit: true,
+                  source: SeatSource(direction: CGPoint(x: i == 1 ? 0.3 : -0.72, y: 0), kind: i == 1 ? "point" : "area"))
+        }
+        let states: [String: [String: [String: Double]]] = [
+            "day": ["window": ["level": 1]],
+            "overcast": ["window": ["level": 0.7], "lamp": ["level": 0.7]],
+            "blue hour": ["window": ["level": 0.04], "sky": ["level": 1]],
+            "night": ["lamp": ["level": 1], "sky": ["level": 0.25]]
+        ]
+        let mean: [CGFloat] = [0.26, 0.1, 0.002]
+        let col: [[CGFloat]] = Array(repeating: [1, 1, 1], count: 3)
+        mix.states = try #require(mix.decodeRecipes(["states": states, "hdr_glass": 1], mean: mean, col: col))
+        mix.direction.observe(-0.79, at: 1, stableOpening: true)
+        let seen = LightSeen(lux: 43, roomK: 6100, side: -0.79, sunAlt: 20)
+        mix.applied = ["overcast": 1]
+        mix.updateDirection(seen: seen, elapsed: 0.5, mean: mean, col: col)
+        #expect(mix.targetRecipe?.level == [1, 0, 0])
+        mix.applied = ["blue hour": 1]
+        func window(_ light: Float?, kelvin: Double = 6100, altitude: Double = -3) -> [CGFloat]? {
+            let dusk = LightSeen(lux: 43, roomK: kelvin, side: -0.79, sunAlt: altitude)
+            mix.updateDirection(seen: dusk, elapsed: 0.5, mean: mean, col: col, backgroundUpperMid: light)
+            return mix.targetRecipe?.level
+        }
+        #expect(window(nil) == [0.04, 0, 1])
+        #expect(window(0.8, kelvin: 3100) == [0.04, 0, 1])
+        #expect(window(0.8, altitude: -6) == [0.04, 0, 1])
+        #expect(window(0.8, altitude: -4) == [0.52, 0, 0.5])
+        #expect(window(0.8) == [1, 0, 0])
+        let day = mix.blendedRecipe(count: mean.count, shares: ["day": 1])
+        #expect(mix.targetRecipe?.cam == day.cam)
+        #expect(mix.targetRecipe?.mired == day.mired)
+        mix.applied = ["night": 1]
+        #expect(window(0.8, altitude: -12) == [0, 1, 0.25])
+    }
+
     @Test func nightDetailKeepsShadowOrderingAndBrightReflections() {
         let context = CIContext(options: [.workingFormat: CIFormat.RGBAf.rawValue])
         func sample(_ level: Float) -> Float {
@@ -234,6 +396,91 @@ struct StateLightingTests {
         _ = mix.seen(at: 0, solarAltitude: 0)
         for time in 1...10 { _ = mix.seen(at: Double(time), solarAltitude: 0) }
         return mix.seen(at: 10, solarAltitude: 0)
+    }
+
+    @Test func cameraAndAmbientDaylightCanOutweighClock() {
+        let side = LightSeen(lux: 59, roomK: 4588, side: 0, sunAlt: -21)
+        let bulb = LightSeen(lux: 14, roomK: 2917, side: 0, sunAlt: -22)
+        let diffuse = LightSeen(lux: 959, roomK: 6309, side: 0, sunAlt: -21)
+        #expect(StateRule.observedDaylight(side, window: true, brightRoom: false))
+        #expect(!StateRule.observedDaylight(side, window: false, brightRoom: true))
+        #expect(StateRule.observedDaylight(side, window: false, brightRoom: false, lateralOpening: true))
+        #expect(!StateRule.observedDaylight(bulb, window: false, brightRoom: false, lateralOpening: true))
+        let monitor = LightSeen(lux: 12, roomK: 6500, side: 0, sunAlt: -21)
+        #expect(!StateRule.observedDaylight(monitor, window: false, brightRoom: false, lateralOpening: true))
+        #expect(StateRule.observedDaylight(monitor, window: false, brightRoom: true, lateralOpening: true))
+        let shadow = LightSeen(lux: 8, roomK: 5600, side: 0, sunAlt: -21)
+        #expect(StateRule.observedDaylight(shadow, window: false, brightRoom: true, lateralOpening: true))
+        #expect(!StateRule.observedDaylight(bulb, window: true, brightRoom: true))
+        #expect(StateRule.observedDaylight(diffuse, window: false, brightRoom: true))
+        #expect(!StateRule.observedDaylight(diffuse, window: false, brightRoom: false))
+        var measured = diffuse
+        measured.observedDaylight = true
+        let late = StateRule.shares(measured, available: oak)
+        #expect(late["night"] == nil)
+        #expect(measured.daylight == 1)
+        measured.sunAlt = 74
+        #expect(StateRule.shares(measured, available: oak) == late)
+    }
+
+    @Test func daylightEvidenceControlsTheWholeRecipeAtOppositeHours() {
+        let names = ["clear midday", "day", "overcast", "golden hour", "night"]
+        for lux in [422.0, StateRule.sunLuxFull] {
+            var daylight = LightSeen(lux: lux, roomK: 4682, side: 0, sunAlt: 64)
+            daylight.observedDaylight = true
+            var late = daylight
+            late.sunAlt = -22
+            #expect(StateRule.shares(daylight, available: names) == StateRule.shares(late, available: names))
+            late.observedDaylight = false
+            #expect(StateRule.shares(late, available: names)["night"] == 1)
+        }
+    }
+
+    @Test func firstBrightCameraFrameCanCorroborateDaylightWithoutAdmittingTone() {
+        let matte = (0..<(32 * 18)).map { (12..<20).contains($0 % 32) ? UInt8(255) : 0 }
+        let bright = CaptureLuma.Sample(codes: .init(repeating: 190, count: matte.count), matte: matte, sRGB: false)
+        let unknown = CaptureLuma.Sample(codes: bright.codes, matte: matte, sRGB: false, knownTransfer: false)
+        let steady = ["AEAverage": 200.0, "AETarget": 200.0, "AWBStable": 1.0]
+        var opening = CameraToneOpening()
+        opening.observe(bright, metadata: steady, at: 0)
+        #expect(opening.brightBackground)
+        #expect(!opening.steadyPair)
+        #expect(!opening.validFrame)
+
+        let early = LightSeen(lux: 960, roomK: 6300, side: 0, sunAlt: 74)
+        var late = LightSeen(lux: 960, roomK: 6300, side: 0, sunAlt: -22)
+        late.observedDaylight = StateRule.observedDaylight(late, window: false, brightRoom: opening.brightBackground)
+        #expect(late.observedDaylight)
+        #expect(StateRule.shares(early, available: oak) == StateRule.shares(late, available: oak))
+        var lamp = LightSeen(lux: 14, roomK: 2900, side: 0, sunAlt: -22)
+        lamp.observedDaylight = StateRule.observedDaylight(lamp, window: false, brightRoom: opening.brightBackground)
+        #expect(StateRule.shares(lamp, available: oak) == ["night": 1])
+
+        for (sample, metadata) in [(bright, ["AWBStable": 0.0]),
+                                   (bright, ["AEAverage": 20.0, "AETarget": 200.0]),
+                                   (unknown, steady)] {
+            var untrusted = CameraToneOpening()
+            untrusted.observe(sample, metadata: metadata, at: 0)
+            #expect(!untrusted.brightBackground)
+        }
+        let change = CaptureLuma.Sample(codes: .init(repeating: 225, count: matte.count), matte: matte, sRGB: false)
+        opening.observe(change, metadata: steady, at: 1.0 / 30)
+        #expect(!opening.brightBackground)
+    }
+
+    @Test func dimRoomCrossfadesAtLowSunWithOrWithoutColor() {
+        for kelvin: Double? in [4588, nil] {
+            var previous = 0.0
+            for step in 0...60 {
+                let seen = LightSeen(lux: 59, roomK: kelvin, side: 0, sunAlt: Double(step) / 10)
+                let mix = StateRule.shares(seen, available: oak)
+                let day = mix["overcast", default: 0]
+                #expect(day >= previous && day - previous < 0.02)
+                #expect(abs(day + mix["blue hour", default: 0] - 1) < 1e-9)
+                previous = day
+            }
+            #expect(previous == 1)
+        }
     }
 
     @Test func twilightScreenLightStaysDim() {

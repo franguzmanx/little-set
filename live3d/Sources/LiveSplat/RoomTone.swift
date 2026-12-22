@@ -135,7 +135,9 @@ struct RoomTone {
     // Compare displayed photographs, after seat exposure and the room's
     // view transform. Percentiles resist isolated lamps and specular pixels.
     struct Daylight {
-        let black, shadow, upperMid, highlight, spread: Float
+        let black, shadow, lowerMid, upperMid, highlight, peak, spread: Float
+        let neutralCast: SIMD3<Float>?
+        private(set) var subjectBlack: Float?
         let warmth: Float?
         let faceKey: Float?
         let ambient: Ambient?
@@ -158,15 +160,22 @@ struct RoomTone {
             let sorted = y.sorted()
             black = sorted[y.count / 100]
             shadow = sorted[y.count / 20]
+            lowerMid = sorted[y.count / 4]
             upperMid = sorted[3 * y.count / 4]
             highlight = sorted[19 * y.count / 20]
+            // A narrow strip of sky can occupy less than one row of the
+            // 96x54 meter. Require at least eight samples to reject glints.
+            peak = sorted[y.count - max(8, y.count / 200)]
             let chroma = rgb.map { $0.max() - $0.min() }
             spread = chroma.sorted()[4 * y.count / 5]
             // Pale, unclipped surfaces provide a weak warm/cool reference.
-            let pale = rgb.indices.compactMap { i -> Float? in
-                guard y[i] > 0.56, y[i] < 0.90, chroma[i] < 0.17, rgb[i].max() < 0.98 else { return nil }
-                return rgb[i].x - rgb[i].z
+            var cast = SIMD3<Float>.zero
+            var pale = [Float]()
+            for i in rgb.indices where y[i] > 0.56 && y[i] < 0.90 && chroma[i] < 0.17 && rgb[i].max() < 0.98 {
+                cast += rgb[i] - SIMD3(repeating: y[i])
+                pale.append(rgb[i].x - rgb[i].z)
             }
+            neutralCast = pale.count >= y.count / 12 ? cast / Float(pale.count) : nil
             warmth = pale.count >= y.count / 12 ? median(pale) : nil
         }
 
@@ -182,16 +191,21 @@ struct RoomTone {
             let width = Int(box.width)
             let coverage = Range.coverage(people, context: context)
             var skin = [Float]()
+            var opaque = [Float]()
             var rgb = [SIMD3<Float>]()
             for (i, p) in rgba.enumerated() where p.w == 255 {
                 let color = SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)) / 255
                 if coverage.isEmpty || coverage[i] < 8 { rgb.append(color) }
+                else if coverage[i] >= 250 {
+                    opaque.append(simd_dot(color, SIMD3(0.2126, 0.7152, 0.0722)))
+                }
                 if let inset, inset.contains(CGPoint(x: CGFloat(i % width) + 0.5, y: CGFloat(i / width) + 0.5)) {
                     skin.append(simd_dot(color, SIMD3(0.2126, 0.7152, 0.0722)))
                 }
             }
             self.init(rgb: rgb, faceKey: skin.count >= 24 ? skin.sorted()[9 * skin.count / 10] : nil,
                       ambient: coverage.isEmpty ? nil : Ambient(pixels: rgb))
+            if opaque.count >= 256 { subjectBlack = opaque.sorted()[opaque.count / 100] }
         }
 
         // In an interior exposed for the presenter, leave roughly half a
@@ -210,16 +224,63 @@ struct RoomTone {
             spread > 0.05 ? min(0.25, max(0, 0.65 * (1 - spread / max(0.01, room.spread)))) : 0
         }
 
+        private func tint(for room: Daylight) -> Float {
+            guard let warmth, let other = room.warmth else { return 0 }
+            return min(0.018, max(-0.018, (warmth - other) * 0.30))
+        }
+
+        // Bright, diffuse capture against a high-contrast photo. Fit the visible
+        // surround before the camera curve is locked. The subject only bounds
+        // the black pedestal when both sides of the matte show lifted shadows.
+        func photoDayFit(for room: Daylight) -> (look: SIMD4<Float>, light: SIMD4<Float>)? {
+            guard let camera = ambient, let plate = room.ambient,
+                  let neutralCast, abs(warmth ?? 1) < 0.12,
+                  camera.middle > 0.55, camera.middle < 0.96,
+                  room.highlight - room.shadow > 0.60, plate.middle > 0.05 else { return nil }
+            let mid = plate.middle
+            let target = min(0.62, camera.middle * 0.80)
+            guard target > mid else { return nil }
+            // Solve the same bounded exposure curve as the shader at mid-grey.
+            let gain = min(1.6, (target - mid) / (mid * (1 - target)))
+            let strength = Float(StateRule.ramp(Double(target - mid), 0, 0.16))
+            let common = min(black, subjectBlack ?? 0)
+            let floor = min(0.22, 0.85 * common + 0.06 * camera.floor)
+            let lift = max(0, floor - room.black * (1 + gain))
+            // The top of a pale wall (P95) and bright glass (P99.5) can differ
+            // substantially. Bound the quadratic roll by the headroom left
+            // after the same midtone gain used in roomToneRGB.
+            func exposed(_ y: Float) -> Float {
+                y * (1 + gain) / (1 + gain * y)
+            }
+            let white = exposed(room.highlight)
+            let brightGlass = exposed(room.peak)
+            let peakBudget = max(0, brightGlass - peak) / (brightGlass * brightGlass)
+            let roll = min(0.10, max(0, white - highlight - 0.03), peakBudget)
+            let desat = min(0.42, max(0, 1 - spread / max(0.01, room.spread)))
+            let offset = room.neutralCast.map { neutralCast - $0 * (1 - desat) } ?? .zero
+            let tint = offset * min(0.75, 0.045 / max(0.001, simd_abs(offset).max()))
+            return (SIMD4(lift, roll, desat, 0) * strength, SIMD4(tint * strength, gain))
+        }
+
         // A soft, high-key capture has no dark wall from which to copy a
         // black point. Keep the darkest glass within ten display codes of
         // its original level and put most of the correction in the midtones.
         func softLightFit(for room: Daylight) -> SIMD4<Float> {
-            let confidence = Float(diffuseFill * (1 - StateRule.ramp(Double(highlight - shadow), 0.2, 0.5)))
+            // A narrow strip of sky or dark furniture can dominate the tails.
+            // Trust the middle half only when even the shadows carry light.
+            let narrow = 1 - StateRule.ramp(Double(highlight - shadow), 0.2, 0.5)
+            let broad = StateRule.ramp(Double(black), 0.16, 0.21)
+                * (1 - StateRule.ramp(Double(upperMid - lowerMid), 0.22, 0.36))
+            let confidence = Float(diffuseFill * max(narrow, broad))
             guard confidence > 0, let source = ambient, let plate = room.ambient else { return .zero }
-            let lift = max(0, min(10.0 / 255, source.middle / 8 - plate.floor))
+            // A light wall alone cannot establish a raised camera black.
+            // The darkest opaque pixels bound how much haze the set can share.
+            let common = min(subjectBlack ?? 0, black)
+            let limit = min(0.10, max(10.0 / 255, (common - room.black) * 0.6))
+            let lift = max(0, min(limit, source.middle / 8 - plate.floor))
             let mids = max(0, min(0.24, source.middle * 0.65 - plate.middle))
             let chroma = max(0, min(0.32, (room.spread - spread) * 2))
-            return SIMD4(lift, -mids, chroma, 0) * confidence
+            return SIMD4(lift, -mids, chroma, tint(for: room)) * confidence
         }
 
         // A lamp or a view of the sky can dominate the bright tail. Require
@@ -248,15 +309,21 @@ struct RoomTone {
             // Require both lower percentiles to agree before raising the toe.
             let lift = max(0, min(0.10, 0.8 * (shadow - room.shadow), 1.6 * (black - room.black)))
             let roll = max(0, min(0.065, 0.7 * (room.highlight - highlight)))
-            var tint: Float = 0
-            if let warmth, let other = room.warmth {
-                tint = min(0.018, max(-0.018, (warmth - other) * 0.30))
-            }
-            return SIMD4(lift, roll, desaturation(for: room), tint)
+            return SIMD4(lift, roll, desaturation(for: room), tint(for: room))
         }
     }
 
     private var opening: SIMD4<Float>?
+    private var surroundFit: SIMD4<Float>?
+    private var photoLight = SIMD4<Float>.zero
+    private var plateWarmth: Float?
+    private var captureWarmth: Float?
+
+    mutating func observeBackgroundWarmth(_ warmth: Float) {
+        // Ignore small changes in the sampled wall as the presenter moves.
+        if let captureWarmth, abs(warmth - captureWarmth) < 3.0 / 255 { return }
+        captureWarmth = warmth
+    }
     private var windowLift: Float?
     private(set) var interiorCamera: Daylight?
     private var interior: (seatEV: Double, fit: SIMD4<Float>, fill: SIMD4<Float>)?
@@ -304,18 +371,30 @@ struct RoomTone {
         interior = (seatEV, fit, fill)
     }
 
-    func needsDaylight(stableCheeks: Bool) -> Bool {
-        windowLift == nil || (stableCheeks && opening == nil)
+    func needsDaylight(stableCheeks: Bool, hasFace: Bool = true) -> Bool {
+        if !hasFace { return surroundFit == nil }
+        return windowLift == nil || (stableCheeks && opening == nil)
     }
 
-    mutating func observeDaylight(camera: Daylight?, room: Daylight?, stableCheeks: Bool = true) {
+    mutating func observeDaylight(camera: Daylight?, room: Daylight?, stableCheeks: Bool = true,
+                                 hasFace: Bool = true, photoRoom: Bool = false) {
         guard let camera, let room else { return }
+        let photo = photoRoom ? camera.photoDayFit(for: room) : nil
+        if photoRoom {
+            plateWarmth = room.warmth
+            if let warmth = camera.warmth { observeBackgroundWarmth(warmth) }
+        }
+        // An early wall reading must not latch the fit before the face settles.
+        if surroundFit == nil {
+            surroundFit = photo?.look ?? camera.softLightFit(for: room)
+            photoLight = photo?.light ?? .zero
+        }
         // Meter the key once, even when a turn delays the two-cheek colour fit.
-        if windowLift == nil { windowLift = camera.windowLift(for: room) }
-        if opening == nil {
-            let soft = camera.softLightFit(for: room)
-            if soft != .zero { opening = soft }
-            else if stableCheeks { opening = camera.correction(for: room) }
+        if hasFace && windowLift == nil { windowLift = camera.windowLift(for: room) }
+        if opening == nil && hasFace && stableCheeks {
+            let fit = camera.correction(for: room)
+            opening = photo?.look ?? (fit == .zero ? camera.softLightFit(for: room) : fit)
+            photoLight = photo?.light ?? .zero
         }
     }
 
@@ -325,6 +404,7 @@ struct RoomTone {
         var join = SIMD2<Float>(repeating: DarkMaterial.limit)
         var shoulder: Float = 0
         var daylight = SIMD4<Float>.zero
+        var photoLight = SIMD4<Float>.zero
         var fill = SIMD4<Float>.zero
         static let neutral = Fit()
     }
@@ -441,15 +521,28 @@ struct RoomTone {
         sampled = true
     }
 
-    mutating func step(_ elapsed: Double, daylight: Double = 1, validFrame: Bool = true) {
+    mutating func step(_ elapsed: Double, daylight: Double = 1, validFrame: Bool = true,
+                       indoorShare: Float = 0) {
         // Motion pauses new readings, but a settled daylight target must
         // finish its transition even when the presenter starts moving.
-        if windowLift != nil || interior != nil {
-            var fit = opening ?? .zero
+        if surroundFit != nil || interior != nil {
+            var fit = opening ?? surroundFit ?? .zero
+            if indoorShare > 0, let plateWarmth, let captureWarmth {
+                // Overcast still uses a daylight plate in a lamp-lit room.
+                // Match the visible red-blue gap, accounting for the separate
+                // exposure fit. The display curve adds tint to R and removes it from B.
+                let difference = captureWarmth - plateWarmth - (photoLight.x - photoLight.z)
+                let tint = min(0.06, max(0, difference * 0.5))
+                let warmth = Float(StateRule.ramp(Double(captureWarmth), 0, 0.04))
+                fit.w += indoorShare * warmth * max(0, tint - fit.w)
+            }
             // Positive y rolls off bright windows, negative y opens dim ones.
-            if let windowLift, windowLift > 0 { fit.y = -windowLift }
+            if photoLight.w == 0, let windowLift, windowLift > 0 { fit.y = -windowLift }
             let goal = fit * Float(daylight) + (interior?.fit ?? .zero) * Float(1 - daylight)
             let blend = Float(-expm1(-max(0, elapsed) / 0.45))
+            let photo = photoLight * Float(daylight)
+            value.photoLight += (photo - value.photoLight) * blend
+            if simd_abs(value.photoLight - photo).max() < 0.0005 { value.photoLight = photo }
             if let lampTarget {
                 lampDelta += (lampTarget * Float(1 - daylight) - lampDelta) * blend
             }
@@ -477,7 +570,7 @@ struct RoomTone {
     float roomDecode(float x) {
         return x <= 0.04045 ? x/12.92 : pow((x+0.055)/1.055, 2.4);
     }
-    vec3 roomToneRGB(vec3 rgb, vec3 s, vec3 d, vec2 join, float shoulder, vec4 look, vec4 fill) {
+    vec3 roomToneRGB(vec3 rgb, vec3 s, vec3 d, vec2 join, float shoulder, vec4 look, vec4 fill, vec4 photo) {
         // Leave the measured garment toe and diffuse white to the dedicated
         // fits when available. Taper the colour correction at either end.
         if (fill.w > 0.0) {
@@ -491,16 +584,22 @@ struct RoomTone {
             rgb = corrected * min(1.0, max(peak, rolled) / max(raised, 0.000001));
             fill = vec4(0.0);
         }
-        if (dot(look, look) > 0.0 || fill.x > 0.0) {
+        if (dot(look, look) > 0.0 || fill.x > 0.0 || photo.w > 0.0) {
             vec3 e = vec3(roomEncode(rgb.r), roomEncode(rgb.g), roomEncode(rgb.b));
             if (fill.x > 0.0) {
                 vec3 bounded = clamp(e, vec3(0.0), vec3(1.0));
                 e += fill.x * bounded * (1.0 - bounded) / (1.0 + fill.x * bounded);
             }
             float luma = clamp(dot(e, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            if (photo.w > 0.0) {
+                float mapped = luma * (1.0 + photo.w) / (1.0 + photo.w * luma);
+                e += vec3(mapped - luma);
+                luma = mapped;
+            }
             float lift = s.z > 0.0 ? 0.0 : (look.x + fill.y) * (1.0 - luma) * (1.0 - luma);
             float roll = shoulder > 0.0 ? 0.0 : max(look.y, 0.0) * luma * luma;
             vec3 tint = vec3(1.0, -0.1963, -1.0) * (4.0 * luma * (1.0 - luma) * (look.w + fill.z));
+            tint += photo.xyz * (4.0 * luma * (1.0 - luma));
             e = max(vec3(0.0), mix(e, vec3(luma), look.z) + vec3(lift - roll) + tint);
             if (look.y < 0.0) {
                 // x + k*x*(1-x^3) is monotone for k < 1/3 and fixes white.
@@ -544,13 +643,13 @@ struct RoomTone {
 
     """
     private static let kernel = CIColorKernel(source: shader + """
-    kernel vec4 roomTone(__sample s, vec3 source, vec3 dest, vec2 join, float shoulder, vec4 look, vec4 fill) {
-        return vec4(roomToneRGB(s.rgb / max(s.a, 0.0005), source, dest, join, shoulder, look, fill) * s.a, s.a);
+    kernel vec4 roomTone(__sample s, vec3 source, vec3 dest, vec2 join, float shoulder, vec4 look, vec4 fill, vec4 photo) {
+        return vec4(roomToneRGB(s.rgb / max(s.a, 0.0005), source, dest, join, shoulder, look, fill, photo) * s.a, s.a);
     }
     """)
 
     func apply(_ image: CIImage) -> CIImage {
-        guard value.source != .zero || value.shoulder != 0 || value.daylight != .zero || value.fill != .zero, let kernel = Self.kernel else { return image }
+        guard value.source != .zero || value.shoulder != 0 || value.daylight != .zero || value.fill != .zero || value.photoLight != .zero, let kernel = Self.kernel else { return image }
         func vector(_ v: SIMD3<Float>) -> CIVector {
             CIVector(x: CGFloat(v.x), y: CGFloat(v.y), z: CGFloat(v.z))
         }
@@ -560,7 +659,7 @@ struct RoomTone {
         return kernel.apply(extent: image.extent, arguments: [image, vector(value.source),
                                                                vector(value.destination),
                                                                CIVector(x: CGFloat(value.join.x), y: CGFloat(value.join.y)), value.shoulder,
-                                                               vector(value.daylight), vector(value.fill)]) ?? image
+                                                               vector(value.daylight), vector(value.fill), vector(value.photoLight)]) ?? image
     }
 }
 

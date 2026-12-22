@@ -3,6 +3,92 @@ import XCTest
 @testable import LiveSplat
 
 final class CaptureLumaTests: XCTestCase {
+    func testOpeningRequiresWideBrightUnmaskedBackgroundOnTheMeasuredSide() {
+        for right in [false, true] {
+            var codes = [UInt8](repeating: 90, count: 32 * 18)
+            var matte = [UInt8](repeating: 0, count: codes.count)
+            let column = right ? 30 : 0
+            func sample() -> CaptureLuma.Sample { .init(codes: codes, matte: matte, sRGB: true) }
+            for row in 0..<12 { codes[32 * row + column] = 245 }
+            XCTAssertFalse(sample().brightOpening(onRight: right))
+            for row in 0..<5 { codes[32 * row + column + 1] = 235 }
+            XCTAssertTrue(sample().brightOpening(onRight: right))
+            XCTAssertFalse(sample().brightOpening(onRight: !right))
+            matte[column] = 255
+            XCTAssertFalse(sample().brightOpening(onRight: right))
+        }
+    }
+
+    func testRimIgnoresBrightBackgroundAndRequiresOpaquePairs() throws {
+        func buffer(_ format: OSType, width: Int, height: Int, fill: (Int, Int) -> UInt8) throws -> CVPixelBuffer {
+            var result: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, width, height, format, nil, &result), kCVReturnSuccess)
+            let pb = try XCTUnwrap(result)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(pb, []), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+            let bytes = format == kCVPixelFormatType_32BGRA ? 4 : 1
+            for row in 0..<height {
+                let start = pixels + row * CVPixelBufferGetBytesPerRow(pb)
+                for x in 0..<width {
+                    for c in 0..<bytes { start[x*bytes+c] = fill(x, row) }
+                }
+            }
+            return pb
+        }
+        let face = CGRect(x: 0.3, y: 0.45, width: 0.4, height: 0.4)
+        let mask = try buffer(kCVPixelFormatType_OneComponent8, width: 100, height: 80) { x, _ in
+            (30..<70).contains(x) ? 255 : 0
+        }
+        for side in [-1, 0, 1] {
+            let camera = try buffer(kCVPixelFormatType_32BGRA, width: 200, height: 160) { x, y in
+                if x >= 140 { return 255 }
+                guard y < 80 else { return 70 }
+                return (x < 100 ? -1 : 1) == side ? 170 : 70
+            }
+            XCTAssertEqual(CaptureLuma.rimVote(camera: camera, people: mask, face: face), side)
+            let partial = try buffer(kCVPixelFormatType_OneComponent8, width: 100, height: 80) { x, _ in
+                (30..<70).contains(x) ? 230 : 0
+            }
+            XCTAssertNil(CaptureLuma.rimVote(camera: camera, people: partial, face: face))
+        }
+    }
+
+    func testOnlyUnmaskedPaleBackgroundCanDriveWarmth() throws {
+        func make(_ format: OSType) throws -> CVPixelBuffer {
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 32, 18, format, nil, &buffer), kCVReturnSuccess)
+            return try XCTUnwrap(buffer)
+        }
+        let camera = try make(kCVPixelFormatType_32BGRA)
+        let mask = try make(kCVPixelFormatType_OneComponent8)
+        func sample(_ visible: Int, measure: Bool = true) throws -> CaptureLuma.Sample {
+            for buffer in [camera, mask] {
+                XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+                defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+                let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+                for y in 0..<18 {
+                    let row = bytes + y * CVPixelBufferGetBytesPerRow(buffer)
+                    for x in 0..<32 {
+                        if CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_OneComponent8 {
+                            row[x] = x < visible ? 0 : 255
+                        } else {
+                            row[4*x] = x < 10 ? 160 : 190
+                            row[4*x+1] = 175
+                            row[4*x+2] = x < 10 ? 190 : 160
+                            row[4*x+3] = 255
+                        }
+                    }
+                }
+            }
+            return try XCTUnwrap(CaptureLuma.Sample(camera: camera, people: mask, measureColor: measure))
+        }
+        XCTAssertNil(try sample(1).backgroundWarmth)
+        XCTAssertNil(try sample(10, measure: false).backgroundWarmth)
+        XCTAssertEqual(try XCTUnwrap(sample(10).backgroundWarmth), 30.0 / 255, accuracy: 0.0001)
+        XCTAssertLessThan(try XCTUnwrap(sample(32).backgroundWarmth), 0)
+    }
+
     private let codes = (0..<128).map { UInt8(30 + (37*$0 % 125)) }
     private let matte = (0..<128).map { UInt8($0 < 64 ? 255 : 0) }
 

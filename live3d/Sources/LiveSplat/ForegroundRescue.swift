@@ -16,6 +16,7 @@ final class ForegroundRescue {
     static let depthWorkWidth = 256
     static let depthWorkHeight = 256
     private static let zeroMask256 = [UInt8](repeating: 0, count: depthWorkWidth * depthWorkHeight)
+    private static let deferFurnitureDepth = ProcessInfo.processInfo.environment["LS_DEPTH_DEFER_FURNITURE_PERCENTILE"] == "1"
 
     /// Minimum strong (`>= 128`) rescued pixels at 256x256 required to sustain `LS_DEPTH_MODE=gated`
     /// while awake (prevents 1-pixel edge/feather self-latching after a held object leaves frame).
@@ -150,11 +151,10 @@ final class ForegroundRescue {
         var labels512: [UInt8] = []
         var alphaSlot = 0
         var alpha256: [[UInt8]] = [[], []]
-        var labels256: [[UInt8]] = [[], []]
+        var sourcePerson256: [[UInt8]] = [[], []]
         var person512: [UInt8] = []
         var fgAlpha512: [UInt8] = []
         var alphaXCache = XIndexTableCache()
-        var labelsXCache = XIndexTableCache()
         var legacyDownXCache = XIndexTableCache()
         var personXCache = XIndexTableCache()
     }
@@ -189,7 +189,7 @@ final class ForegroundRescue {
     private var latestVersion: UInt64 = 0
     private var lastSubmittedAt: Double = -Double.infinity
     private var latestFgAlpha256: [UInt8]?
-    private var latestFgLabels256: [UInt8]?
+    private var latestSourcePerson256: [UInt8]?
     private var latestFgTime: Double = -Double.infinity
     private var pool: CVPixelBufferPool?
     private var pool256: CVPixelBufferPool?
@@ -317,11 +317,13 @@ final class ForegroundRescue {
 
     /// Record an uncertainty signal for `LS_DEPTH_MODE=gated` and hold depth active for its cooldown window.
     @discardableResult
-    func noteGateTrigger(_ reason: DepthGate.TriggerReason, at now: Double, frame: Int = 0) -> Bool {
+    func noteGateTrigger(_ reason: DepthGate.TriggerReason, at now: Double, frame: Int = 0,
+                         expectedGeneration: Int? = nil) -> Bool {
         guard depthMode == .gated else { return false }
         let timestamp = now.isFinite ? now : CACurrentMediaTime()
         let wallNow = CACurrentMediaTime()
         let (woke, wakeNum): (Bool, Int) = lock.withLock {
+            if let expectedGeneration, generation != expectedGeneration { return (false, 0) }
             let w = depthGate.trigger(reason, at: timestamp)
             if w {
                 pendingWakeWallStart = wallNow
@@ -537,15 +539,20 @@ final class ForegroundRescue {
         }
     }
 
+    // Reject work still in flight as well as both cached representations.
+    private func clearMasksLocked() {
+        generation += 1
+        latestBuffer = nil
+        latestTime = -Double.infinity
+        lastSubmittedAt = -Double.infinity
+        latestFgAlpha256 = nil
+        latestSourcePerson256 = nil
+        latestFgTime = -Double.infinity
+    }
+
     func reset() {
         lock.withLock {
-            generation += 1
-            latestBuffer = nil
-            latestTime = -Double.infinity
-            lastSubmittedAt = -Double.infinity
-            latestFgAlpha256 = nil
-            latestFgLabels256 = nil
-            latestFgTime = -Double.infinity
+            clearMasksLocked()
             depthGate.reset()
             framesTotal = 0
             framesActive = 0
@@ -566,7 +573,7 @@ final class ForegroundRescue {
     /// Current rescue mask along with its monotonic version and capture timestamp for optical-flow warping.
     func currentMaskState(at now: Double) -> MaskState? {
         lock.withLock {
-            guard let buf = latestBuffer, now - latestTime <= Self.maxAge else { return nil }
+            guard let buf = latestBuffer, (0...Self.maxAge).contains(now - latestTime) else { return nil }
             return MaskState(buffer: buf, version: latestVersion, submitTime: latestTime)
         }
     }
@@ -581,70 +588,84 @@ final class ForegroundRescue {
                 rejectedFaces: [CGRect], background: BackgroundEvidence.Matches? = nil, hasCurrentDepth: Bool = false,
                 at now: Double, frame: Int = 0, waitForGatedReplay: Bool = false) -> DepthGate.TriggerReason? {
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let myGen: Int? = lock.withLock {
+        let submission: (generation: Int, canSkipEmptyLegacy: Bool)? = lock.withLock {
+            if background?.hasPresenter == false {
+                clearMasksLocked()
+                return nil
+            }
+            if now < lastSubmittedAt { clearMasksLocked() }
             let probeActive = hasCurrentDepth
                 || depthGate.isActive(at: now)
-                || (latestBuffer != nil && (now - latestTime) <= Self.maxAge)
+                || (latestBuffer != nil && (0...Self.maxAge).contains(now - latestTime))
             let interval = fgProbeInterval(active: probeActive, lowPowerMode: lowPower)
-            let due = (now < lastSubmittedAt - 0.5) || (now - lastSubmittedAt >= interval)
+            let due = now - lastSubmittedAt >= interval
             guard !busy, due else { return nil }
             busy = true
             lastSubmittedAt = now
-            return generation
+            return (generation, latestBuffer == nil)
         }
-        guard let myGen else { return nil }
+        guard let submission else { return nil }
+        let expectedGeneration = submission.generation
         if waitForGatedReplay && depthMode == .gated && !hasCurrentDepth {
-            var syncTrigger: DepthGate.TriggerReason?
-            queue.sync {
+            return queue.sync { () -> DepthGate.TriggerReason? in
                 defer { self.lock.withLock { self.busy = false } }
+                guard self.isCurrentSubmission(expectedGeneration) else { return nil }
                 let legacy = self.runLegacyVision(camera: camera, personMask: personMask, background: background,
-                                                  faceBox: faceBox, rejectedFaces: rejectedFaces,
-                                                  at: now, frame: frame, noteTrigger: false)
-                syncTrigger = legacy.trigger
-                self.lock.withLock {
-                    guard self.generation == myGen else { return }
-                    self.latestBuffer = legacy.buffer
-                    if legacy.buffer != nil {
-                        self.latestVersion &+= 1
-                        if self.latestVersion == 0 { self.latestVersion = 1 }
-                        self.latestTime = now
-                    } else {
-                        self.latestTime = -Double.infinity
-                    }
-                }
+                                                  faceBox: faceBox, rejectedFaces: rejectedFaces, at: now, frame: frame,
+                                                  generation: expectedGeneration, canSkipEmpty: submission.canSkipEmptyLegacy,
+                                                  noteTrigger: false)
+                guard self.publish(legacy, at: now, generation: expectedGeneration) else { return nil }
+                return legacy.trigger
             }
-            return syncTrigger
         }
         queue.async { [weak self] in
             guard let self else { return }
             defer { self.lock.withLock { self.busy = false } }
+            guard self.isCurrentSubmission(expectedGeneration) else { return }
             if hasCurrentDepth {
-                if let fg = self.runForegroundOnly(camera: camera, rejectedFaces: rejectedFaces) {
-                    self.lock.withLock {
-                        guard self.generation == myGen else { return }
-                        self.latestFgAlpha256 = fg.alpha
-                        self.latestFgLabels256 = fg.labels
-                        self.latestFgTime = now
-                    }
-                }
+                let fg = self.runForegroundOnly(camera: camera, personMask: personMask,
+                                                rejectedFaces: rejectedFaces, generation: expectedGeneration)
+                self.publish(.init(foreground: fg), at: now, generation: expectedGeneration)
             } else {
                 let legacy = self.runLegacyVision(camera: camera, personMask: personMask, background: background,
-                                                  faceBox: faceBox, rejectedFaces: rejectedFaces,
-                                                  at: now, frame: frame, noteTrigger: true)
-                self.lock.withLock {
-                    guard self.generation == myGen else { return }
-                    self.latestBuffer = legacy.buffer
-                    if legacy.buffer != nil {
-                        self.latestVersion &+= 1
-                        if self.latestVersion == 0 { self.latestVersion = 1 }
-                        self.latestTime = now
-                    } else {
-                        self.latestTime = -Double.infinity
-                    }
-                }
+                                                  faceBox: faceBox, rejectedFaces: rejectedFaces, at: now, frame: frame,
+                                                  generation: expectedGeneration, canSkipEmpty: submission.canSkipEmptyLegacy,
+                                                  noteTrigger: true)
+                self.publish(legacy, at: now, generation: expectedGeneration)
             }
         }
         return nil
+    }
+
+    private func isCurrentSubmission(_ expectedGeneration: Int) -> Bool {
+        lock.withLock { generation == expectedGeneration }
+    }
+
+    struct ProbeResult {
+        var buffer: CVPixelBuffer?
+        var trigger: DepthGate.TriggerReason?
+        var foreground: (alpha: [UInt8], sourcePerson: [UInt8])?
+    }
+
+    // An empty detection supersedes the last positive one, including on a
+    // transition between depth and Vision-only frames.
+    @discardableResult
+    func publish(_ result: ProbeResult, at now: Double, generation expectedGeneration: Int) -> Bool {
+        lock.withLock {
+            guard generation == expectedGeneration else { return false }
+            latestFgAlpha256 = result.foreground?.alpha
+            latestSourcePerson256 = result.foreground?.sourcePerson
+            latestFgTime = result.foreground == nil ? -.infinity : now
+            latestBuffer = result.buffer
+            if result.buffer != nil {
+                latestVersion &+= 1
+                if latestVersion == 0 { latestVersion = 1 }
+                latestTime = now
+            } else {
+                latestTime = -Double.infinity
+            }
+            return true
+        }
     }
 
     /// True only when a rescue mask contains a genuine foreground object/deficit cluster
@@ -668,13 +689,13 @@ final class ForegroundRescue {
                      background: BackgroundEvidence.Matches? = nil,
                      faceBox: CGRect?, at now: Double, frame: Int = 0) -> MaskState? {
         let w = Self.depthWorkWidth, h = Self.depthWorkHeight
-        guard depthMap.count == w * h else { return nil }
-        let (fgAlpha, fgLabels): ([UInt8], [UInt8]) = lock.withLock {
-            if let a = latestFgAlpha256, let l = latestFgLabels256,
-               a.count == w * h, l.count == w * h, (now - latestFgTime) <= Self.maxAge {
-                return (a, l)
+        guard background?.hasPresenter != false, depthMap.count == w * h else { return nil }
+        let (fgAlpha, sourcePerson): ([UInt8], [UInt8]?) = lock.withLock {
+            if let a = latestFgAlpha256, let source = latestSourcePerson256,
+               a.count == w * h, source.count == w * h, (0...Self.maxAge).contains(now - latestFgTime) {
+                return (a, source)
             }
-            return (Self.zeroMask256, Self.zeroMask256)
+            return (Self.zeroMask256, nil)
         }
         let (pb, substantial): (CVPixelBuffer?, Bool) = composeLock.withLock {
             Self.downsamplePersonMask(personMask, width: w, height: h,
@@ -682,12 +703,11 @@ final class ForegroundRescue {
                                       into: &composePerson256)
             Self.composeDepthAnchoredRescueMask(
                 fgAlpha: fgAlpha,
-                labels: fgLabels,
                 personMask: composePerson256,
                 depth: depthMap,
                 width: w, height: h,
                 faceBox: faceBox,
-                background: background, scratch: &composeScratch
+                background: background, sourcePerson: sourcePerson, scratch: &composeScratch
             )
             guard composeScratch.out.contains(where: { $0 >= 16 }) else { return (nil, false) }
             let isSubstantial = depthMode == .gated
@@ -706,10 +726,17 @@ final class ForegroundRescue {
         return MaskState(buffer: pb, version: ver, submitTime: now)
     }
 
-    private func runForegroundOnly(camera: CVPixelBuffer, rejectedFaces: [CGRect]) -> (alpha: [UInt8], labels: [UInt8])? {
+    private func cacheSourcePerson(slot: Int, personMask: CVPixelBuffer) {
+        Self.downsamplePersonMask(personMask, width: Self.depthWorkWidth, height: Self.depthWorkHeight,
+                                  xTableCache: &workerScratch.personXCache,
+                                  into: &workerScratch.sourcePerson256[slot])
+    }
+
+    private func runForegroundOnly(camera: CVPixelBuffer, personMask: CVPixelBuffer,
+                                   rejectedFaces: [CGRect], generation: Int) -> (alpha: [UInt8], sourcePerson: [UInt8])? {
         let req = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: camera, options: [:])
-        guard (try? handler.perform([req])) != nil,
+        guard (try? handler.perform([req])) != nil, isCurrentSubmission(generation),
               let obs = req.results?.first, !obs.allInstances.isEmpty else { return nil }
         let instPB = obs.instanceMask
         let iw = CVPixelBufferGetWidth(instPB), ih = CVPixelBufferGetHeight(instPB)
@@ -725,36 +752,46 @@ final class ForegroundRescue {
         Self.readAlphaAsUInt8(softPB, width: w, height: h,
                               xTableCache: &workerScratch.alphaXCache,
                               into: &workerScratch.alpha256[slot])
-        Self.downsampleUInt8(workerScratch.labels512, srcW: iw, srcH: ih, dstW: w, dstH: h,
-                             xTableCache: &workerScratch.labelsXCache,
-                             into: &workerScratch.labels256[slot])
-        return (workerScratch.alpha256[slot], workerScratch.labels256[slot])
+        cacheSourcePerson(slot: slot, personMask: personMask)
+        return (workerScratch.alpha256[slot], workerScratch.sourcePerson256[slot])
     }
 
     private func runLegacyVision(camera: CVPixelBuffer, personMask: CVPixelBuffer,
                                  background: BackgroundEvidence.Matches?,
                                  faceBox: CGRect?, rejectedFaces: [CGRect],
-                                 at now: Double, frame: Int = 0,
-                                 noteTrigger: Bool = true) -> (buffer: CVPixelBuffer?, trigger: DepthGate.TriggerReason?) {
+                                 at now: Double, frame: Int,
+                                 generation: Int, canSkipEmpty: Bool,
+                                 noteTrigger: Bool) -> ProbeResult {
+        var result = ProbeResult()
         let iw = Self.maskWidth, ih = Self.maskHeight
+        func readPersonMask() {
+            Self.downsamplePersonMask(personMask, width: iw, height: ih,
+                                      xTableCache: &workerScratch.personXCache,
+                                      into: &workerScratch.person512)
+        }
+
+        let readMaskEarly = canSkipEmpty && faceBox == nil
+        if readMaskEarly {
+            readPersonMask()
+            guard Self.hasLegacyPersonSupport(workerScratch.person512) else { return ProbeResult() }
+            guard isCurrentSubmission(generation) else { return ProbeResult() }
+        }
         let req = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: camera, options: [:])
-        guard (try? handler.perform([req])) != nil,
-              let obs = req.results?.first, !obs.allInstances.isEmpty else { return (nil, nil) }
+        guard (try? handler.perform([req])) != nil, isCurrentSubmission(generation),
+              let obs = req.results?.first, !obs.allInstances.isEmpty else { return ProbeResult() }
         let instPB = obs.instanceMask
-        guard CVPixelBufferGetWidth(instPB) == iw, CVPixelBufferGetHeight(instPB) == ih else { return (nil, nil) }
+        guard CVPixelBufferGetWidth(instPB) == iw, CVPixelBufferGetHeight(instPB) == ih else { return ProbeResult() }
 
-        Self.downsamplePersonMask(personMask, width: iw, height: ih,
-                                  xTableCache: &workerScratch.personXCache,
-                                  into: &workerScratch.person512)
+        if !readMaskEarly { readPersonMask() }
         Self.readUInt8Plane(instPB, width: iw, height: ih, into: &workerScratch.labels512)
         let selection = Self.selectInstances(labels: workerScratch.labels512, personMask: workerScratch.person512,
                                              width: iw, height: ih,
                                              faceBox: faceBox, rejectedFaces: rejectedFaces)
-        guard !selection.allKept.isEmpty else { return (nil, nil) }
+        guard !selection.allKept.isEmpty else { return ProbeResult() }
 
         let keptIndexSet = IndexSet(selection.allKept)
-        guard let softPB = try? obs.generateMask(forInstances: keptIndexSet) else { return (nil, nil) }
+        guard let softPB = try? obs.generateMask(forInstances: keptIndexSet) else { return ProbeResult() }
         Self.readAlphaAsUInt8(softPB, width: iw, height: ih,
                               xTableCache: &workerScratch.alphaXCache,
                               into: &workerScratch.fgAlpha512)
@@ -767,16 +804,8 @@ final class ForegroundRescue {
             Self.downsampleUInt8(workerScratch.fgAlpha512, srcW: iw, srcH: ih, dstW: w, dstH: h,
                                  xTableCache: &workerScratch.legacyDownXCache,
                                  into: &workerScratch.alpha256[slot])
-            Self.downsampleUInt8(workerScratch.labels512, srcW: iw, srcH: ih, dstW: w, dstH: h,
-                                 xTableCache: &workerScratch.labelsXCache,
-                                 into: &workerScratch.labels256[slot])
-            let a256 = workerScratch.alpha256[slot]
-            let l256 = workerScratch.labels256[slot]
-            lock.withLock {
-                self.latestFgAlpha256 = a256
-                self.latestFgLabels256 = l256
-                self.latestFgTime = now
-            }
+            cacheSourcePerson(slot: slot, personMask: personMask)
+            result.foreground = (workerScratch.alpha256[slot], workerScratch.sourcePerson256[slot])
         }
 
         let rescueBytes = Self.composeRescueMask(fgAlpha: workerScratch.fgAlpha512,
@@ -796,11 +825,14 @@ final class ForegroundRescue {
                                                     attachedInstances: selection.attachedObjects,
                                                     rescueBytes: rescueBytes)
             if noteTrigger, let trigger {
-                noteGateTrigger(trigger, at: now, frame: frame)
+                noteGateTrigger(trigger, at: now, frame: frame, expectedGeneration: generation)
             }
         }
-        guard rescueBytes.contains(where: { $0 >= 16 }) else { return (nil, trigger) }
-        return (makePixelBuffer(from: rescueBytes, width: iw, height: ih, use256: false), trigger)
+        result.trigger = trigger
+        if rescueBytes.contains(where: { $0 >= 16 }) {
+            result.buffer = makePixelBuffer(from: rescueBytes, width: iw, height: ih, use256: false)
+        }
+        return result
     }
 
     /// Detect genuine Vision foreground/person uncertainty for `LS_DEPTH_MODE=gated`
@@ -1015,6 +1047,14 @@ final class ForegroundRescue {
         var allKept: Set<Int> { primary.union(attachedObjects) }
     }
 
+    private static let instancePersonAlpha: UInt8 = 128
+
+    // With no face box, the selector needs solid person coverage for either
+    // overlap or contact. Both use the same threshold as this early check.
+    static func hasLegacyPersonSupport(_ personMask: [UInt8]) -> Bool {
+        personMask.contains { $0 >= instancePersonAlpha }
+    }
+
     /// Select foreground instances belonging to the presenter or compact objects/accessories
     /// physically touching the presenter, rejecting distant background objects, chair
     /// backrests, and other people's faces.
@@ -1075,15 +1115,15 @@ final class ForegroundRescue {
                 if y < minY[id] { minY[id] = y }
                 if y > maxY[id] { maxY[id] = y }
                 let p = personMask[idx]
-                if p >= 128 {
+                if p >= instancePersonAlpha {
                     personOverlap[id] += 4
                 } else {
                     if y > chinLimit && p < 32 { belowChinOutside[id] += 4 }
                     // Check 4-neighborhood at +-4 px for contact with the person silhouette.
-                    let touch = (x >= 4 && personMask[idx - 4] >= 128)
-                        || (x + 4 < width && personMask[idx + 4] >= 128)
-                        || (y >= 4 && personMask[idx - 4 * width] >= 128)
-                        || (y + 4 < height && personMask[idx + 4 * width] >= 128)
+                    let touch = (x >= 4 && personMask[idx - 4] >= instancePersonAlpha)
+                        || (x + 4 < width && personMask[idx + 4] >= instancePersonAlpha)
+                        || (y >= 4 && personMask[idx - 4 * width] >= instancePersonAlpha)
+                        || (y + 4 < height && personMask[idx + 4 * width] >= instancePersonAlpha)
                     if touch { touchingPerson[id] += 1 }
                 }
                 if inFaceY && x >= fx0 && x <= fx1 { faceOverlap[id] += 4 }
@@ -1398,15 +1438,15 @@ final class ForegroundRescue {
     }
 
     static func composeDepthAnchoredRescueMask(
-        fgAlpha: [UInt8], labels: [UInt8], personMask: [UInt8], depth: [Float],
+        fgAlpha: [UInt8], labels: [UInt8]? = nil, personMask: [UInt8], depth: [Float],
         width: Int, height: Int, faceBox: CGRect?, attachedInstances: Set<Int> = [],
-        background: BackgroundEvidence.Matches? = nil,
+        background: BackgroundEvidence.Matches? = nil, sourcePerson: [UInt8]? = nil,
         scratch: inout ComposeScratch
     ) {
         let count = max(0, width * height)
         Self.resetBuffer(&scratch.out, count: count, value: 0)
         guard width > 0, height > 0,
-              fgAlpha.count == count, labels.count == count,
+              fgAlpha.count == count, labels == nil || labels?.count == count,
               personMask.count == count, depth.count == count else { return }
 
         let hasFace = faceBox != nil && faceBox!.width > 0 && faceBox!.height > 0
@@ -1768,7 +1808,7 @@ final class ForegroundRescue {
                 var compMinX = width
                 var compMaxX = -1
                 scratch.depthSample.removeAll(keepingCapacity: true)
-                if scratch.depthSample.capacity < scratch.compPixels.count {
+                if !Self.deferFurnitureDepth, scratch.depthSample.capacity < scratch.compPixels.count {
                     scratch.depthSample.reserveCapacity(scratch.compPixels.count)
                 }
                 for idx in scratch.compPixels {
@@ -1777,7 +1817,7 @@ final class ForegroundRescue {
                     scratch.rQueue.append(idx)
                     scratch.grown.append(idx)
                     if fgAlpha[idx] >= 120 { fgSolidCount += 1 }
-                    scratch.depthSample.append(depth[idx])
+                    if !Self.deferFurnitureDepth { scratch.depthSample.append(depth[idx]) }
                     let cx = idx % width
                     if cx < compMinX { compMinX = cx }
                     if cx > compMaxX { compMaxX = cx }
@@ -1806,12 +1846,19 @@ final class ForegroundRescue {
                 // the presenter's torso column (computed from personMask so it works even when
                 // head tilt hides face detection), whereas a wide held newspaper spans into the
                 // presenter's chest/hands column.
-                scratch.depthSample.sort()
-                let compD75 = scratch.depthSample[min(scratch.depthSample.count - 1, (scratch.depthSample.count * 75) / 100)]
                 let fgFrac = Float(fgSolidCount) / Float(max(1, scratch.compPixels.count))
                 let outsideChestColumn = compMinX > chestRight || compMaxX < chestLeft
-                let isSideFurniture = touchesSideBorder
-                    && (compD75 < dFurnitureCeil || outsideChestColumn || (fgFrac < 0.35 && compD75 < max(dStrongFront, dFurnitureCeil + 0.12 * span)))
+                var isSideFurniture = touchesSideBorder && outsideChestColumn
+                if !Self.deferFurnitureDepth || (touchesSideBorder && !outsideChestColumn) {
+                    if Self.deferFurnitureDepth {
+                        scratch.depthSample.reserveCapacity(scratch.compPixels.count)
+                        for idx in scratch.compPixels { scratch.depthSample.append(depth[idx]) }
+                    }
+                    scratch.depthSample.sort()
+                    let compD75 = scratch.depthSample[min(scratch.depthSample.count - 1, (scratch.depthSample.count * 75) / 100)]
+                    isSideFurniture = touchesSideBorder
+                        && (compD75 < dFurnitureCeil || outsideChestColumn || (fgFrac < 0.35 && compD75 < max(dStrongFront, dFurnitureCeil + 0.12 * span)))
+                }
                 if !isSideFurniture {
                     // Measure the exterior core alone. Neither the tabletop nor a
                     // supported object over the chest can lend it instance support.
@@ -2001,6 +2048,35 @@ final class ForegroundRescue {
         }
 
         guard anyBodyRescued || anyHeadRescued || anyFaceHole else { return }
+
+        // Remove a stale silhouette before growing seams. Use the measured
+        // head corridor when available. Without face lock, require a substantial
+        // displaced area in the upper half of both silhouettes, not a moving rim.
+        if let sourcePerson, sourcePerson.count == count {
+            let endRow: Int
+            if hasFace {
+                endRow = max(0, fy1 + 1)
+            } else {
+                func upperHalf(_ mask: [UInt8]) -> Int {
+                    guard let first = mask.firstIndex(where: { $0 >= 175 }),
+                          let last = mask.lastIndex(where: { $0 >= 175 }) else { return 0 }
+                    return (first / width + last / width) / 2 + 1
+                }
+                endRow = min(upperHalf(sourcePerson), upperHalf(personMask))
+            }
+            scratch.cStack.removeAll(keepingCapacity: true)
+            for i in 0..<(endRow * width) where scratch.bodyRescued[i] || scratch.headRescued[i] {
+                guard sourcePerson[i] >= 175, personMask[i] < 175 else { continue }
+                if hasFace && (i % width < haloX0 || i % width > haloX1) { continue }
+                scratch.cStack.append(i)
+            }
+            if hasFace || scratch.cStack.count >= gatedSustainedRescueMinPixels * scale * scale {
+                for i in scratch.cStack {
+                    scratch.bodyRescued[i] = false
+                    scratch.headRescued[i] = false
+                }
+            }
+        }
 
         // 6. Zero-moat seam overlap: dilate rescued body pixels by 2 px strictly INSIDE
         //    personMask >= 60 (never into background) so hand/object junctions stay opaque 1.0.

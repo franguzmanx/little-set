@@ -575,6 +575,8 @@ final class Shake {
     /// How far the set may end from the sensors: the window stays open until it is closer (a 1 degree rule left it 0.4 to 1 off).
     static let settle: CGFloat = 0.3
     private var R = CGFloat.nan, lidUsed = 0.0, lidDir = 0.0, lidAge = 99, open = 0, miss = 99, lastP: CGFloat = 0
+    // The real camera continues moving even when the virtual set reaches its limit.
+    var trackedPitch: CGFloat? { follow && R.isFinite ? R : nil }
     private var recovering = false
     private var bases = [Double](), recent = [CGFloat](), hist = [CGFloat](), sens = [CGFloat]()
     /// For the trace: the picture's pitch this frame when trusted, the sensors' pitch, frames left open, what moved the set

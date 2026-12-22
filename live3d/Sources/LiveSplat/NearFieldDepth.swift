@@ -72,6 +72,7 @@ struct DepthGate: Equatable, Sendable {
     }
 
     let cooldownSeconds: Double
+    private let shortWeakHold: Bool
     private(set) var activeUntil: Double = -.infinity
     private(set) var lastTriggerTime: Double = -.infinity
     private(set) var lastReason: TriggerReason?
@@ -81,8 +82,10 @@ struct DepthGate: Equatable, Sendable {
     private(set) var isAwake: Bool = false
     private(set) var reasonCounts: [TriggerReason: Int] = [:]
 
-    init(cooldownSeconds: Double = 1.0) {
+    init(cooldownSeconds: Double = 1.0,
+         shortWeakHold: Bool = ProcessInfo.processInfo.environment["LS_DEPTH_SHORT_WEAK_HOLD"] == "1") {
         self.cooldownSeconds = max(0, cooldownSeconds)
+        self.shortWeakHold = shortWeakHold
     }
 
     mutating func reset() {
@@ -103,7 +106,12 @@ struct DepthGate: Equatable, Sendable {
         guard now.isFinite else { return false }
         let wasActive = isActive(at: now)
         lastTriggerTime = now
-        activeUntil = now + cooldownSeconds
+        if shortWeakHold, reason == .weakFarPatch {
+            let weakDeadline = now + min(cooldownSeconds, 0.25)
+            activeUntil = wasActive ? max(activeUntil, weakDeadline) : weakDeadline
+        } else {
+            activeUntil = now + cooldownSeconds
+        }
         lastReason = reason
         triggerCount += 1
         reasonCounts[reason, default: 0] += 1
@@ -208,6 +216,7 @@ final class NearFieldDepth {
 
     let mode: DepthMode
     let computeMode: ComputeMode
+    private let skipBlankWarmup: Bool
     private let lock = NSLock()
     private let loadQueue = DispatchQueue(label: "near-field-depth.load", qos: .utility)
     private var model: MLModel?
@@ -236,10 +245,12 @@ final class NearFieldDepth {
 
     init(
         mode: DepthMode = .current,
-        computeMode: ComputeMode = NearFieldDepth.resolveComputeMode()
+        computeMode: ComputeMode = NearFieldDepth.resolveComputeMode(),
+        skipBlankWarmup: Bool = ProcessInfo.processInfo.environment["LS_DEPTH_SKIP_BLANK_WARMUP"] == "1"
     ) {
         self.mode = mode
         self.computeMode = computeMode
+        self.skipBlankWarmup = mode == .gated && skipBlankWarmup
     }
 
     var isDisabled: Bool { mode == .off }
@@ -392,14 +403,16 @@ final class NearFieldDepth {
                 let cfg = MLModelConfiguration()
                 cfg.computeUnits = self.computeMode.mlComputeUnits
                 let m = try MLModel(contentsOf: url, configuration: cfg)
-                var warmPB: CVPixelBuffer?
-                let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
-                CVPixelBufferCreate(nil, Self.inputWidth, Self.inputHeight,
-                                    kCVPixelFormatType_32BGRA, attrs as CFDictionary, &warmPB)
-                if let warmPB {
-                    _ = try? m.prediction(from: MLDictionaryFeatureProvider(dictionary: [
-                        "image": MLFeatureValue(pixelBuffer: warmPB)
-                    ]))
+                if !self.skipBlankWarmup {
+                    var warmPB: CVPixelBuffer?
+                    let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+                    CVPixelBufferCreate(nil, Self.inputWidth, Self.inputHeight,
+                                        kCVPixelFormatType_32BGRA, attrs as CFDictionary, &warmPB)
+                    if let warmPB {
+                        _ = try? m.prediction(from: MLDictionaryFeatureProvider(dictionary: [
+                            "image": MLFeatureValue(pixelBuffer: warmPB)
+                        ]))
+                    }
                 }
                 let loadMs = (CACurrentMediaTime() - t0) * 1000.0
                 let kept: Bool = self.lock.withLock {
@@ -411,6 +424,7 @@ final class NearFieldDepth {
                 if kept {
                     logLine(String(format: "near-field depth: ready in %.2f s on %@ (%@)",
                                    loadMs / 1000.0, self.computeMode.logLabel, url.lastPathComponent))
+                    if self.skipBlankWarmup { logLine("near-field depth: blank warm-up skipped") }
                 }
             } catch {
                 self.lock.withLock { self.failed = true }

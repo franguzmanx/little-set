@@ -506,6 +506,105 @@ final class FastWaveFingerHazeTests: XCTestCase {
         XCTAssertEqual(rgb(out, width: w, x: 100, y: 64).x, 0.03, accuracy: 0.01)
     }
 
+    func testColouredWallUnderExposureChangeKeepsDifferentColouredSleeve() throws {
+        let w = 160, h = 128
+        let cloth = SIMD4<Float>(0.81, 0.09, 0.16, 1)
+        let history = try makeImage(width: w, height: h) { _, _ in
+            SIMD4(cloth.x * 0.89, cloth.y * 0.89, cloth.z * 0.89, 1)
+        }
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(0.03, 0.03, 0.03, 1) }
+        let camera = try makeImage(width: w, height: h) { x, _ in
+            x < 80 ? SIMD4(0.09, 0.16, 0.81, 1) : cloth
+        }
+        let mask = try makeImage(width: w, height: h) { _, _ in SIMD4(0.8, 0.8, 0.8, 1) }
+        let out = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: mask,
+                                      frame: 0, useMetal: true, explicitHistory: history)
+        XCTAssertGreaterThan(rgb(out, width: w, x: 40, y: 64).z, 0.45)
+        XCTAssertEqual(rgb(out, width: w, x: 120, y: 64).x, 0.03, accuracy: 0.01)
+    }
+
+    func testOpaqueEdgeRequiresMatchingNeighboursToRejectRecordedCloth() throws {
+        let w = 160, h = 128
+        let cloth = SIMD4<Float>(0.81, 0.09, 0.16, 1)
+        let history = try makeImage(width: w, height: h) { _, _ in cloth }
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(0.03, 0.03, 0.03, 1) }
+        let camera = try makeImage(width: w, height: h) { x, y in
+            // An isolated matching dot on a different sleeve must stay opaque.
+            if x == 40 && y == 64 { return cloth }
+            return x < 80 ? SIMD4(0.09, 0.16, 0.81, 1) : cloth
+        }
+        let mask = try makeImage(width: w, height: h) { x, _ in
+            let a: Float = (24..<136).contains(x) ? 1 : 0
+            return SIMD4(a, a, a, 1)
+        }
+        let pixels = try renderComposite(edge: SubjectEdge(), room: room, person: camera, mask: mask,
+                                         frame: 0, useMetal: true, explicitHistory: history)
+        XCTAssertGreaterThan(rgb(pixels, width: w, x: 40, y: 64).x, 0.7)
+        XCTAssertGreaterThan(rgb(pixels, width: w, x: 44, y: 64).z, 0.7)
+        XCTAssertEqual(rgb(pixels, width: w, x: 120, y: 64).x, 0.03, accuracy: 0.01)
+    }
+
+    func testShiftedWallCannotSeedHandRecoveryUntilObservedAgain() throws {
+        let edge = SubjectEdge()
+        let wall = try makeImage(width: 160, height: 90) { _, _ in SIMD4(0.1, 0.1, 0.1, 1) }
+        let clear = CIImage(color: .clear).cropped(to: wall.extent)
+        let tilted = CGPoint(x: 2, y: 0)
+        func compose(_ frame: Int, pose: CGPoint) throws {
+            _ = try XCTUnwrap(edge.compose(room: wall, person: wall, native: clear, foreground: clear,
+                frame: frame, pose: pose, cameraToMatte: .identity, hasOwnership: false,
+                useMetal: true, cameraHalf: 45))
+        }
+        func reference(_ frame: Int) -> CIImage? {
+            edge.referenceForHold(pose: tilted, cameraToMatte: .identity, frame: frame)
+        }
+        try compose(1, pose: .zero)
+        try XCTUnwrap(edge.metalInputs?.record).completed(wall)
+        try compose(2, pose: tilted)
+        XCTAssertNil(reference(3))
+        try compose(4, pose: tilted)
+        try XCTUnwrap(edge.metalInputs?.record).completed(wall)
+        XCTAssertNil(reference(5))
+        try compose(7, pose: tilted)
+        try XCTUnwrap(edge.metalInputs?.record).completed(wall)
+        XCTAssertTrue(reference(8) === wall)
+    }
+
+    func testSmallPitchMovesOnlyVerifiedWallAndLensChangesDiscardIt() throws {
+        let edge = SubjectEdge()
+        let w = 160, h = 128
+        let image = try makeImage(width: w, height: h) { _, _ in SIMD4(0.1, 0.2, 0.3, 1) }
+        let clear = CIImage(color: .clear).cropped(to: image.extent)
+        func inputs(_ frame: Int, pitch: CGFloat, halfAngle: CGFloat) throws -> BoundaryInputs {
+            _ = try XCTUnwrap(edge.compose(room: image, person: image, native: clear,
+                foreground: clear, frame: frame, pose: CGPoint(x: pitch, y: 0),
+                cameraToMatte: .identity, hasOwnership: false, useMetal: true, cameraHalf: halfAngle))
+            return try XCTUnwrap(edge.metalInputs)
+        }
+        let first = try inputs(1, pitch: 0, halfAngle: 45)
+        XCTAssertTrue(first.historyEmpty)
+        let record = try XCTUnwrap(first.record)
+        record.completed(image)
+        let ctx = CIContext()
+        func column(_ input: BoundaryInputs) -> [UInt8] {
+            XCTAssertFalse(input.historyEmpty)
+            XCTAssertEqual(input.history.extent, image.extent)
+            var alpha = [UInt8](repeating: 0, count: h)
+            ctx.render(input.history, toBitmap: &alpha, rowBytes: 1,
+                       bounds: CGRect(x: 80, y: 0, width: 1, height: h), format: .A8, colorSpace: nil)
+            return alpha
+        }
+        // Two degrees at f = 80 pixels reveal three unknown rows. Bitmap rows start at the top.
+        let kept = [UInt8](repeating: 255, count: h - 3)
+        XCTAssertEqual(column(try inputs(2, pitch: 2, halfAngle: 45)), [0, 0, 0] + kept)
+        XCTAssertEqual(column(try inputs(3, pitch: -2, halfAngle: 45)), kept + [0, 0, 0])
+        record.completed(image) // stale GPU callback
+        XCTAssertTrue(try inputs(4, pitch: -4.5, halfAngle: 45).historyEmpty)
+        let fresh = try inputs(7, pitch: -4.5, halfAngle: 45)
+        try XCTUnwrap(fresh.record).completed(image)
+        XCTAssertFalse(try inputs(8, pitch: -4.5, halfAngle: 45).historyEmpty)
+        XCTAssertTrue(try inputs(9, pitch: -4.5, halfAngle: 30).historyEmpty)
+    }
+
     func testDarkJacketCoversSimilarShelfButStationaryShelfStaysHidden() throws {
         let w = 160, h = 128
         let shelf = SIMD4<Float>(0.01, 0.01, 0.01, 1)

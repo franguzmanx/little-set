@@ -66,6 +66,27 @@ final class RoomViewTests: XCTestCase {
     }
 
     func testMetalRoomFinishMatchesReferenceAcrossAllRoomViews() throws {
+        try checkRoomFinish(tone: RoomTone())
+    }
+
+    func testMetalRoomFinishMatchesDiffusePhotoGrade() throws {
+        func reading(_ mid: SIMD3<Float>, _ high: Float) throws -> RoomTone.Daylight {
+            let pixels = Array(repeating: SIMD3<Float>(repeating: 0.04), count: 80)
+                + Array(repeating: mid, count: 540)
+                + Array(repeating: SIMD3<Float>(repeating: high), count: 100)
+            return try XCTUnwrap(RoomTone.Daylight(rgb: pixels, ambient: RoomTone.Ambient(pixels: pixels)))
+        }
+        var tone = RoomTone()
+        let camera = try reading(.init(0.74, 0.78, 0.74), 0.85)
+        let room = try reading(.init(repeating: 0.28), 0.98)
+        tone.observeDaylight(camera: camera, room: room, photoRoom: true)
+        tone.step(5)
+        XCTAssertGreaterThan(tone.value.photoLight.w, 0)
+        XCTAssertNotEqual(tone.value.daylight, .zero)
+        try checkRoomFinish(tone: tone)
+    }
+
+    private func checkRoomFinish(tone: RoomTone) throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal hardware unavailable")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -117,9 +138,10 @@ final class RoomViewTests: XCTestCase {
                 "inputGVector": CIVector(x: 0, y: CGFloat(balance.y), z: 0, w: 0),
                 "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(balance.z), w: 0),
             ])
-            let refCI = view.render(balanced, glare: black,
+            let rendered = view.render(balanced, glare: black,
                                     sensor: CIVector(x: CGFloat(curve.x), y: CGFloat(curve.y), z: CGFloat(curve.z), w: CGFloat(curve.w)),
                                     center: CIVector(x: CGFloat(w) / 2, y: CGFloat(h) / 2), gain: CGFloat(gain), extent: extent)
+            let refCI = tone.apply(rendered)
             var refBytes = [UInt8](repeating: 0, count: w * h * 4)
             ctx.render(refCI, toBitmap: &refBytes, rowBytes: w * 4, bounds: extent, format: .RGBA8, colorSpace: srgb)
 
@@ -127,7 +149,7 @@ final class RoomViewTests: XCTestCase {
             inputs.foregroundEmpty = true
             inputs.historyEmpty = true
             inputs.recipe = RoomFinish(image: optical, token: optical, atlas: atlas, curve: curve,
-                                       gain: gain, balance: balance, tone: .neutral, view: view.metalMode)
+                                       gain: gain, balance: balance, tone: tone.value, view: view.metalMode)
             let outPB = try XCTUnwrap(pool.make())
             let done = expectation(description: "Metal view \(field)")
             XCTAssertTrue(renderer.submit(inputs, into: outPB) { ok, _ in

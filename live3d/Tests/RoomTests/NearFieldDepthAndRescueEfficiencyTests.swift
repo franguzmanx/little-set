@@ -438,6 +438,13 @@ final class NearFieldDepthAndRescueEfficiencyTests: XCTestCase {
         XCTAssertTrue(depth.isUsingOutputBacking, "Core ML outputBackings must stay active for DepthAnythingV2SmallF16")
         let snapshotA1 = resA1.map(\.bitPattern)
 
+        do {
+            let coldDepth = NearFieldDepth(mode: .gated, computeMode: .gpu, skipBlankWarmup: true)
+            coldDepth.load(wait: true)
+            let coldA = try XCTUnwrap(coldDepth.predict(camera: camA, outWidth: 256, outHeight: 256))
+            XCTAssertEqual(coldA.map(\.bitPattern), snapshotA1, "First real prediction must match with blank warm-up skipped")
+        }
+
         let resB = try XCTUnwrap(depth.predict(camera: camB, outWidth: 256, outHeight: 256))
         XCTAssertEqual(resA1.map(\.bitPattern), snapshotA1, "Double-buffered output must not alias prior frame")
         XCTAssertNotEqual(resB.map(\.bitPattern), snapshotA1, "Distinct camera frames must produce distinct depth")
