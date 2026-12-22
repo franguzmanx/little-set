@@ -1320,10 +1320,9 @@ kernel void edges(Tex room [[texture(0)]], Tex photo [[texture(1)]], Tex alpha [
         float weight = weak ? smoothstep(.5, 2.0, nearby) : smoothstep(.25, 1.6, nearby);
         roomMatch = max(roomMatch, weight * (1.0 - smoothstep(.80, .95, nativeA)));
     }
-    if ((weak && roomMatch > .25) || (roomMatch >= .999 && interiorChange == 0 && opaqueCore == 0)) {
-        output.write(float4(0), p);
-        return;
-    }
+    // A loose strand is mostly wall, so it matches the empty room too. Fade
+    // the match below instead of clearing the pixel here: the hair history
+    // still has to see it, or the outline breaks into single-pixel steps.
     float2 here = ridgeAt(lines, q);
     float rim = 0;
     if (face.z > 0 && nativeA < .92 && abs(q.y - face.y) < .19 * face.w &&

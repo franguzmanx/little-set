@@ -343,6 +343,46 @@ final class FastWaveFingerHazeTests: XCTestCase {
         XCTAssertLessThan(rgb(released, width: w, x: 975, y: 400).x, 0.1)
     }
 
+    func testLooseStrandsOverAPlainWallFadeOutInsteadOfBeingCut() throws {
+        let w = 2016, h = 1512
+        let wall: Float = 0.5, hair: Float = 0.04
+        let extent = CGRect(x: 0, y: 0, width: w, height: h)
+        let face = CGRect(x: 640, y: 820, width: 340, height: 340)
+        func gray(_ value: Float) -> SIMD4<Float> { SIMD4(SIMD3(repeating: value), 1) }
+        // Fine strands leave the outline at x = 980 and thin out over 50 pixels.
+        // The matte around them is wide and faint, so most of its pixels are wall.
+        func reach(_ x: Int) -> Float { min(max(1 - Float(x - 980) / 50, 0), 1) }
+        func strand(_ x: Int, _ y: Int) -> Float {
+            let phase = Float(y) - 0.5 * Float(x - 980) - 3 * sin(Float(x) * 0.12)
+            let distance = abs(phase - 14 * (phase / 14).rounded())
+            return min(max(1.6 - distance, 0), 1) * reach(x)
+        }
+        let camera = try makeImage(width: w, height: h) { x, y in
+            let a = x < 980 ? 1 : 0.75 * strand(x, y)
+            return gray(hair * a + wall * (1 - a))
+        }
+        let mask = try makeImage(width: w, height: h) { x, y in
+            x < 980 ? gray(1) : gray(reach(x) * reach(x) * (0.35 + 0.4 * strand(x, y)))
+        }
+        let recorded = try makeImage(width: w, height: h) { _, _ in gray(wall) }
+        let room = CIImage(color: .white).cropped(to: extent)
+        let output = try XCTUnwrap(MetalRoomOutput(width: w, height: h))
+        let edge = SubjectEdge()
+        var pixels = [Float]()
+        for _ in 0..<4 {
+            pixels = try renderComposite(edge: edge, room: room, person: camera, mask: mask, frame: 0,
+                                         useMetal: true, metalOutput: output, explicitHistory: recorded, sensorFace: face)
+        }
+        // Walk from the outline to the tips, keeping the darkest pixel of one strand.
+        let strandDarkness = stride(from: 984, to: 1030, by: 2).map { x in
+            (430..<444).map { 1 - rgb(pixels, width: w, x: x, y: $0).x.squareRoot() }.max() ?? 0
+        }
+        let sharpestDrop = zip(strandDarkness, strandDarkness.dropFirst()).map { $0 - $1 }.max() ?? 0
+        XCTAssertGreaterThan(strandDarkness[0], 0.3)
+        XCTAssertLessThan(strandDarkness.last ?? 1, 0.02)
+        XCTAssertLessThan(sharpestDrop, 0.12, "A strand ends in a hard cut: \(strandDarkness)")
+    }
+
     func testMetalKeepsFlatFingerEdgesWithinCameraAndRoomExposure() throws {
         let width = 2016, height = 1512
         let extent = CGRect(x: 0, y: 0, width: width, height: height)

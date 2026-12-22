@@ -225,6 +225,65 @@ final class BacklitEdgeTests: XCTestCase {
         }
     }
 
+    /// The pale edge of an ear in front of a grey wall is dimmed in a dark room. It must take the
+    /// red of the skin beside it instead of turning into a grey line.
+    func testDimmedEarEdgeTakesTheColourOfTheSkinBesideIt() throws {
+        let w = 640, h = 64
+        let wall = SIMD3<Float>(0.68, 0.68, 0.63)
+        let skin = SIMD3<Float>(0.92, 0.61, 0.51), shade = SIMD3<Float>(0.58, 0.16, 0.10)
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(0.03, 0.04, 0.03, 1) }
+        let mask = try makeImage(width: w, height: h) { x, _ in
+            let a: Float = x < 300 ? 0 : 1
+            return SIMD4(a, a, a, 1)
+        }
+        let person = try makeImage(width: w, height: h) { x, _ in
+            if x < 300 { return SIMD4(wall, 1) }
+            let turn = min(max((Float(x) - 303) / 3, 0), 1)
+            return SIMD4(skin + (shade - skin) * turn, 1)
+        }
+        for useMetal in MTLCreateSystemDefaultDevice() == nil ? [false] : [false, true] {
+            let out = try renderComposite(edge: SubjectEdge(), room: room, person: person,
+                                          mask: mask, frame: 0, useMetal: useMetal)
+            for x in 302...303 {
+                let c = rgb(out, width: w, x: x, y: h / 2)
+                let red = (c.x - c.z) / c.x, before = (skin.x - skin.z) / skin.x
+                XCTAssertGreaterThan(red, before + 0.12, "useMetal=\(useMetal): grey edge at x=\(x)")
+                XCTAssertLessThan(red, (shade.x - shade.z) / shade.x + 0.02, "useMetal=\(useMetal): x=\(x)")
+                XCTAssertGreaterThan(luma(c), luma(shade) - 0.02, "useMetal=\(useMetal): x=\(x)")
+            }
+        }
+    }
+
+    /// A narrow bright ridge along a slanted sleeve changes gradually from pixel to pixel.
+    /// The correction has to do the same instead of leaving single bright dots behind.
+    func testNarrowRidgeOnASlantedSleeveIsCorrectedWithoutDots() throws {
+        let w = 640, h = 160
+        func depth(_ x: Int, _ y: Int) -> Float { 0.316 * (Float(x) - 320) + 0.949 * (Float(y) - 80) }
+        let room = try makeImage(width: w, height: h) { _, _ in SIMD4(0.05, 0.05, 0.05, 1) }
+        let mask = try makeImage(width: w, height: h) { x, y in
+            let a = min(max(depth(x, y) + 0.5, 0), 1)
+            return SIMD4(a, a, a, 1)
+        }
+        func light(_ d: Float) -> Float { d < 0 ? 0.62 : 0.25 + 0.30 * exp(-pow((d - 5) / 2, 2)) }
+        let person = try makeImage(width: w, height: h) { x, y in
+            let v = light(depth(x, y))
+            return SIMD4(v, v, v, 1)
+        }
+        for useMetal in MTLCreateSystemDefaultDevice() == nil ? [false] : [false, true] {
+            let out = try renderComposite(edge: SubjectEdge(), room: room, person: person,
+                                          mask: mask, frame: 0, useMetal: useMetal)
+            var dot: Float = 0
+            for y in 60..<100 {
+                for x in 200..<440 where depth(x, y) > 1.2 && depth(x, y) < 12 {
+                    // Measure the correction alone, not the ridge that was photographed.
+                    let gain = (-1...1).map { luma(rgb(out, width: w, x: x + $0, y: y)) / light(depth(x + $0, y)) }
+                    dot = max(dot, abs(gain[1] - (gain[0] + gain[2]) / 2))
+                }
+            }
+            XCTAssertLessThan(dot, 0.15, "useMetal=\(useMetal)")
+        }
+    }
+
     /// Verifies dark hair strands and thin fingers remain intact under the backlit dark-ring and rim fixes.
     func testDarkHairStrandsAndThinFingersPreserved() throws {
         let w = 256, h = 128

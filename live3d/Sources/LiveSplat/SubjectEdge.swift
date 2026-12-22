@@ -229,6 +229,12 @@ final class SubjectEdge {
     // Preserve coverage, foreground hue, and any highlight the room supports.
     static func photographicRim(samplerType: String) -> String {
         """
+        // Average along the contour. One woven thread or noisy pixel must not
+        // switch the rim correction on for its neighbour and off for itself.
+        vec3 alongEdge(\(samplerType) photo, vec2 at, vec2 t) {
+            return (2.0 * rgbAt(photo, at) + rgbAt(photo, at + t) + rgbAt(photo, at - t)
+                  + rgbAt(photo, at + 2.0 * t) + rgbAt(photo, at - 2.0 * t)) / 6.0;
+        }
         vec4 photographicRim(vec4 subject, vec3 room, vec3 camera, \(samplerType) photo,
                              \(samplerType) alpha, vec2 pos, vec2 size, float support, float traced) {
             if (subject.a <= 0.0 || support < 0.006 || traced >= 0.15) { return subject; }
@@ -254,21 +260,28 @@ final class SubjectEdge {
             if (confidence <= 0.0) { return subject; }
 
             vec3 w = vec3(0.2126, 0.7152, 0.0722);
-            vec3 f1Rgb = rgbAt(photo, pos + 5.0 * pxScale * n);
-            float f1 = dot(f1Rgb, w),
-                  f2 = dot(rgbAt(photo, pos + 7.0 * pxScale * n), w),
-                  f3 = dot(rgbAt(photo, pos + 10.0 * pxScale * n), w);
-            float b1 = dot(rgbAt(photo, pos - 5.0 * pxScale * n), w),
-                  b2 = dot(rgbAt(photo, pos - 7.0 * pxScale * n), w),
-                  b3 = dot(rgbAt(photo, pos - 10.0 * pxScale * n), w);
+            vec2 along = 1.5 * pxScale * vec2(n.y, -n.x);
+            vec3 f1Rgb = alongEdge(photo, pos + 5.0 * pxScale * n, along),
+                 f2Rgb = alongEdge(photo, pos + 7.0 * pxScale * n, along),
+                 f3Rgb = alongEdge(photo, pos + 10.0 * pxScale * n, along);
+            vec3 b1Rgb = alongEdge(photo, pos - 5.0 * pxScale * n, along),
+                 b2Rgb = alongEdge(photo, pos - 7.0 * pxScale * n, along),
+                 b3Rgb = alongEdge(photo, pos - 10.0 * pxScale * n, along);
+            float f1 = dot(f1Rgb, w), f2 = dot(f2Rgb, w), f3 = dot(f3Rgb, w);
+            float b1 = dot(b1Rgb, w), b2 = dot(b2Rgb, w), b3 = dot(b3Rgb, w);
             // The median rejects a single crossing hair or noisy endpoint.
             float own = max(min(f1, f2), min(max(f1, f2), f3));
             float wall = max(min(b1, b2), min(max(b1, b2), b3));
             float raw = dot(camera, w), next = dot(room, w);
             // A crisp bright collar or flat edge feature stays constant just inside the edge
             // before dropping abruptly to a darker garment; a backlit rim falls off smoothly.
+            // Check the whole run: the two sides of a narrow peak are equally bright too.
             float fNear = dot(rgbAt(photo, pos + 2.0 * pxScale * n), w);
-            float flatCollar = (1.0 - smoothstep(0.008, 0.025, abs(raw - fNear)))
+            float uneven = 0.0;
+            for (int i = 1; i <= 4; i++) {
+                uneven = max(uneven, abs(raw - dot(rgbAt(photo, pos + float(i) * pxScale * n), w)));
+            }
+            float flatCollar = (1.0 - smoothstep(0.008, 0.025, uneven))
                 * smoothstep(0.06, 0.18, fNear - own);
             confidence *= (1.0 - flatCollar);
             if (confidence <= 0.0) { return subject; }
@@ -283,8 +296,8 @@ final class SubjectEdge {
             vec2 deepMargin = min(deep, size - deep);
             float deepTail = 0.0;
             if (rimExcess > 0.0 && (f1 > f3 || raw > f3) && min(deepMargin.x, deepMargin.y) >= 0.5) {
-                float f4 = dot(rgbAt(photo, pos + 15.0 * pxScale * n), w);
-                vec3 f5Rgb = rgbAt(photo, deep);
+                float f4 = dot(alongEdge(photo, pos + 15.0 * pxScale * n, along), w);
+                vec3 f5Rgb = alongEdge(photo, deep, along);
                 float f5 = dot(f5Rgb, w);
                 vec3 cRim = (camera + vec3(0.025)) / (raw + 0.025);
                 vec3 cNear = (f1Rgb + vec3(0.025)) / (f1 + 0.025);
@@ -330,7 +343,13 @@ final class SubjectEdge {
             float outputY = foreground + (1.0 - subject.a) * next;
             float excess = max(outputY - max(own, next), 0.0);
             float removed = min(excess, max(max(peak, mixed), shadedRoomRim)) * confidence;
-            return vec4(subject.rgb * (1.0 - clamp(removed / max(foreground, 0.00001), 0.0, 1.0)), subject.a);
+            // Dimming alone leaves the pale hue of the old wall, a grey line on skin.
+            // The more light is removed, the more the rim takes the colour just inside.
+            float lost = clamp(removed / max(foreground, 0.00001), 0.0, 1.0);
+            vec3 kept = subject.rgb * (1.0 - lost);
+            vec3 ownRgb = max(min(f1Rgb, f2Rgb), min(max(f1Rgb, f2Rgb), f3Rgb));
+            vec3 tinted = ownRgb * (dot(kept, w) / max(dot(ownRgb, w), 0.0001));
+            return vec4(mix(kept, tinted, 0.7 * smoothstep(0.0, 0.35, lost)), subject.a);
         }
         """
     }
